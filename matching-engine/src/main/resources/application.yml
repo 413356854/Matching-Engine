@@ -104,8 +104,13 @@ app:
     instance-id: "${KAFKA_INSTANCE_ID:local}"
     transaction-id-prefix: "${KAFKA_TRANSACTION_ID_PREFIX:funds-flow-tx-}"
     poll-timeout-ms: 1000
-    # 整批失败后的重试间隔
+    # 整批失败后的重试间隔（也是审计投影 stage 首次重试的退避起点）
     retry-backoff-ms: 1000
+    # 消费失败不进入全局 fatal 的 stage（逗号分隔）。默认三个 QuestDB 归档投影：
+    # 失败时只 abort 当前事务并指数退避重试，重试预算耗尽后只停本 stage 的 consumer；
+    # 交易 / 账户 consumer 继续运行。marketdata 的 QuestDB 写入在后台线程，不在此列；
+    # 有状态 stage 不允许配置到这里（runner 构造时 fail-fast）。
+    fatal-exempt-stages: funds-flow,order-history,user-trade
     # REST 下单/充值使用幂等、非事务 producer；池大小、借出超时、同步 ack 超时
     rest-producer-pool-size: 32
     rest-borrow-timeout-ms: 3000

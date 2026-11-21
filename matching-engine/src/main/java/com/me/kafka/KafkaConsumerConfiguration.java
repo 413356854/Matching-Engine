@@ -53,6 +53,12 @@ import org.springframework.context.annotation.Configuration;
  * 命中的 stage 不创建 runner，用于逐段压测定位吞吐拐点。stage 名称与 bean 中的
  * {@code order-command} / {@code account-order-freeze} 等一致。
  *
+ * <p><b>失败策略</b>：{@code app.kafka.fatal-exempt-stages} 是逗号分隔的 stage 列表，
+ * 默认 {@code funds-flow,order-history,user-trade}。这些 QuestDB 归档投影失败时只 abort
+ * 当前事务并退避重试，不置全局 fatal，交易 / 账户 consumer 继续运行；重试预算耗尽后
+ * 只停本 stage 的 runner。其余 stage（含 marketdata）失败仍按全局 fatal 处理。
+ * 有状态 stage 不允许出现在豁免列表里，配置错误会在 runner 构造时 fail-fast。
+ *
  * <p>账户的三条输入链路（account-command / account-order-freeze / account-settlement）
  * 在模块锁内完成业务并分配 seq，输出消息收集成 {@link SendPackage} 后交给
  * {@code account-committer}，由唯一 committer 线程按 FIFO 顺序统一发送并提交 offset。
@@ -65,6 +71,7 @@ import org.springframework.context.annotation.Configuration;
 public class KafkaConsumerConfiguration {
 
     private final Set<String> disabledStages;
+    private final Set<String> fatalExemptStages;
     private final int fundsFlowMaxPollRecords;
     private final int fundsFlowFetchMaxWaitMs;
     private final FatalState fatalState;
@@ -74,6 +81,8 @@ public class KafkaConsumerConfiguration {
     @Autowired
     public KafkaConsumerConfiguration(
             @Value("${app.kafka.disabled-consumers:}") String disabledConsumers,
+            @Value("${app.kafka.fatal-exempt-stages:funds-flow,order-history,user-trade}")
+            String fatalExemptStages,
             @Value("${app.kafka.consumer.funds-flow.max-poll-records:100}")
             int fundsFlowMaxPollRecords,
             @Value("${app.kafka.consumer.funds-flow.fetch-max-wait-ms:200}")
@@ -82,6 +91,10 @@ public class KafkaConsumerConfiguration {
             @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline,
             @Qualifier("accountCommitPipeline") ModuleCommitPipeline accountCommitPipeline) {
         this.disabledStages = Arrays.stream(disabledConsumers.split(","))
+                .map(String::trim)
+                .filter(stage -> !stage.isEmpty())
+                .collect(Collectors.toUnmodifiableSet());
+        this.fatalExemptStages = Arrays.stream(fatalExemptStages.split(","))
                 .map(String::trim)
                 .filter(stage -> !stage.isEmpty())
                 .collect(Collectors.toUnmodifiableSet());
@@ -189,6 +202,12 @@ public class KafkaConsumerConfiguration {
         int fetchMaxWaitMs = fundsFlow
                 ? fundsFlowFetchMaxWaitMs
                 : properties.consumer().fetchMaxWaitMs();
+        // QuestDB 归档等非交易投影失败不能停掉撮合链路：这些 stage 只在本地退避重试，
+        // 预算耗尽后停本 stage。有状态 stage 的 commitPipeline 非空，runner 构造时会
+        // 拒绝 LOCAL_RETRY，配置错误启动即失败。
+        KafkaConsumerRunner.FailurePolicy failurePolicy = fatalExemptStages.contains(stage)
+                ? KafkaConsumerRunner.FailurePolicy.LOCAL_RETRY
+                : KafkaConsumerRunner.FailurePolicy.GLOBAL_FATAL;
         List<KafkaConsumerRunner<T>> runners = new ArrayList<>(concurrency);
         for (int index = 0; index < concurrency; index++) {
             // name 必须唯一：它同时进入 client.id 和 transactional.id，同名的两个事务
@@ -198,7 +217,7 @@ public class KafkaConsumerConfiguration {
                     properties.topics().get(topicKey),
                     properties.groups().get(groupKey),
                     type, processor, properties, clientFactory, fatalState,
-                    commitPipelineFor(stage), maxPollRecords, fetchMaxWaitMs));
+                    commitPipelineFor(stage), maxPollRecords, fetchMaxWaitMs, failurePolicy));
         }
         return runners;
     }

@@ -9,7 +9,8 @@ import org.springframework.stereotype.Component;
 /**
  * 消费侧全局 fatal 状态。
  *
- * <p>任一 consumer 出现不可恢复异常时进入 fatal：
+ * <p>任一未配置为 {@code LOCAL_RETRY} 的 consumer（交易 / 账户 / marketdata 等）出现
+ * 不可恢复异常时进入 fatal：
  * <ol>
  *   <li>置位 fatal，HTTP 入口立即返回 503，不再对外提供可能已经脏掉的内存状态；</li>
  *   <li>通过 {@link #setShutdownAction(Runnable)} 注册的动作通知全部 runner 停止，

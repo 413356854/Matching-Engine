@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -22,10 +23,10 @@ import org.slf4j.LoggerFactory;
  * 一条消费链路的裸 kafka-clients 运行循环。
  *
  * <p>一个 poll 批次一个事务，输出消息与消费 offset 通过
- * {@link KafkaProducer#sendOffsetsToTransaction} 原子提交。任何失败都只 abort 当前事务
- * 并原样抛出，不做整批重试，也不在本进程重建 client：失败批次可能已经修改内存状态，
- * 重试会在脏状态上重复执行；后续由外部监控重启整个进程来丢弃内存状态。
- * 监控接入前，失败只记录 error 日志，进程不会自动重启。
+ * {@link KafkaProducer#sendOffsetsToTransaction} 原子提交。{@link FailurePolicy#GLOBAL_FATAL}
+ * 的 stage 任何失败都只 abort 当前事务并原样抛出，不做整批重试，也不在本进程重建 client：
+ * 失败批次可能已经修改内存状态，重试会在脏状态上重复执行；后续由外部监控重启整个进程来丢弃
+ * 内存状态。监控接入前，失败只记录 error 日志，进程不会自动重启。
  *
  * <p><b>有状态 stage</b>：service impl 在自己的模块锁内完成业务、分配 seq，
  * 输出写入 runner 显式创建的 {@link BatchOutput}，再连同输入 offset 封装成
@@ -36,12 +37,40 @@ import org.slf4j.LoggerFactory;
  * <p><b>审计 / 投影 stage</b>：仍由本 runner 直接开启事务，发送消息并提交 offset
  * （{@code beginTransaction → send → sendOffsetsToTransaction → commitTransaction}）。
  *
- * <p>任何失败都只 abort 当前事务并进入全局 fatal，不做整批重试、不在本进程重建 client：
- * 失败批次可能已经修改内存状态，重试会在脏状态上重复执行；后续由外部监控重启整个进程。
+ * <p><b>失败策略</b>由 {@link FailurePolicy} 决定：
+ * <ul>
+ *   <li>{@link FailurePolicy#GLOBAL_FATAL}：有状态交易 / 账户链路和 marketdata。失败批次
+ *       可能已经修改内存状态，不能在本进程重试；置全局 fatal、abort 当前事务后停下，
+ *       等待外部重启。</li>
+ *   <li>{@link FailurePolicy#LOCAL_RETRY}：QuestDB 归档等非交易投影（funds-flow /
+ *       order-history / user-trade）。失败只 abort 当前事务并指数退避重试同一批输入，
+ *       不置全局 fatal，交易 / 账户 consumer 继续运行；重试预算耗尽后只停本 runner
+ *       （offset 未提交，重启后重投），绝不停掉撮合链路。</li>
+ * </ul>
  */
 public final class KafkaConsumerRunner<T> implements Runnable {
 
     private static final Logger log = LoggerFactory.getLogger(KafkaConsumerRunner.class);
+
+    /**
+     * LOCAL_RETRY 的单个批次重试预算上限；必须明显小于 {@code max.poll.interval.ms}，
+     * 因为重试期间不会 poll（只由客户端心跳线程维持存活）。
+     */
+    private static final long LOCAL_RETRY_MAX_BUDGET_MS = 300_000L;
+
+    /** 单次退避上限。 */
+    private static final long LOCAL_RETRY_MAX_BACKOFF_MS = 30_000L;
+
+    /** 重试预算与 max.poll.interval 之间保留的余量。 */
+    private static final long LOCAL_RETRY_BUDGET_MARGIN_MS = 30_000L;
+
+    /** 消费失败策略。 */
+    public enum FailurePolicy {
+        /** 停掉全部 consumer，等待进程重启。用于有状态交易 / 账户链路。 */
+        GLOBAL_FATAL,
+        /** 只影响本 runner：退避重试，预算耗尽后停止本 runner，交易链路继续运行。 */
+        LOCAL_RETRY
+    }
 
     private final String name;
     private final String topic;
@@ -59,6 +88,7 @@ public final class KafkaConsumerRunner<T> implements Runnable {
     private final ModuleCommitPipeline commitPipeline;
     private final int maxPollRecords;
     private final int fetchMaxWaitMs;
+    private final FailurePolicy failurePolicy;
     private final AtomicBoolean running = new AtomicBoolean(true);
 
     private volatile KafkaConsumer<String, T> consumer;
@@ -103,6 +133,31 @@ public final class KafkaConsumerRunner<T> implements Runnable {
                                ModuleCommitPipeline commitPipeline,
                                int maxPollRecords,
                                int fetchMaxWaitMs) {
+        this(name, topic, group, type, processor, properties, clientFactory, fatalState,
+                commitPipeline, maxPollRecords, fetchMaxWaitMs, FailurePolicy.GLOBAL_FATAL);
+    }
+
+    public KafkaConsumerRunner(String name,
+                               String topic,
+                               String group,
+                               Class<T> type,
+                               KafkaBatchProcessor<T> processor,
+                               KafkaClientProperties properties,
+                               KafkaClientFactory clientFactory,
+                               FatalState fatalState,
+                               ModuleCommitPipeline commitPipeline,
+                               int maxPollRecords,
+                               int fetchMaxWaitMs,
+                               FailurePolicy failurePolicy) {
+        if (failurePolicy == null) {
+            throw new IllegalArgumentException("failurePolicy is required: " + name);
+        }
+        if (failurePolicy == FailurePolicy.LOCAL_RETRY && commitPipeline != null) {
+            // 有状态 stage 的失败批次可能已经改了内存，不能在本进程整批重试；
+            // 配置错误在这里 fail-fast，避免把交易链路误配成 LOCAL_RETRY。
+            throw new IllegalArgumentException(
+                    "LOCAL_RETRY requires an audit stage without commit pipeline: " + name);
+        }
         this.name = name;
         this.topic = topic;
         this.group = group;
@@ -114,6 +169,7 @@ public final class KafkaConsumerRunner<T> implements Runnable {
         this.commitPipeline = commitPipeline;
         this.maxPollRecords = maxPollRecords;
         this.fetchMaxWaitMs = fetchMaxWaitMs;
+        this.failurePolicy = failurePolicy;
     }
 
     /** 测试用：直接注入已创建的 client，跳过 {@link #initialize()}。 */
@@ -129,7 +185,25 @@ public final class KafkaConsumerRunner<T> implements Runnable {
                         KafkaConsumer<String, T> consumer,
                         KafkaProducer<String, Object> producer) {
         this(name, topic, group, type, processor, properties, clientFactory, fatalState,
-                commitPipeline, properties.consumer().maxPollRecords());
+                commitPipeline, consumer, producer, FailurePolicy.GLOBAL_FATAL);
+    }
+
+    /** 测试用：直接注入 client 并指定失败策略。 */
+    KafkaConsumerRunner(String name,
+                        String topic,
+                        String group,
+                        Class<T> type,
+                        KafkaBatchProcessor<T> processor,
+                        KafkaClientProperties properties,
+                        KafkaClientFactory clientFactory,
+                        FatalState fatalState,
+                        ModuleCommitPipeline commitPipeline,
+                        KafkaConsumer<String, T> consumer,
+                        KafkaProducer<String, Object> producer,
+                        FailurePolicy failurePolicy) {
+        this(name, topic, group, type, processor, properties, clientFactory, fatalState,
+                commitPipeline, properties.consumer().maxPollRecords(),
+                properties.consumer().fetchMaxWaitMs(), failurePolicy);
         this.consumer = consumer;
         this.producer = producer;
     }
@@ -138,27 +212,57 @@ public final class KafkaConsumerRunner<T> implements Runnable {
     public void run() {
         try {
             while (running.get() && !Thread.currentThread().isInterrupted()) {
-                if (!initialize()) {
+                try {
+                    if (!initialize()) {
+                        return;
+                    }
+                    consume();
+                } catch (WakeupException e) {
+                    if (!running.get()) {
+                        return;
+                    }
+                    if (failurePolicy == FailurePolicy.GLOBAL_FATAL) {
+                        fatalState.markFatal(name, e);
+                        throw e;
+                    }
+                    if (fatalState.isFatal()) {
+                        return;
+                    }
+                    log.error("[{}] audit stage consumer woken unexpectedly; engine continues, "
+                            + "restarting consumer after {}ms", name,
+                            properties.retryBackoffMs(), e);
+                    closeClients();
+                    if (!sleepBeforeRetry(properties.retryBackoffMs())) {
+                        return;
+                    }
+                } catch (InterruptException e) {
+                    Thread.currentThread().interrupt();
                     return;
+                } catch (RuntimeException e) {
+                    if (failurePolicy == FailurePolicy.GLOBAL_FATAL) {
+                        /*
+                         * 不在本进程重试或重建 client：失败批次可能已经修改了内存状态，
+                         * 重试会在脏状态上重复执行。这里进入全局 fatal：停止全部 consumer，
+                         * HTTP 入口返回 503，进程等待外部监控重启，用重启丢弃内存状态。
+                         * 监控接入前，fatal 只体现在日志和 503 上，进程不会自动退出。
+                         */
+                        fatalState.markFatal(name, e);
+                        throw e;
+                    }
+                    if (fatalState.isFatal()) {
+                        // 其他 stage 已置全局 fatal；本 runner 会被 stopAllRunners 停止。
+                        return;
+                    }
+                    // 非交易投影（QuestDB 归档等）：只影响本 stage，交易链路继续运行。
+                    // 未提交的 offset 保留在 Kafka；重试/重启后按 at-least-once 重新消费。
+                    log.error("[{}] audit stage consumer failed; engine continues, restarting "
+                            + "consumer after {}ms", name, properties.retryBackoffMs(), e);
+                    closeClients();
+                    if (!sleepBeforeRetry(properties.retryBackoffMs())) {
+                        return;
+                    }
                 }
-                consume();
             }
-        } catch (WakeupException e) {
-            if (running.get()) {
-                fatalState.markFatal(name, e);
-                throw e;
-            }
-        } catch (InterruptException e) {
-            Thread.currentThread().interrupt();
-        } catch (RuntimeException e) {
-            /*
-             * 不在本进程重试或重建 client：失败批次可能已经修改了内存状态，
-             * 重试会在脏状态上重复执行。这里进入全局 fatal：停止全部 consumer，
-             * HTTP 入口返回 503，进程等待外部监控重启，用重启丢弃内存状态。
-             * 监控接入前，fatal 只体现在日志和 503 上，进程不会自动退出。
-             */
-            fatalState.markFatal(name, e);
-            throw e;
         } finally {
             closeClients();
         }
@@ -203,18 +307,13 @@ public final class KafkaConsumerRunner<T> implements Runnable {
             newConsumer.subscribe(List.of(topic), new KafkaRebalanceListener(newConsumer));
             return true;
         } catch (WakeupException e) {
-            if (running.get()) {
-                fatalState.markFatal(name, e);
-                throw e;
+            if (!running.get()) {
+                return false;
             }
-            return false;
+            throw e;
         } catch (InterruptException e) {
             Thread.currentThread().interrupt();
             return false;
-        } catch (RuntimeException e) {
-            // 同 processBatch：不在本进程重试，进入全局 fatal，等待外部监控重启进程。
-            fatalState.markFatal(name, e);
-            throw e;
         }
     }
 
@@ -236,12 +335,13 @@ public final class KafkaConsumerRunner<T> implements Runnable {
     }
 
     /**
-     * 处理一个 poll 批次；只执行一次，不做整批重试。
+     * 处理一个 poll 批次。
      *
      * <p>有状态 stage 走 {@link #processStatefulBatch}：service impl 在自己的
      * accountLock / orderLock 内处理、发布并 {@code output.enqueue()} 入队，runner
      * 入队后立即 poll 下一批；审计 / 投影 stage 走 {@link #processInTransaction}，
-     * 沿用单 runner 事务。
+     * 沿用单 runner 事务。{@link FailurePolicy#LOCAL_RETRY} 的投影 stage 失败时在本进程
+     * 重试同一批输入，不进入全局 fatal。
      */
     void processBatch(ConsumerRecords<String, T> records) {
         if (fatalState.isFatal()) {
@@ -251,7 +351,11 @@ public final class KafkaConsumerRunner<T> implements Runnable {
             processStatefulBatch(records);
             return;
         }
-        processInTransaction(records);
+        if (failurePolicy == FailurePolicy.GLOBAL_FATAL) {
+            processInTransaction(records);
+            return;
+        }
+        processInTransactionWithRetry(records);
     }
 
     /**
@@ -294,6 +398,15 @@ public final class KafkaConsumerRunner<T> implements Runnable {
      * 输出缓冲使用直连模式，记录会立即写入当前事务 producer。
      */
     private void processInTransaction(ConsumerRecords<String, T> records) {
+        processInTransaction(records, failurePolicy == FailurePolicy.GLOBAL_FATAL);
+    }
+
+    /**
+     * @param fatalOnFailure 失败时是否置全局 fatal；{@link FailurePolicy#LOCAL_RETRY}
+     *                       的投影 stage 传 {@code false}，由调用方退避重试。
+     */
+    private void processInTransaction(ConsumerRecords<String, T> records,
+                                      boolean fatalOnFailure) {
         boolean transactionOpen = false;
         try {
             ConsumerGroupMetadata batchGroupMetadata = consumer.groupMetadata();
@@ -312,14 +425,88 @@ public final class KafkaConsumerRunner<T> implements Runnable {
             producer.commitTransaction();
             transactionOpen = false;
         } catch (RuntimeException e) {
-            // 失败批次可能已改内存：先进入全局 fatal（停止全部 consumer），再 abort/抛出。
-            fatalState.markFatal(name, e);
+            if (fatalOnFailure) {
+                // 失败批次可能已改内存：先进入全局 fatal（停止全部 consumer），再 abort/抛出。
+                fatalState.markFatal(name, e);
+            }
             throw e;
         } finally {
             if (transactionOpen) {
                 abortQuietly();
             }
         }
+    }
+
+    /**
+     * 非交易投影（QuestDB 归档等）的批次处理：失败只 abort 当前事务，指数退避重试同一批
+     * 输入；不置全局 fatal，交易 / 账户 consumer 继续运行。
+     *
+     * <p>重试期间不 poll，因此重试预算必须小于 {@code max.poll.interval.ms}。预算耗尽后只停
+     * 本 runner（offset 未提交，重启后按 at-least-once 重投），绝不停掉撮合链路。
+     */
+    private void processInTransactionWithRetry(ConsumerRecords<String, T> records) {
+        long backoff = Math.max(1L, properties.retryBackoffMs());
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(retryBudgetMs());
+        while (running.get() && !Thread.currentThread().isInterrupted()) {
+            if (fatalState.isFatal()) {
+                // 其他 stage 已让引擎进入 fatal：本 runner 会由 stopAllRunners 停止。
+                return;
+            }
+            try {
+                processInTransaction(records, false);
+                return;
+            } catch (RuntimeException e) {
+                if (!running.get() || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                if (fatalState.isFatal()) {
+                    return;
+                }
+                if (System.nanoTime() >= deadline) {
+                    log.error("[{}] audit stage retry budget exhausted; stopping this consumer "
+                            + "only (engine keeps running, restart after the sink recovers): "
+                            + "topic={}, records={}", name, topic, records.count(), e);
+                    running.set(false);
+                    return;
+                }
+                log.error("[{}] audit stage batch failed; engine continues, retrying in {}ms: "
+                        + "topic={}, records={}", name, backoff, topic, records.count(), e);
+                if (!sleepBeforeRetry(backoff)) {
+                    return;
+                }
+                backoff = Math.min(backoff * 2, LOCAL_RETRY_MAX_BACKOFF_MS);
+            }
+        }
+    }
+
+    /**
+     * 重试预算：明显小于 {@code max.poll.interval.ms}（重试期间不 poll），
+     * 且不超过 {@link #LOCAL_RETRY_MAX_BUDGET_MS}。
+     */
+    private long retryBudgetMs() {
+        long budget = properties.consumer().maxPollIntervalMs() - LOCAL_RETRY_BUDGET_MARGIN_MS;
+        return Math.max(1_000L, Math.min(LOCAL_RETRY_MAX_BUDGET_MS, budget));
+    }
+
+    /**
+     * 可中断的分段休眠；返回 false 表示收到停止 / 中断，调用方应退出。
+     */
+    private boolean sleepBeforeRetry(long millis) {
+        long remaining = Math.max(1L, millis);
+        while (remaining > 0) {
+            if (!running.get() || Thread.currentThread().isInterrupted()) {
+                return false;
+            }
+            long slice = Math.min(200L, remaining);
+            try {
+                Thread.sleep(slice);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            remaining -= slice;
+        }
+        return running.get() && !Thread.currentThread().isInterrupted();
     }
 
     private List<ConsumerRecord<String, T>> toList(ConsumerRecords<String, T> records) {

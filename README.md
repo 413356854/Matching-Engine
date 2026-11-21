@@ -334,10 +334,15 @@ pwsh -File .\stop-kafka.ps1
 
 **错误处理与幂等**：
 
-- `KafkaConsumerRunner`：**不做整批重试**。业务处理或 Kafka 事务失败时先置全局 fatal
-  （停止全部 consumer、HTTP 统一返回 503），abort 当前事务后线程退出，进程等待外部监控重启；
-  失败批次可能已经修改内存状态，重启丢弃脏状态。有状态 stage 的 committer 失败时还会异常
-  完成队列中所有未提交包，避免 runner 永久等待。
+- `KafkaConsumerRunner`：有状态交易 / 账户 stage 与 `marketdata` **不做整批重试**。
+  业务处理或 Kafka 事务失败时先置全局 fatal（停止全部 consumer、HTTP 统一返回 503），
+  abort 当前事务后线程退出，进程等待外部监控重启；失败批次可能已经修改内存状态，重启丢弃脏状态。
+  有状态 stage 的 committer 失败时还会异常完成队列中所有未提交包，避免 runner 永久等待。
+- **QuestDB 归档 stage 例外**：`funds-flow` / `order-history` / `user-trade` 由
+  `app.kafka.fatal-exempt-stages` 配置为 `LOCAL_RETRY`。失败只 abort 当前事务并指数退避
+  重试同一批输入，**不置全局 fatal**；重试预算（明显小于 `max.poll.interval`）耗尽后只停
+  本 stage 的 consumer，撮合 / 冻结 / 结算 / 撤单继续运行，offset 未提交、重启后重投。
+  有状态 stage 配置到豁免列表会在 runner 构造时 fail-fast，避免把交易链路误配成本地重试。
 - `AccountOperationService`（三条账户输入链路共用）：不按记录身份缓存拒绝结果。整批回滚后的重投会按当时的余额重新执行，可能出现“先拒绝、后入账”被重算成成功；结算被拒绝时直接抛错进入 fatal，等待重启与恢复。
 - `FundsFlowConsumer`：按 `eventId` 去重（`funds_flow` 无 QuestDB DEDUP），整批 `insertBatch` 成功后才记录本批 eventId，整批重投不产生重复行；极端情况下 batch 已写入前缀行后才失败，重投可能重复该前缀。
 - `OrderOperationService`（下单 / 冻结回执 / 撤单三条链路共用）：业务执行迁到 service 后保持原有幂等语义；演示版不缓存撮合输出，冻结成功回执只允许推进 `ACCEPTED → PAID` 一次，重复成功回执按委托状态忽略，不会重复产生行情/结算；若上一次事务未提交，重投可能丢输出（后续由备份消息/内存恢复解决）。
@@ -377,7 +382,9 @@ pwsh -File .\stop-kafka.ps1
   → commitTransaction`。审计 / 投影 stage 仍由每条消费链路自己的事务型 producer 提交
   （`transactional.id = 前缀 + runner + instance-id`）。消费端使用 `isolation.level=read_committed`、
   关闭自动提交。演示版账户服务不做 `requestId` 防重，Kafka 重启后的未提交消息会被重新消费；
-  后续由持久化备份与内存状态恢复解决。任何失败进入全局 fatal，不在本进程重试。
+  后续由持久化备份与内存状态恢复解决。有状态 stage 与 `marketdata` 的任何失败进入全局 fatal，
+  不在本进程重试；三个 QuestDB 归档 stage（`funds-flow` / `order-history` / `user-trade`）
+  例外，按 `LOCAL_RETRY` 本地退避重试，不拖垮交易链路。
 - **消费起点**：`KafkaRebalanceListener` 在分区分配时查询本消费组已提交的 offset 并显式 `seek`
   到该位置；没有提交记录则从最早位置开始。
 - **admin 模块**：`com.me.admin` 消费 `me.funds-batch`，默认通过 QuestDB 官方 Java 客户端的
