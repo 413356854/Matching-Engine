@@ -101,8 +101,8 @@ public class SnapshotLoader {
 
         validateAccounts(payload.accounts(), path);
         Map<Long, OrderSnapshot> orderById = validateOrders(payload.orderState(), path);
-        Map<String, OrderBookSnapshot> bookBySymbol = validateBooks(payload.books(), path);
-        validateCrossReferences(payload, orderById, bookBySymbol, path);
+        validateBooks(payload.books(), path);
+        validateCrossReferences(payload, orderById, path);
         validateInputOffsets(payload.inputOffsets(), path);
         validateReplayCheckpoints(payload.replayCheckpoints(), path);
 
@@ -192,7 +192,7 @@ public class SnapshotLoader {
             if (order.type() == OrderType.MARKET && order.price() != 0) {
                 throw fail(path, "market order price must be zero: " + order.orderId());
             }
-            if (order.priceScale() < 0 || order.quantityScale() < 0 || order.quoteScale() < 0) {
+            if (order.priceScale() < 0 || order.baseRawScale() < 0 || order.quoteRawScale() < 0) {
                 throw fail(path, "order scale is negative: " + order.orderId());
             }
             if (order.status() == OrderStatus.ACCEPTED) {
@@ -216,12 +216,11 @@ public class SnapshotLoader {
      *   <li>挂单必须是 LIMIT 且价格等于档位价（市价单按 IOC 不挂单，不会出现在快照里）；</li>
      *   <li>挂单方向与所在集合一致（bids 为 BUY，asks 为 SELL）；</li>
      *   <li>remainingQuantity ∈ (0, quantity]；</li>
-     *   <li>所有挂单都已在 seenOrderIds 中（去重集合是撮合幂等的基础）；</li>
      *   <li>nextTradeId 为正。</li>
      * </ul>
      */
-    private Map<String, OrderBookSnapshot> validateBooks(List<OrderBookSnapshot> books, Path path) {
-        Map<String, OrderBookSnapshot> bookBySymbol = new HashMap<>(books.size() * 2);
+    private void validateBooks(List<OrderBookSnapshot> books, Path path) {
+        Set<String> symbols = new HashSet<>();
         for (OrderBookSnapshot book : books) {
             if (book == null) {
                 throw fail(path, "books contains null");
@@ -229,44 +228,24 @@ public class SnapshotLoader {
             if (book.symbol() == null || book.symbol().isBlank()) {
                 throw fail(path, "book symbol is missing");
             }
-            if (bookBySymbol.putIfAbsent(book.symbol(), book) != null) {
+            if (!symbols.add(book.symbol())) {
                 throw fail(path, "duplicate book symbol: " + book.symbol());
             }
             if (book.bids() == null || book.asks() == null) {
                 throw fail(path, "book levels are missing: " + book.symbol());
             }
-            if (book.seenOrderIds() == null) {
-                throw fail(path, "book seenOrderIds is missing: " + book.symbol());
-            }
             if (book.nextTradeId() < 1) {
                 throw fail(path, "book nextTradeId must be positive: " + book.symbol()
                         + ", nextTradeId=" + book.nextTradeId());
             }
-            Set<Long> seen = validateSeenOrderIds(book, path);
-            validateLevels(book, book.bids(), OrderSide.BUY, seen, path);
-            validateLevels(book, book.asks(), OrderSide.SELL, seen, path);
+            validateLevels(book, book.bids(), OrderSide.BUY, path);
+            validateLevels(book, book.asks(), OrderSide.SELL, path);
         }
-        return bookBySymbol;
-    }
-
-    private Set<Long> validateSeenOrderIds(OrderBookSnapshot book, Path path) {
-        Set<Long> seen = new HashSet<>(book.seenOrderIds().size() * 2);
-        for (Long orderId : book.seenOrderIds()) {
-            if (orderId == null || orderId <= 0) {
-                throw fail(path, "book seenOrderIds contains invalid id: " + book.symbol());
-            }
-            if (!seen.add(orderId)) {
-                throw fail(path, "book seenOrderIds contains duplicate: " + book.symbol()
-                        + ", orderId=" + orderId);
-            }
-        }
-        return seen;
     }
 
     private void validateLevels(OrderBookSnapshot book,
                                 List<PriceLevelSnapshot> levels,
                                 OrderSide side,
-                                Set<Long> seen,
                                 Path path) {
         for (PriceLevelSnapshot level : levels) {
             if (level == null || level.orders() == null || level.orders().isEmpty()) {
@@ -277,7 +256,7 @@ public class SnapshotLoader {
                         + ", price=" + level.price());
             }
             for (BookOrderSnapshot order : level.orders()) {
-                validateBookOrder(book, order, side, OrderType.LIMIT, level.price(), seen, path);
+                validateBookOrder(book, order, side, OrderType.LIMIT, level.price(), path);
             }
         }
     }
@@ -287,7 +266,6 @@ public class SnapshotLoader {
                                    OrderSide side,
                                    OrderType type,
                                    long price,
-                                   Set<Long> seen,
                                    Path path) {
         if (order == null) {
             throw fail(path, "book contains null order: " + book.symbol());
@@ -320,10 +298,6 @@ public class SnapshotLoader {
             throw fail(path, "book order symbol mismatch: book=" + book.symbol()
                     + ", orderId=" + order.orderId() + ", orderSymbol=" + order.symbol());
         }
-        if (!seen.contains(order.orderId())) {
-            throw fail(path, "resting order is not in seenOrderIds: " + book.symbol()
-                    + ", orderId=" + order.orderId());
-        }
         parseInstant(order.placedAt(), path, "book.placedAt=" + order.orderId());
     }
 
@@ -337,20 +311,14 @@ public class SnapshotLoader {
      *   <li>委托的 {@code filledQuantity + 挂单剩余量 == quantity}，防止成交进度与
      *       订单簿剩余量不一致；</li>
      *   <li>进行中的委托（{@code PAID}，或 {@code finalAt} 为空的 {@code PARTIALLY_FILLED}）
-     *       必须仍在订单簿中；</li>
-     *   <li>已进入终态的委托（{@code FILLED} / {@code CANCELED} / {@code finalAt} 非空的
-     *       {@code PARTIALLY_FILLED}）必须出现在同 symbol 订单簿的 seenOrderIds 中，
-     *       证明它确实进入过撮合引擎。</li>
+     *       必须仍在订单簿中。</li>
      * </ul>
      */
     private void validateCrossReferences(SnapshotPayload payload,
                                          Map<Long, OrderSnapshot> orderById,
-                                         Map<String, OrderBookSnapshot> bookBySymbol,
                                          Path path) {
         Set<Long> restingIds = new HashSet<>();
-        Map<String, Set<Long>> seenBySymbol = new HashMap<>(bookBySymbol.size() * 2);
         for (OrderBookSnapshot book : payload.books()) {
-            seenBySymbol.put(book.symbol(), new HashSet<>(book.seenOrderIds()));
             for (PriceLevelSnapshot level : book.bids()) {
                 for (BookOrderSnapshot bookOrder : level.orders()) {
                     validateCrossReference(bookOrder, orderById, restingIds, path);
@@ -376,19 +344,6 @@ public class SnapshotLoader {
             if (open && !restingIds.contains(order.orderId())) {
                 throw fail(path, "open order is not resting in a book: orderId="
                         + order.orderId() + ", status=" + order.status());
-            }
-            boolean reachedEngine = open
-                    || order.status() == OrderStatus.FILLED
-                    || order.status() == OrderStatus.CANCELED
-                    || order.status() == OrderStatus.PARTIALLY_FILLED;
-            if (reachedEngine) {
-                OrderBookSnapshot book = bookBySymbol.get(order.symbol());
-                Set<Long> seen = seenBySymbol.get(order.symbol());
-                if (book == null || seen == null || !seen.contains(order.orderId())) {
-                    throw fail(path, "order missing from book seenOrderIds: orderId="
-                            + order.orderId() + ", symbol=" + order.symbol()
-                            + ", status=" + order.status());
-                }
             }
         }
     }

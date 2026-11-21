@@ -8,8 +8,8 @@ import java.util.List;
 /**
  * 委托侧「进程内撮合 + 成交清算」的处理结果。
  *
- * <p>{@link Outcome#MATCHED} 表示首次撮合并生成了输出；{@link Outcome#DUPLICATE_IGNORED}
- * 表示撮合引擎按 orderId 返回 duplicate（重复回执/回滚重投），本次不产生输出。
+ * <p>{@link Outcome#MATCHED} 表示本次撮合并生成了输出；{@link Outcome#DUPLICATE_IGNORED}
+ * 表示本次跳过撮合（例如委托正在撤单），不产生输出。
  *
  * <p>{@code matchPairEvents} 对每笔成交都有一条，且必然已同步生成结算命令；
  * {@code historyEvents} 是本次清算中进入终态的 taker / maker 委托快照（成交至

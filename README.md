@@ -22,7 +22,7 @@
 | 接入层 | Spring MVC / Spring WebSocket / Netty | — | REST 下单、交易对/余额/行情查询、管理端充值已实现（`/api/v1`）；盘口 WebSocket 实时推送已实现（`/ws/orderbook`）；WebSocket 下单/撤单已实现（`/ws/trade`，Aeron IPC）；Netty TCP 网关（规划） |
 | 消息 / 持久化 | Apache Kafka | broker **4.4.0** / client **4.2.2** | 直接使用 `org.apache.kafka:kafka-clients`（不引入 Spring Kafka）；冻结回执、单用户结算与行情事件，详见「持久化组件（当前实现与规划）」；本地单节点已装，见「本地 Kafka 环境（4.4.0）」 |
 | 查询投影 | QuestDB（当前）/ ClickHouse / PostgreSQL | — | 异步写入，不进撮合热路径 |
-| 前端 | React + Vite + lightweight-charts | — | `web/` 演示前端（已实现）：币币交易（交易对、余额、下单、多周期 K 线、最新成交）+ 后台管理（交易对、流水、委托历史、成交记录、K 线、备份） |
+| 前端 | React + Vite + lightweight-charts | — | `web/` 演示前端（已实现）：币币交易（交易对、余额、下单、多周期 K 线、最新成交）+ 后台管理（交易对、流水、委托历史、异常订单、成交记录、K 线、备份） |
 
 > **基线口径：JDK 21 + Spring Boot 4.1.2 + Maven 3.6.3+**。
 > 撮合内核（`com.me.matching.entity` / `service`）仍是零第三方依赖、纯 JDK，不引入 Spring/Kafka；它现在是**委托与撮合模块的进程内子包**，可独立编译、单测与压测。
@@ -96,7 +96,7 @@ Kafka me.order.freeze-results-batch（8 分区，key=symbol，每个 symbol 一�
   │ ③④ 委托与撮合模块消费冻结回执批量消息
   ▼
 ③④ 委托模块 order 冻结回执消费端
-  │ 顺序推进委托（ACCEPTED → PAID / REJECTED），生成撮合单
+  │ 顺序推进委托（ACCEPTED → PAID；冻结失败则移除），生成撮合单
   │ 聚合撮合单，在引擎对象锁内调用 MatchingEngine.place()
   ▼
 MatchingEngine（订单簿，价格-时间优先，M0 集合版）
@@ -126,9 +126,9 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 
 | 层 | 组件 | 作用 | 关键配置 |
 |---|---|---|---|
-| **订单 / 撮合状态** | **进程内内存** | 委托状态机、订单簿、去重缓存；当前不持久化 | 进程重启丢失（演示口径） |
+| **订单 / 撮合状态** | **进程内内存** | 委托状态机、订单簿；当前不持久化 | 进程重启丢失（演示口径） |
 | **冻结 / 结算消息** | **Kafka `me.account.commands` / `me.account.order-freeze-commands-batch` / `me.order.freeze-results-batch` / `me.account.settlements-batch` / `me.account.offset-seq-batch` / `me.order.offset-seq-batch` / `me.funds-batch` / `me.order.history-batch`** | 资金命令、冻结命令/回执、单用户结算命令、账户/委托操作全局序列（输入 offset → seq）、资金流水、委托历史；当前用于传输与审计，快照恢复后按 seq 回溯 | 8 分区；本地 RF=1，RF=3 为生产规划；`acks=all`，幂等 Producer |
-| **订单簿快照（温态）** | **本地 NVMe + 可选 S3** | 订单簿 + 活单 + 去重表 + offset，加速恢复 | 规划；每 1000 万条/15s，CRC 校验，保留 3 份 |
+| **订单簿快照（温态）** | **本地 NVMe + 可选 S3** | 订单簿 + 活单 + offset，加速恢复 | 规划；每 1000 万条/15s，CRC 校验，保留 3 份 |
 | 撮合对输出 | Kafka `me.match-pair-batch`（order 生产） | 成交 tick；行情模块聚合 K 线，admin 归档用户成交记录 | 本地 RF=1；RF=3 为生产规划 |
 | 查询投影 | QuestDB（当前）/ ClickHouse / PostgreSQL（规划） | 流水、委托历史、用户成交、成交 / K 线审计与查询 | 异步，不进热路径 |
 
@@ -139,8 +139,8 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 1. 撮合在委托模块冻结回执流程中进程内执行；冻结回执消费端顺序推进委托状态与成交清算，撮合阶段在引擎对象锁内按回执顺序串行，保证按 symbol 过滤后的价格-时间优先；`me.order.commands-batch` 与 `me.account.order-freeze-commands-batch` 都按 symbol 分区并可多 consumer 并行，同一 symbol 仍由单分区/单 consumer 串行处理；充值等非冻结资金命令留在 `me.account.commands`（key=userId）
 2. 撮合在冻结回执线程内同步完成；行情、结算、K 线通过 Kafka 异步解耦
 3. 订单簿**先集合版、后数组化**：M0 用 `TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 索引，先把正确性与确定性跑通；数组化（分页价格梯 + 两级位图 + 64B 订单槽 + 侵入式 FIFO，全 O(1)、零分配）列为 M3，换实现不动 `OrderBook` 接口
-4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，账户拒绝按记录身份缓存、资金流水按 eventId 去重、QuestDB 按 poll 批次批量写入
-5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，同一订单的重复回执由匹配引擎按 `orderId` 去重，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照/内存恢复列为后续计划
+4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水按 eventId 去重、QuestDB 按 poll 批次批量写入
+5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照/内存恢复列为后续计划
 6. 资金预占前置，撮合器只接收已冻结订单
 7. 背压快速失败（Kafka buffer / consumer lag 水位），绝不无限排队
 
@@ -172,7 +172,7 @@ Matching Engine/                     # 工作区根
 │   └── src/main/resources/          # application.yml
 ├── doc/
 │   ├── mysql/                       # 币种 / 交易对建表与种子数据
-│   └── questdb/                     # QuestDB 表脚本（ord_history 委托历史）
+│   └── questdb/                     # QuestDB 表脚本（ord_history 委托历史、ord_abnormal 异常订单）
 ├── loadtest/                        # 压测报告
 │   └── TEST-REPORT.md               # 撮合引擎压测报告
 ├── web/                             # React + Vite 演示前端（币币交易 + 后台管理）
@@ -291,6 +291,10 @@ pwsh -File .\stop-kafka.ps1
    `app.currency.ingress.flush-interval-ms`（默认 **50ms**）触发一次 flush；
 3. flush 时把 map 中所有 symbol 分别封装成一条 `OrderCommandBatch`（`key=symbol`），
    由单实例幂等 producer 异步发送到 `me.order.commands-batch`，不等待 broker ack。
+   同步入队失败（缓冲区满 / 等元数据超时等）按
+   `app.currency.ingress.send-retries`（默认 **2**）做有界重试；重试耗尽后把该 symbol
+   整批命令以 `REJECTED` 写入 `me.order.history-batch`，由 admin 归档到 QuestDB
+   `ord_history`，使 `by-request-id` 能区分“从未收到”和“已受理但被丢弃”。
 
 同一 symbol 的命令在批次内保序，批次之间也按聚合线程的发送顺序进入同一分区；
 不同 symbol 仍可按分区并行消费，价格-时间优先不变。ring 槽位默认 65536，必须是 2 的幂。
@@ -334,9 +338,9 @@ pwsh -File .\stop-kafka.ps1
   （停止全部 consumer、HTTP 统一返回 503），abort 当前事务后线程退出，进程等待外部监控重启；
   失败批次可能已经修改内存状态，重启丢弃脏状态。有状态 stage 的 committer 失败时还会异常
   完成队列中所有未提交包，避免 runner 永久等待。
-- `AccountOperationService`（三条账户输入链路共用）：充值 / 扣账按 `(topic, partition, offset)`、成交结算按 `(topic, partition, offset, index)` 缓存拒绝结果。批量在拒绝后仍继续处理后续记录，后者可能改变余额；整批重投时复现原拒绝，避免“先拒绝、后入账”被重算成成功。冻结链路不缓存拒绝，重投会重新执行并回执。
+- `AccountOperationService`（三条账户输入链路共用）：不按记录身份缓存拒绝结果。整批回滚后的重投会按当时的余额重新执行，可能出现“先拒绝、后入账”被重算成成功；结算被拒绝时直接抛错进入 fatal，等待重启与恢复。
 - `FundsFlowConsumer`：按 `eventId` 去重（`funds_flow` 无 QuestDB DEDUP），整批 `insertBatch` 成功后才记录本批 eventId，整批重投不产生重复行；极端情况下 batch 已写入前缀行后才失败，重投可能重复该前缀。
-- `OrderOperationService`（下单 / 冻结回执 / 撤单三条链路共用）：业务执行迁到 service 后保持原有幂等语义；演示版不缓存撮合输出，重复回执由撮合引擎按 `orderId` 返回 duplicate（`DUPLICATE_IGNORED`），不会重复产生行情/结算；若上一次事务未提交，重投可能丢输出（后续由备份消息/内存恢复解决）。
+- `OrderOperationService`（下单 / 冻结回执 / 撤单三条链路共用）：业务执行迁到 service 后保持原有幂等语义；演示版不缓存撮合输出，冻结成功回执只允许推进 `ACCEPTED → PAID` 一次，重复成功回执按委托状态忽略，不会重复产生行情/结算；若上一次事务未提交，重投可能丢输出（后续由备份消息/内存恢复解决）。
 - `MarketDataListener`：`md_trade` DEDUP 与 K 线 offset 水位保证批量重投幂等。
 - `OrderCommandListener`：每个批次只查一次币种表，并按 symbol 在批内缓存交易对，消除逐条 2 次 MySQL 查询。
 
@@ -451,6 +455,13 @@ curl -G http://localhost:9000/exec `
   - 数据来自 admin 模块消费 `me.order.history-batch` 后归档的 QuestDB `ord_history`；
     委托模块在撤单推进或成交清算到 `FILLED` 时产出事件，与消费 offset 同事务发送。
   - 建表脚本见 `doc/questdb/ord_history.sql`。
+- **异常订单列表**：`GET /api/v1/admin/abnormal-orders?userId=1001&symbol=BTC-USDT&limit=100`
+  - 参数均可选；结果按 `failed_at` 倒序；`limit` 缺省 100、上限 1000。
+  - 数据由币币模块在自己的下单 producer 异步回调中直接写入 QuestDB `ord_abnormal`：
+    投递失败（重试耗尽 / 超过 delivery timeout 等）时留存整批 `OrderCommand`，不重发、
+    不做 orderId / requestId 去重，用于排查“202 之后既没有终态也没有拒绝记录”的订单；
+    admin 只负责查询。
+  - 建表脚本见 `doc/questdb/ord_abnormal.sql`。
 - **成交记录列表**：`GET /api/v1/admin/user-trades?userId=1001&symbol=BTC-USDT&role=TAKER&limit=100`
   - 参数均可选；`role` 只接受 `TAKER`（主动成交）/ `MAKER`（被动成交），结果按
     `executed_at` 倒序；`limit` 缺省 100、上限 1000。
@@ -469,15 +480,15 @@ curl -G http://localhost:9000/exec `
     「每 (userId, currency) 的未成交委托剩余冻结 == 账户冻结」后写入本地 JSON 文件。
   - 返回 `backupId`、`path`、`fileSizeBytes`、`accountSeq` / `orderSeq` 水位、账户 /
     委托 / 订单簿 / offset 数量与 SHA-256 校验和；并发调用返回 409，引擎 fatal /
-    排空超时 / 一致性校验失败返回 503。快照只包含内存中仍保留的委托（未完成 +
-    `REJECTED`）；终态委托在历史事件发布后已从委托内存移除，按 requestId 查询回退到
+    排空超时 / 一致性校验失败返回 503。快照只包含内存中仍保留的未完成委托；终态委托在
+    历史事件发布后已从委托内存移除，冻结失败的委托不保留，按 requestId 查询回退到
     QuestDB `ord_history`。
   - 每次成功快照同时写入 MySQL `snapshot_backup`（文件路径、大小、校验和、seq 水位、
     统计信息）和 `snapshot_backup_offset`（六条状态机输入 topic 的逐分区 next offset）；
     建表脚本见 `doc/mysql/snapshot_backup.sql`。主表 + offset 表在同一事务写入。
   - 输出目录由 `app.snapshot.directory`（环境变量 `SNAPSHOT_DIR`）配置，默认 `./snapshots`。
     文件记录六条状态机输入 topic 的 next offset、seq 水位、结算 ID 生成器与订单簿
-    `seenOrderIds` / `nextTradeId`，以及格式版本 2 新增的两个 offset-seq topic 在切点的
+    `nextTradeId`，以及格式版本 2 新增的两个 offset-seq topic 在切点的
     逐分区端位点（`replayCheckpoints`），供启动恢复使用。
 - **快照列表**：`GET /api/v1/admin/snapshots?limit=50`
   - 按 id 倒序返回 MySQL 中的快照记录；`limit` 缺省 50、上限 200。
@@ -592,8 +603,9 @@ curl "http://localhost:8080/api/v1/currency/user-trades?userId=1001&limit=50"
 2. **发出冻结命令**：委托模块按 symbol 分组，向 `me.account.order-freeze-commands-batch`
    （`key=symbol`）发送 `OrderFreezeCommandsBatch`（每个 symbol 一条，元素为 `FundsCommand`）：
    - `logType=ORDER_FREEZE`，`requestId=order-freeze:<orderId>`，`refId=orderId`；
-   - 限价买单按 `price × quantity × 10^quoteScale / 10^(priceScale + quantityScale)` 换算成
-     计价币**原始最小单位**后冻结（`quoteScale` 是计价币 `raw_scale`）；卖单冻结基础币
+   - 限价买单按 `ceil(price × quantity × 10^quoteRawScale / 10^(priceScale + baseRawScale))`
+     换算成计价币**原始最小单位**后冻结（`baseRawScale` / `quoteRawScale` 是基础币 / 计价币
+     的账本 `raw_scale`，与账户余额单位一致；`priceScale` 只是价格 tick）；卖单冻结基础币
      `quantity`（基础币 raw 单位）；
    - 市价买入冻结前端提交的 `amount`（卖一价，没有卖一则最新价 × 1.05 × 数量）。
      撮合时按实际卖价把预算换算成可买数量，未用完的金额在撮合结束后退回。
@@ -601,30 +613,29 @@ curl "http://localhost:8080/api/v1/currency/user-trades?userId=1001&limit=50"
    按 symbol 分组回执到 `me.order.freeze-results-batch`（`key=symbol`），与消费 offset、
    `me.funds-batch` 流水同事务提交。
 4. **更新为已支付**：委托模块消费回执，成功时 `ACCEPTED → PAID`（`seq+1`）；
-   余额不足时 `ACCEPTED → REJECTED`，不撮合。
+   余额不足时委托直接从内存和 requestId 索引中移除，不撮合。
 5. **进程内撮合与清算**：冻结回执消费端顺序推进委托状态
-   （`ACCEPTED → PAID / REJECTED`），生成撮合单；按原回执顺序聚合后由
+   （`ACCEPTED → PAID`；冻结失败则移除），生成撮合单；按原回执顺序聚合后由
    `OrderMatchingService.matchBatch` 在引擎对象锁内调用 `MatchingEngine.place()`，收集成交对；
    再顺序调用 `OrderMatchingService.clear`（内部 `OrderService.onTrade` /
-   `completeMarketOrder`），最后在同一个冻结回执监听事务里发布 `me.match-pair-batch` 与
+   `OrderService.complete`），最后在同一个冻结回执监听事务里发布 `me.match-pair-batch` 与
    `me.account.settlements-batch`。不再写 `me.orders`，也不再由 matching 模块消费 Kafka。
    引擎对象锁覆盖撮合与清算两个阶段，撤单的引擎阶段会等待，避免与清算交错。
    - 冻结回执重复是正常路径：账户模块对重复 `requestId` 会再次发布回执，并可能再次执行冻结
-     （演示版不做 requestId 防重）。委托已 `PAID` / `PARTIALLY_FILLED` / `FILLED` 时仍返回
-     `placedEvent`，由撮合引擎按 `orderId` 返回 duplicate，**不再产生行情/结算**
-     （演示版不做记录身份重放缓存）。
+     （演示版不做 requestId 防重）。只有处于 `ACCEPTED` 的委托会推进为 `PAID`；委托已是
+     `PAID` / `PARTIALLY_FILLED` / `FILLED` 时，重复成功回执按状态忽略，**不再产生行情/结算**。
    - 回滚重投若上一次撮合输出未提交，可能丢失该输出；后续用备份消息 + 内存状态恢复解决。
 
 - **命令字段**：`requestId`（命令标识；演示版不做 requestId 级防重）、`orderId`、`userId`、`symbol`（`BASE-QUOTE`）、
   `side`（`BUY` / `SELL`）、`type`（`LIMIT` / `MARKET`）、`price`、`quantity`、`amount`，以及
-  `priceScale` / `quantityScale` / `quoteScale`。价格按 `10^-priceScale`、数量按
-  `10^-quantityScale` 存储；`quantityScale` 等于基础币 `raw_scale`，`quoteScale`
-  等于计价币 `raw_scale`，金额按计价币 `10^-quoteScale` 的原始整数换算
+  `priceScale` / `baseRawScale` / `quoteRawScale`。价格按 `10^-priceScale`（交易对 tick）、
+  数量按 `10^-baseRawScale`、金额按 `10^-quoteRawScale` 存储；`baseRawScale` /
+  `quoteRawScale` 是基础币 / 计价币的账本 `raw_scale`，与账户余额单位一致
   （见 `com.me.shared.money.Amounts`）。amount 的展示精度由 `priceScale` 决定，
   与计价币 `scale` 的展示上限解耦。
-  数量必须是对齐最小步长 `10^max(0, priceScale + quantityScale - quoteScale)` 的整数倍；
-  否则与不同 maker 价格成交时金额可能无法整除成计价币原始单位，入口直接返回
-  `QUANTITY_STEP_INVALID`（例如 BTC-USDT 的步长是 `10^4`，即 0.0001 BTC）。
+  **金额不再要求整除**：下单冻结按 `ceil`，撮合成交按 `floor`；金额为 0 的成交按粉尘
+  处理（不产生成交，订单按终态收尾并退回未使用冻结）。因此数量不需要对齐全局步长，
+  不再返回 `QUANTITY_STEP_INVALID`。
 - **参数校验**：`requestId` / `orderId` / `userId` / `symbol` / `side` / `type` 必填且合法，
   `requestId` 最长 128 字符；`symbol` 必须是 `BASE-QUOTE` 形式；限价单 `price > 0`，
   市价单 `price = 0`，`quantity > 0`；市价买入必须携带 `amount > 0`（计价币冻结预算），
@@ -665,9 +676,10 @@ curl "http://localhost:8080/api/v1/orders?userId=1001&limit=20"
 `GET /api/v1/orders/by-request-id?userId=1001&requestId=req-1`
 
 - `userId` / `requestId` 必填；`requestId` 最长 128 字符。
-- 先查委托模块内存中的当前委托（任意状态，包含 `REJECTED`，以及仍在内存中的已成交 /
-  已撤销委托），未命中再通过币币模块的 `OrderHistoryLookupService` 查询 QuestDB
-  `ord_history`。两处都没有返回 **404 + `ORDER_NOT_FOUND`**。
+- 先查委托模块内存中仍保留的委托，未命中再通过币币模块的 `OrderHistoryLookupService`
+  查询 QuestDB `ord_history`。冻结失败的委托不保留在内存，也未归档到历史；下单入口在
+  Kafka 同步入队失败且重试耗尽时会把整批命令写成 `REJECTED` 历史，两处都没有时
+  返回 **404 + `ORDER_NOT_FOUND`**。
 - 响应 `source` 表示命中位置：`CURRENT`（当前内存）或 `HISTORY`（已归档终态）。
 - 同一用户重复使用同一 `requestId` 时返回 `orderId` 最大（最新）的一笔；当前委托的
   `finalAt` 只在终态时非空（进行中的 `PARTIALLY_FILLED` 为空），历史委托只包含终态：
@@ -699,8 +711,8 @@ curl "http://localhost:8080/api/v1/orders/by-request-id?userId=1001&requestId=re
   "frozenCurrency": "USDT",
   "frozenAmount": 100000,
   "priceScale": 2,
-  "quantityScale": 8,
-  "quoteScale": 6,
+  "baseRawScale": 8,
+  "quoteRawScale": 6,
   "seq": 1,
   "createdAt": "2026-11-18T00:00:00Z",
   "finalAt": null
@@ -730,7 +742,7 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 - **可撤状态**：`PAID`（已冻结、已进入撮合）与仍在进行中的 `PARTIALLY_FILLED`
   （`finalAt` 为空）；`ACCEPTED` 仍在冻结回执途中，此阶段的撤单会被**静默忽略**
   （命令已接收但不生效），委托仍可能进入 `PAID` 并成交；已收尾的部分成交、
-  `FILLED` / `CANCELED` / `REJECTED` 不再产生解冻。
+  `FILLED` / `CANCELED` 以及冻结失败已移除的委托不再产生解冻。
 - **结果确认**：撤单是否生效以委托状态为准；收到 202 后应查询委托，`CANCELED`
   或带 `finalAt` 的 `PARTIALLY_FILLED` 才表示撤单已生效。
 - **撤单终态**：没有成交量的委托进入 `CANCELED`；有成交量的委托保持 `PARTIALLY_FILLED`
@@ -776,10 +788,10 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 > 的 offset 启动，会因消息格式不匹配而反序列化失败。
 
 下单后的可观测信号：`me.match-pair-batch` 可消费到撮合对，`me.account.settlements-batch`
-可消费到结算命令，`me.orders` / `me.trades` 不再有新增消息。未充值或余额不足时，委托状态为
-`REJECTED`，不会撮合，可通过 `GET /api/v1/orders/by-request-id?userId=...&requestId=...`
-查询（内存保留 `REJECTED`；`FILLED` / `CANCELED` 等终态委托在历史事件发布后已从内存移除，
-按 requestId 查询回退到 QuestDB `ord_history`；`GET /api/v1/orders` 只返回未完成委托）。
+可消费到结算命令，`me.orders` / `me.trades` 不再有新增消息。未充值或余额不足时冻结失败，
+委托直接从内存移除、不会撮合，按 requestId 查询返回 404；`FILLED` / `CANCELED` 等终态委托
+在历史事件发布后已从内存移除，按 requestId 查询回退到 QuestDB `ord_history`；
+`GET /api/v1/orders` 只返回未完成委托。
 下单接口每次请求都由服务端生成新的 `orderId`，重复发送同一个 `requestId` 会产生新委托；
 `me.order.commands-batch` 是应用内部 topic，只由币币模块的批量 producer 写入，不支持外部
 生产者直写。`orderId` 由下单入口统一生成且每单唯一，委托模块不做重复校验。
@@ -806,12 +818,12 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
   - `OrderServiceImpl` 不再缓存 `appliedRequests` / `appliedTrades`；
   - `AccountServiceImpl` 不再缓存 `appliedRequests` / `appliedSettlements`；
   - `OrderMatchingServiceImpl` 不再缓存 `MatchResult` / 行情 / 结算输出；
-  - 同一订单重复回执由 `MatchingEngine.place()` 按 `orderId` 返回 duplicate，
-    结果为 `DUPLICATE_IGNORED`，不重复发行情/结算；
-  - 成交重复调用由订单状态（已 `FILLED`）拒绝；**部分成交的重复回执不保证去重**。
+  - 冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次；重复成功回执按委托状态
+    忽略，不重复发行情/结算；
+  - 成交重复调用由订单状态拒绝。
 - Kafka 事务仍保证：已提交事务内的输出与 offset 原子提交；事务回滚后的重投可能丢失上一次
   未提交的撮合输出，这是演示版的取舍。
-- 代价：订单不再写入 Kafka 事实源；订单/订单簿/幂等状态都是内存态，进程重启丢失。
+- 代价：订单不再写入 Kafka 事实源；订单/订单簿都是内存态，进程重启丢失。
 
 ### 备份消息 + 内存状态恢复
 
@@ -827,7 +839,7 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 
 后续可继续补齐：
 
-1. **持久化幂等**：用恢复后的状态替代当前内存拒绝缓存，实现模块级 exactly-once/重投重放；
+1. **持久化幂等**：用恢复后的状态实现模块级 exactly-once/重投重放；
 2. **运行中恢复**：目前只支持启动恢复，热恢复需要停止 consumer / committer 并清空状态，
    风险较高，暂不提供；
 3. **快照配置一致性**：交易对 / 币种精度配置在快照之后变更会影响重放结果，必要时把配置
@@ -849,17 +861,20 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
    卖单退回未成交的基础币）。市价单不与其他市价单撮合。
 3. **市价买入（`frozenAmount > 0`）是金额驱动的即时单**：每笔成交量还要满足
    「剩余预算 ÷ 卖价」，预算买不起下一单位即停止，剩余预算同样退回。
-4. 限价单撮合后的剩余量挂入本方价格梯。
-5. 每笔成交**以数量为基准**：成交量 = `min(新单剩余量, 挂单剩余量)`；金额 = 成交量 × 成交价，
-   再按 `priceScale / quantityScale / quoteScale` 换算成计价币最小单位。
-6. 成交价：取挂单（maker）的限价；市价单没有价格，成交价完全由对手方限价决定。
+4. 限价单撮合后的剩余量挂入本方价格梯；剩余量在本方限价下也永远算不出非零金额时不挂单。
+5. 每笔成交**以数量为基准**：成交量 = `min(新单剩余量, 挂单剩余量)`；金额 =
+   `floor(成交量 × 成交价 × 10^quoteRawScale / 10^(priceScale + baseRawScale))`。
+6. **粉尘规则**：金额 floor 为 0 的成交不产生；挂单剩余在成交后变成粉尘时由引擎从簿中
+   移除，taker 剩余是粉尘时不挂单。两类订单都由委托模块按终态收尾，并按
+   `frozenAmount - 已结算`（买单）/ `quantity - 已成交`（卖单）退回未使用冻结。
+7. 成交价：取挂单（maker）的限价；市价单没有价格，成交价完全由对手方限价决定。
 
 ### 事件链路
 
 - 委托模块冻结回执 consumer（group `order-freeze-result-consumer`，当前 2 个 runner，
   按 symbol 分区分配）先顺序推进委托状态，再调用
   `OrderMatchingService.matchBatch(List<OrderPlacedEvent>)`，按原顺序在引擎对象锁内撮合；
-- `MatchingEngine.place()` 同步返回 `MatchResult`，按 `orderId` 幂等去重；
+- `MatchingEngine.place()` 同步返回 `MatchResult`；同一委托只会在 `ACCEPTED → PAID` 时进入一次；
 - 成交清算顺序调用 `OrderMatchingService.clear`，委托状态推进后再聚合发送输出；
 - 委托模块先按 symbol 分组发布 `me.match-pair-batch` 撮合对批量消息，再按 userId slot 分组发布
   `me.account.settlements-batch` 结算批量消息（`amount` 已按交易对 / 币种 raw_scale 换算成计价币原始最小单位）；
@@ -876,7 +891,7 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
    `OrderService.onTrade()`，不再消费 `me.trades`：
    - taker、maker 两笔委托同时推进 `filledQuantity`；
    - 状态 `PAID → PARTIALLY_FILLED → FILLED`，每次推进 `seq + 1`；
-   - 成交对不做内存幂等缓存；重复清算由订单状态（已全部成交）拒绝，部分成交的重复回执不保证去重。
+   - 成交对不做内存幂等缓存；重复清算由订单状态拒绝。
 3. **两条单用户命令**：每笔成交拆成买方、卖方两条 `TradeSettlementCommand`，按 userId slot
    分组、以 `key/partition=slot` 写入 `me.account.settlements-batch`
    （group `account-trade-settlement-consumer`），每条命令取一个独立的进程内计数器 `requestId`：
@@ -922,8 +937,8 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 
 ### 幂等与事务
 
-- 成交对（演示版）：委托模块不缓存清算结果；重复回执由撮合引擎 `orderId` 去重，
-  已全部成交的重复成交由订单状态拒绝；部分成交重投不保证去重。
+- 成交对（演示版）：委托模块不缓存清算结果；冻结成功回执只推进 `ACCEPTED → PAID` 一次，
+  重复成功回执按委托状态忽略；重复成交由订单状态拒绝。
 - 结算消息：`requestId` 由委托模块的进程内 `AtomicLong` 计数器生成（当前毫秒时间戳起步，避免每笔成交做两次 Long 转字符串 + 拼接），仅用于日志/审计/资金流水；演示版账户模块不做 requestId 防重，重投会再次执行。计数器后续随内存状态持久化/恢复。
 - `me.order.freeze-results-batch` 消费 offset、`me.match-pair-batch` 撮合对与结算批量消息同事务提交；发送失败回滚 offset，重投会重发同一批消息。
 - 账户结算成功时每条资金腿生成一条 `me.funds-batch` 流水（4~5 条/成交），与消费 offset 同事务。
@@ -1307,9 +1322,9 @@ mysql --default-character-set=utf8mb4 -uadmin -padmin db_exchange < doc/mysql/sn
 Disruptor；聚合线程按 symbol 维护 `Map<String, List<OrderCommand>>`，任一 symbol 达到
 2000 条或 50ms 后将 map 中所有 symbol 分别组装成 `OrderCommandBatch`，按 symbol 写入
 Kafka `me.order.commands-batch`（`key=symbol`，**不同步创建委托、不冻结资金**）；委托模块的
-`OrderCommandListener` 消费命令，是**唯一接单入口**。价格按 `10^-priceScale`、数量按
-`10^-quantityScale` 的整数提交；冻结 / 成交金额由后端按
-`priceScale / quantityScale / quoteScale` 换算成计价币最小单位：
+`OrderCommandListener` 消费命令，是**唯一接单入口**。价格按 `10^-priceScale`、数量按交易对
+`quantityScale` 的整数提交，入账时换算成基础币 `raw_scale`；冻结按 `ceil`、成交按 `floor`
+换算成计价币 `raw_scale` 最小单位：
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/currency/orders \
@@ -1333,16 +1348,17 @@ curl -X POST http://localhost:8080/api/v1/currency/orders \
 - **接口内同步部分**：基础字段校验 → 交易对存在且上线 → 最小下单量 / 金额 → 金额溢出 →
   `orderId` 由币币模块生成（`OrderIdGenerator`）、`requestId` 缺省生成 → 非阻塞写入
   Disruptor（**不等待 Kafka 聚合或 broker ack**；202 只表示命令已进入 ring，ring 满时返回 503）。
-- **异步部分**：Kafka broker ack、委托保存、`ACCEPTED → PAID / REJECTED`、进程内撮合、
-  成交清算全部由委托模块消费 `me.order.commands-batch` 后推进。余额不足（`REJECTED`）、
-  成交状态、冻结失败等都不会通过本接口返回，可通过 `GET /api/v1/orders` 观察。
+- **异步部分**：Kafka broker ack、委托保存、`ACCEPTED → PAID`（冻结失败则移除）、进程内撮合、
+  成交清算全部由委托模块消费 `me.order.commands-batch` 后推进。余额不足、成交状态等都不会
+  通过本接口返回；冻结失败的委托不保留，可通过 `GET /api/v1/orders` 观察未完成委托。
 - **模块边界**：币币模块不 import / 调用任何 `com.me.order` 类型或服务；
   `OrderCommandListener` 是唯一接单入口。
 - **字段**：`requestId` 缺省时服务端生成 UUID，客户端重试应带上；<b>`orderId` 始终由币币模块
   生成，请求不接受客户端指定</b>。
 - **校验错误**（`400 Bad Request`）：`SYMBOL_NOT_FOUND`、`SYMBOL_NOT_TRADING`、
-  `BELOW_MIN_ORDER_QUANTITY`、`BELOW_MIN_ORDER_AMOUNT`、`QUANTITY_STEP_INVALID`、
-  `PRICE_SCALE_EXCEEDS_RAW_SCALE`、`PRICE_REQUIRED_FOR_LIMIT`、
+  `BELOW_MIN_ORDER_QUANTITY`、`BELOW_MIN_ORDER_AMOUNT`、
+  `PRICE_SCALE_EXCEEDS_RAW_SCALE`、`QUANTITY_SCALE_EXCEEDS_RAW_SCALE`、
+  `PRICE_REQUIRED_FOR_LIMIT`、
   `PRICE_NOT_ALLOWED_FOR_MARKET`、`QUANTITY_INVALID`、
   `AMOUNT_OVERFLOW`、`AMOUNT_REQUIRED_FOR_MARKET_BUY`、`AMOUNT_NOT_ALLOWED` 等。
 - **同步入队失败**（producer 已关闭、序列化失败、缓冲区满等）返回
@@ -1549,6 +1565,7 @@ app:
 | 用户历史成交 | `GET /api/v1/currency/user-trades` | 5s |
 | 后台流水管理 | `GET/DELETE /api/v1/admin/funds-flows` | 手动 |
 | 后台委托历史 | `GET /api/v1/admin/order-history` | 手动 |
+| 后台异常订单 | `GET /api/v1/admin/abnormal-orders` | 手动 |
 | 后台成交记录 | `GET /api/v1/admin/user-trades` | 手动 |
 | 后台 K 线管理 | `GET/DELETE /api/v1/admin/klines` | 手动 |
 | 机器人自动交易 | `GET /api/v1/bot/status` + `POST /api/v1/bot/enable` / `disable` | 3s（状态）/ 手动 |
@@ -1576,13 +1593,14 @@ app:
   提交前还用轮询到的余额快照校验冻结金额 / 数量：不足时展示「可用余额不足」及差额，
   并主动刷新余额后让用户重试；最终仍以后端冻结回执为准）；自动生成 `requestId` 仅作命令
   标识，演示版不用于防重。
-- **后台管理**：左侧为「交易对 / 流水 / 委托历史 / 成交记录 / K 线 / 备份」子栏目。流水按用户 /
+- **后台管理**：左侧为「交易对 / 流水 / 委托历史 / 异常订单 / 成交记录 / K 线 / 备份」子栏目。流水按用户 /
   币种 / 日志类型查询 QuestDB `funds_flow`，展示金额、余额前后值、原子操作与 `seq`；委托历史按
   用户 / 交易对 / 终态（撮合完成 / 部分成交 / 已撤销）查询 `ord_history`，展示方向、价格、数量、成交量与
-  `seq`；成交记录按用户 / 交易对 / 角色（主动 / 被动）查询 `user_trade`，展示成交号、委托号、
+  `seq`；异常订单按用户 / 交易对查询 `ord_abnormal`，展示 Kafka 异步投递失败的下单命令与错误信息；
+  成交记录按用户 / 交易对 / 角色（主动 / 被动）查询 `user_trade`，展示成交号、委托号、
   对手单号、方向、价格、数量与成交额；K 线按交易对 / 周期查询 `md_kline`，展示 OHLC、
   成交量、成交额与笔数。流水与 K 线子栏目提供「一键删除」，执行前二次确认，使用
-  `TRUNCATE TABLE` 清空对应投影；委托历史与成交记录只读。
+  `TRUNCATE TABLE` 清空对应投影；委托历史、异常订单与成交记录只读。
 - 「模拟登录 / 充值」弹框：「确认充值」调用 `POST /api/v1/admin/recharges` 为目标用户
   入账并切换为当前用户，弹框保持打开，可继续选择其他币种充值；「登录」只切换用户、
   不充值。资产面板提供「刷新余额」按钮。
@@ -1608,8 +1626,9 @@ npm run build      # 产物在 web/dist
 > 余额是内存态，重启后端会清零。本地演示可向 Kafka `me.account.commands` 发送
 > `DEPOSIT` 命令充值（见上文「本地验证」），前端 5 秒内会刷新出来。
 >
-> 价格按交易对 `priceScale`、数量按 `quantityScale`、余额 / 冻结 / 成交金额按币种
-> `raw_scale` 的整数口径传输；`scale` 只作为展示小数上限。前端负责展示值和小数输入的
-> 换算；订单冻结与成交金额按
-> `price × quantity × 10^quoteScale / 10^(priceScale + quantityScale)` 统一换算
-> （`quoteScale` 为计价币 `raw_scale`，amount 展示按 `priceScale`）。
+> 价格按交易对 `priceScale`、数量按交易对 `quantityScale` 提交，内部数量按基础币
+> `baseRawScale`、余额 / 冻结 / 成交金额按币种 `raw_scale` 的整数口径存储；
+> `scale` 只作为展示小数上限。前端负责展示值和小数输入的换算；订单冻结按
+> `ceil`、成交按 `floor` 换算成计价币原始最小单位（见
+> `com.me.shared.money.Amounts`；`baseRawScale` / `quoteRawScale` 为币种 `raw_scale`，
+> amount 展示按 `priceScale`）。

@@ -20,6 +20,13 @@ public record SnapshotFile(
      *
      * <p>版本 3 删除订单簿快照中的 {@code marketBids} / {@code marketAsks}：市价单改为
      * IOC，撮合后不挂单，未成交部分当次撤销并退款，订单簿中不再存在市价挂单。
+     *
+     * <p>版本 4 删除订单簿快照中的 {@code seenOrderIds}：撮合引擎不再维护已处理
+     * orderId 的去重集合，重复冻结回执由委托状态机忽略。
+     *
+     * <p>版本 5 将订单快照的 {@code quantityScale} / {@code quoteScale} 改名为
+     * {@code baseRawScale} / {@code quoteRawScale}，金额规则改为冻结 ceil、成交 floor，
+     * 与旧快照的字段和语义均不兼容。
      */
-    public static final int CURRENT_FORMAT_VERSION = 3;
+    public static final int CURRENT_FORMAT_VERSION = 5;
 }

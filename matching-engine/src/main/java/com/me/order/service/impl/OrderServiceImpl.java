@@ -46,8 +46,8 @@ import org.springframework.stereotype.Service;
  * 调用 {@link #apply(com.me.shared.order.OrderCommand)}，Kafka 是唯一的下单入口。
  *
  * <p>委托按 {@code orderId} 保存在 {@link ConcurrentHashMap} 中，不落库；终态委托在历史
- * 事件发布后从内存移除（按 requestId 查询回退到 QuestDB 历史委托），未完成与
- * {@code REJECTED} 委托保留。进程重启后未恢复的委托丢失。
+ * 事件发布后从内存移除（按 requestId 查询回退到 QuestDB 历史委托）；冻结失败的委托
+ * 直接从内存和 requestId 索引中移除，不保留拒绝记录。进程重启后未恢复的委托丢失。
  *
  * <p><b>命令投递语义</b>：{@code me.order.commands-batch} 只由应用内部的
  * {@code OrderCommandBatchPublisher} 写入（幂等 producer，不重发），消费端把输出与
@@ -57,13 +57,13 @@ import org.springframework.stereotype.Service;
  * <p>{@code userId + requestId → 最新 orderId} 的索引只服务于按 requestId 查询，
  * 不参与防重：同一 requestId 重复下单仍会生成新委托，索引返回其中最新的一笔。
  *
- * <p><b>冻结金额</b>：限价买单冻结计价币 {@code price × quantity}；市价买入冻结前端提交的
+ * <p><b>冻结金额</b>：限价买单按 {@code ceil(price × quantity)} 冻结计价币；市价买入冻结前端提交的
  * 计价币预算 {@code amount}（参考价 × 1.05 × 数量），撮合完成后未用完的部分退回；卖单冻结
  * 基础币 {@code quantity}。
  *
  * <p><b>状态机</b>：{@code ACCEPTED}（已保存，等待冻结）
- * → {@code PAID}（冻结成功，交给进程内撮合）或 {@code REJECTED}（冻结失败）
- * → {@code PARTIALLY_FILLED} / {@code FILLED}（成交清算）。
+ * → {@code PAID}（冻结成功，交给进程内撮合）；冻结失败时委托直接从内存移除。
+ * 之后进入 {@code PARTIALLY_FILLED} / {@code FILLED}（成交清算）。
  * {@code PARTIALLY_FILLED} 在 {@code finalAt == null} 时表示仍在进行中（委托还挂在
  * 订单簿中），{@code finalAt != null} 时表示终态：剩余部分已撤销并退款（市价单 IOC
  * 收尾、限价单部分成交后撤单）。没有任何成交的撤单/市价单收尾进入 {@code CANCELED}。
@@ -124,8 +124,9 @@ public class OrderServiceImpl implements OrderService {
                 // 市价买入冻结前端算好的计价币预算；撮合按实际卖价消耗，余量退回。
                 freezeAmount = command.amount();
             } else {
-                freezeAmount = Amounts.quoteAmount(command.price(), command.quantity(),
-                        command.priceScale(), command.quantityScale(), command.quoteScale());
+                // 限价买冻结按 ceil：冻结金额不小于精确金额，多笔 floor 成交一定不会超过冻结。
+                freezeAmount = Amounts.ceilAmount(command.price(), command.quantity(),
+                        command.priceScale(), command.baseRawScale(), command.quoteRawScale());
             }
         } catch (ArithmeticException | IllegalArgumentException e) {
             return OrderApplyResult.rejected("AMOUNT_OVERFLOW");
@@ -150,8 +151,8 @@ public class OrderServiceImpl implements OrderService {
                 Instant.now(),
                 null,
                 command.priceScale(),
-                command.quantityScale(),
-                command.quoteScale(),
+                command.baseRawScale(),
+                command.quoteRawScale(),
                 false);
 
         // orderId 由下单入口统一生成，每单唯一；这里不做重复校验。
@@ -209,6 +210,7 @@ public class OrderServiceImpl implements OrderService {
         }
 
         AtomicReference<OrderFreezeApplyResult> resultRef = new AtomicReference<>();
+        AtomicReference<Order> rejectedRef = new AtomicReference<>();
         orders.computeIfPresent(event.orderId(), (orderId, order) -> {
             if (!freezeRequestId(orderId).equals(event.requestId())) {
                 resultRef.set(OrderFreezeApplyResult.ignored("FREEZE_REQUEST_MISMATCH"));
@@ -218,13 +220,15 @@ public class OrderServiceImpl implements OrderService {
             if (!event.success()) {
                 String reason = event.reason() == null ? "FREEZE_REJECTED" : event.reason();
                 if (order.status() == OrderStatus.ACCEPTED) {
-                    Order rejected = order.withStatus(OrderStatus.REJECTED);
                     log.warn("order rejected by freeze failure: orderId={}, requestId={}, reason={}",
                             orderId, event.requestId(), reason);
                     resultRef.set(OrderFreezeApplyResult.rejected(reason));
-                    return rejected;
+                    rejectedRef.set(order);
+                    // 冻结失败不保留委托：从内存移除，调用方随后清理 requestId 索引。
+                    return null;
                 }
-                resultRef.set(OrderFreezeApplyResult.rejected(reason));
+                // 只有 ACCEPTED 可以被冻结失败拒绝；其余状态说明回执重复或乱序，忽略。
+                resultRef.set(OrderFreezeApplyResult.ignored("ORDER_STATUS_" + order.status()));
                 return order;
             }
 
@@ -234,18 +238,16 @@ public class OrderServiceImpl implements OrderService {
                 return paid;
             }
 
-            if (order.status() == OrderStatus.PAID
-                    || order.status() == OrderStatus.PARTIALLY_FILLED
-                    || order.status() == OrderStatus.FILLED) {
-                // 回执可能因事务重试/重复回执被再次投递。已支付（甚至已成交）时仍返回 placedEvent，
-                // 撮合引擎按 orderId 返回 duplicate，本次不再产生撮合对/结算（演示版不重放输出）。
-                resultRef.set(OrderFreezeApplyResult.placed(order.toPlacedEvent()));
-                return order;
-            }
-
+            // 成功回执只对 ACCEPTED → PAID 生效一次；已支付/已成交时的重复回执忽略，
+            // 不再交给撮合引擎，避免同一委托被二次撮合。
             resultRef.set(OrderFreezeApplyResult.ignored("ORDER_STATUS_" + order.status()));
             return order;
         });
+
+        Order rejected = rejectedRef.get();
+        if (rejected != null) {
+            removeRequestIndex(rejected);
+        }
 
         OrderFreezeApplyResult result = resultRef.get();
         if (result == null) {
@@ -321,13 +323,21 @@ public class OrderServiceImpl implements OrderService {
                 List.of(buyerCommand, sellerCommand), historyEvents);
     }
 
+    /**
+     * 通用终态收尾：撮合引擎关闭的挂单、未挂单的 taker、市价单 IOC 收尾都走这里。
+     *
+     * <p>订单自审未使用冻结：买单按 {@code frozenAmount - settledQuoteAmount}、
+     * 卖单按 {@code quantity - filledQuantity} 退回剩余冻结。有成交量时保持
+     * {@code PARTIALLY_FILLED} 并固定 {@code finalAt} 进入终态，完全没有成交才进入
+     * {@code CANCELED}。
+     */
     @Override
-    public OrderTradeApplyResult completeMarketOrder(long orderId) {
+    public OrderTradeApplyResult complete(long orderId) {
         AtomicReference<OrderTradeApplyResult> resultRef = new AtomicReference<>();
         orders.compute(orderId, (id, order) -> {
-            if (order == null || order.type() != OrderType.MARKET) {
+            if (order == null) {
                 resultRef.set(OrderTradeApplyResult.empty());
-                return order;
+                return null;
             }
             if (order.status() == OrderStatus.FILLED
                     || order.status() == OrderStatus.CANCELED
@@ -337,15 +347,19 @@ public class OrderServiceImpl implements OrderService {
                 resultRef.set(OrderTradeApplyResult.empty());
                 return order;
             }
+            if (order.status() != OrderStatus.PAID
+                    && order.status() != OrderStatus.PARTIALLY_FILLED) {
+                // ACCEPTED 等未支付状态没有冻结资金，不能在这里收尾。
+                resultRef.set(OrderTradeApplyResult.empty());
+                return order;
+            }
 
-            // 市价单按 IOC 处理：撮合结束后未成交部分撤销，不挂单。
-            // 买单退回未用完的计价币预算，卖单退回未成交的基础币。
             long consumed = order.side() == OrderSide.BUY
                     ? order.settledQuoteAmount()
                     : order.filledQuantity();
             long refund = order.frozenAmount() - consumed;
             if (refund < 0) {
-                log.warn("market order completion refund negative, clamp to zero: orderId={}, "
+                log.warn("order completion refund negative, clamp to zero: orderId={}, "
                         + "frozen={}, consumed={}", orderId, order.frozenAmount(), consumed);
                 refund = 0L;
             }
@@ -521,15 +535,25 @@ public class OrderServiceImpl implements OrderService {
         }
         for (OrderHistoryEvent event : historyEvents) {
             Order removed = orders.remove(event.orderId());
-            if (removed == null) {
-                continue;
-            }
-            String normalizedRequestId = normalizeRequestId(removed.requestId());
-            if (normalizedRequestId != null) {
-                orderIdsByRequest.remove(
-                        new RequestKey(removed.userId(), normalizedRequestId), removed.orderId());
+            if (removed != null) {
+                removeRequestIndex(removed);
             }
         }
+    }
+
+    /**
+     * 从 requestId 查询索引移除委托。
+     *
+     * <p>索引保留的是同一 {@code (userId, requestId)} 下最新的 orderId；只有索引仍指向
+     * 被移除的委托时才删除，避免误删同一 requestId 后续生成的委托。
+     */
+    private void removeRequestIndex(Order order) {
+        String normalizedRequestId = normalizeRequestId(order.requestId());
+        if (normalizedRequestId == null) {
+            return;
+        }
+        orderIdsByRequest.remove(
+                new RequestKey(order.userId(), normalizedRequestId), order.orderId());
     }
 
     private Order fillOrder(long orderId, TradeEvent trade) {
@@ -710,15 +734,15 @@ public class OrderServiceImpl implements OrderService {
             Instant createdAt,
             Instant finalAt,
             int priceScale,
-            int quantityScale,
-            int quoteScale,
+            int baseRawScale,
+            int quoteRawScale,
             boolean cancelRequested) {
 
         private Order withStatus(OrderStatus newStatus) {
             return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
                     frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
                     newStatus, seq + 1, createdAt, terminalTime(newStatus, finalAt),
-                    priceScale, quantityScale, quoteScale, cancelRequested);
+                    priceScale, baseRawScale, quoteRawScale, cancelRequested);
         }
 
         /**
@@ -731,7 +755,7 @@ public class OrderServiceImpl implements OrderService {
             return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
                     frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
                     newStatus, seq + 1, createdAt, finalTime,
-                    priceScale, quantityScale, quoteScale, cancelRequested);
+                    priceScale, baseRawScale, quoteRawScale, cancelRequested);
         }
 
         /**
@@ -742,7 +766,7 @@ public class OrderServiceImpl implements OrderService {
         private Order withCancelRequested() {
             return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
                     frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
-                    status, seq, createdAt, finalAt, priceScale, quantityScale, quoteScale, true);
+                    status, seq, createdAt, finalAt, priceScale, baseRawScale, quoteRawScale, true);
         }
 
         /**
@@ -763,7 +787,7 @@ public class OrderServiceImpl implements OrderService {
             return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
                     frozenCurrency, frozenAmount, filled, nextSettledQuote,
                     nextStatus, seq + 1, createdAt, terminalTime(nextStatus, finalAt),
-                    priceScale, quantityScale, quoteScale, cancelRequested);
+                    priceScale, baseRawScale, quoteRawScale, cancelRequested);
         }
 
         private OrderView toView() {
@@ -775,8 +799,8 @@ public class OrderServiceImpl implements OrderService {
         private OrderLookupRecord toLookupRecord() {
             return new OrderLookupRecord(
                     orderId, requestId, userId, symbol, side, type, status, price, quantity,
-                    filledQuantity, frozenCurrency, frozenAmount, priceScale, quantityScale,
-                    quoteScale, seq, createdAt, finalAt);
+                    filledQuantity, frozenCurrency, frozenAmount, priceScale, baseRawScale,
+                    quoteRawScale, seq, createdAt, finalAt);
         }
 
         /**
@@ -798,15 +822,15 @@ public class OrderServiceImpl implements OrderService {
         private OrderHistoryEvent toHistoryEvent() {
             return new OrderHistoryEvent(
                     orderId, requestId, userId, symbol, side, type, status, price, quantity,
-                    filledQuantity, frozenCurrency, frozenAmount, priceScale, quantityScale,
-                    quoteScale, seq, createdAt, finalAt);
+                    filledQuantity, frozenCurrency, frozenAmount, priceScale, baseRawScale,
+                    quoteRawScale, seq, createdAt, finalAt);
         }
 
         private OrderPlacedEvent toPlacedEvent() {
             return new OrderPlacedEvent(
                     orderId, userId, symbol, side, type, price, quantity,
                     frozenCurrency, frozenAmount, Instant.now(),
-                    priceScale, quantityScale, quoteScale);
+                    priceScale, baseRawScale, quoteRawScale);
         }
 
         private OrderSnapshot toSnapshot() {
@@ -815,7 +839,7 @@ public class OrderServiceImpl implements OrderService {
                     frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
                     status, seq, createdAt.toString(),
                     finalAt == null ? null : finalAt.toString(),
-                    priceScale, quantityScale, quoteScale, cancelRequested);
+                    priceScale, baseRawScale, quoteRawScale, cancelRequested);
         }
 
         /** 从快照重建委托；只允许启动恢复阶段使用。 */
@@ -866,8 +890,8 @@ public class OrderServiceImpl implements OrderService {
                     parsedCreatedAt,
                     parsedFinalAt,
                     snapshot.priceScale(),
-                    snapshot.quantityScale(),
-                    snapshot.quoteScale(),
+                    snapshot.baseRawScale(),
+                    snapshot.quoteRawScale(),
                     snapshot.cancelRequested());
         }
     }

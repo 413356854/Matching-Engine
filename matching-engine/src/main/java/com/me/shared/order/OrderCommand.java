@@ -9,12 +9,13 @@ import java.util.Locale;
  * {@code com.me.order.mq.OrderCommandListener} 消费，Kafka 是唯一的下单入口。
  *
  * <p>{@code requestId} 是请求 / 查询标识，不参与防重；{@code orderId} 是委托的唯一标识，
- * 由下单入口统一生成。价格按 {@code 10^-priceScale}、数量按 {@code 10^-quantityScale}
- * 存储，{@code quoteScale} 是计价币的 <b>raw_scale</b>（账本原始精度）；限价单价格必须
- * 大于 0，市价单价格固定为 0，{@code symbol} 统一转为大写。
+ * 由下单入口统一生成。数量按 {@code 10^-baseRawScale}（基础币账本原始精度）存储，
+ * 价格按 {@code 10^-priceScale}（交易对价格 tick）存储；金额按
+ * {@code 10^-quoteRawScale}（计价币账本原始精度）存储。{@code priceScale} 只是价格 tick，
+ * 不参与账本 long 换算；{@code baseRawScale} / {@code quoteRawScale} 与账户余额单位一致。
  *
  * <p>{@code amount} 只用于市价买入：它是前端按「参考价 × 1.05 × 数量」算出的计价币预算
- * （按 {@code 10^-quoteScale} 的最小单位），委托模块据此冻结计价币，撮合时按实际卖价
+ * （按 {@code 10^-quoteRawScale} 的最小单位），委托模块据此冻结计价币，撮合时按实际卖价
  * 把预算换成可买数量，未用完的部分退回。限价单、市价卖单固定为 0。
  */
 public record OrderCommand(
@@ -27,8 +28,8 @@ public record OrderCommand(
         long price,
         long quantity,
         int priceScale,
-        int quantityScale,
-        int quoteScale,
+        int baseRawScale,
+        int quoteRawScale,
         long amount) {
 
     public OrderCommand {
@@ -50,13 +51,13 @@ public record OrderCommand(
     /** 兼容不携带市价买入预算的调用方。 */
     public OrderCommand(String requestId, long orderId, long userId, String symbol,
                         OrderSide side, OrderType type, long price, long quantity,
-                        int priceScale, int quantityScale, int quoteScale) {
+                        int priceScale, int baseRawScale, int quoteRawScale) {
         this(requestId, orderId, userId, symbol, side, type, price, quantity,
-                priceScale, quantityScale, quoteScale, 0L);
+                priceScale, baseRawScale, quoteRawScale, 0L);
     }
 
-    public OrderCommand withScales(int priceScale, int quantityScale, int quoteScale) {
+    public OrderCommand withScales(int priceScale, int baseRawScale, int quoteRawScale) {
         return new OrderCommand(requestId, orderId, userId, symbol, side, type, price, quantity,
-                priceScale, quantityScale, quoteScale, amount);
+                priceScale, baseRawScale, quoteRawScale, amount);
     }
 }

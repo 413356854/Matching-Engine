@@ -5,12 +5,10 @@ import com.me.shared.order.OrderPlacedEvent;
 /**
  * 冻结回执处理结论。
  *
- * <p>{@code handled=false} 表示回执没有对应的委托或与委托不匹配，可以安全忽略；
- * {@code handled=true} 且 {@code placedEvent != null} 表示委托已支付，需要交给进程内撮合；
- * {@code handled=true} 且 {@code placedEvent == null} 表示委托已被冻结失败拒绝。
- *
- * <p>委托已经是 {@code PAID} / {@code PARTIALLY_FILLED} / {@code FILLED} 时，重复的冻结成功回执
- * 也会返回 {@code placedEvent}；撮合引擎按 orderId 去重，重复回执不会再次产生撮合对/结算。
+ * <p>{@code handled=false} 表示回执没有对应的委托、与委托不匹配或委托已不处于
+ * {@code ACCEPTED}，可以安全忽略；{@code handled=true} 且 {@code placedEvent != null}
+ * 表示委托本次由 {@code ACCEPTED} 推进为 {@code PAID}，需要交给进程内撮合；
+ * {@code handled=true} 且 {@code placedEvent == null} 表示冻结失败，委托已从内存移除。
  */
 public record OrderFreezeApplyResult(
         boolean handled,

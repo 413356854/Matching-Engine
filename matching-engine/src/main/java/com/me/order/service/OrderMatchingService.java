@@ -23,8 +23,8 @@ import java.util.List;
  *
  * <p>方法会修改订单簿与委托状态，异常必须向上抛出以回滚监听器事务。
  *
- * <p>演示版不做记录身份重放缓存，撮合引擎按 orderId 返回 duplicate 后不再产生输出。
- * 后续会补备份消息与内存状态恢复。
+ * <p>演示版不做记录身份重放缓存；只有本次由 {@code ACCEPTED} 推进为 {@code PAID} 的委托
+ * 会进入撮合，重复成功回执由委托状态机忽略。后续会补备份消息与内存状态恢复。
  */
 public interface OrderMatchingService {
 

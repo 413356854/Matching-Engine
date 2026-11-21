@@ -61,8 +61,8 @@ public class OrderHistoryQueryServiceImpl
                 row.frozenCurrency(),
                 row.frozenAmount(),
                 row.priceScale(),
-                row.quantityScale(),
-                row.quoteScale(),
+                row.baseRawScale(),
+                row.quoteRawScale(),
                 row.seq(),
                 row.createdAt(),
                 row.finalAt());

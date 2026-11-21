@@ -29,8 +29,8 @@ public record OrderLookupRecord(
         String frozenCurrency,
         long frozenAmount,
         int priceScale,
-        int quantityScale,
-        int quoteScale,
+        int baseRawScale,
+        int quoteRawScale,
         long seq,
         Instant createdAt,
         Instant finalAt) {

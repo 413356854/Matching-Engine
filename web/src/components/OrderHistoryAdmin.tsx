@@ -19,12 +19,14 @@ const STATUS_LABEL: Partial<Record<OrderStatus, string>> = {
   FILLED: '撮合完成',
   PARTIALLY_FILLED: '部分成交',
   CANCELED: '已撤销',
+  REJECTED: '已拒绝',
 };
 
 const STATUS_CLASS: Partial<Record<OrderStatus, string>> = {
   FILLED: 'done',
   PARTIALLY_FILLED: 'partial',
   CANCELED: 'flat',
+  REJECTED: 'down',
 };
 
 function digitsOnly(value: string): string {
@@ -43,7 +45,7 @@ export function OrderHistoryAdmin() {
   const [userIdInput, setUserIdInput] = useState('');
   const [symbolInput, setSymbolInput] = useState('');
   const [statusInput, setStatusInput] =
-    useState<'' | 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED'>('');
+    useState<'' | 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED' | 'REJECTED'>('');
   const [limitInput, setLimitInput] = useState(DEFAULT_LIMIT);
   const [applied, setApplied] = useState<AdminOrderHistoryQuery>({ limit: DEFAULT_LIMIT });
 
@@ -116,7 +118,7 @@ export function OrderHistoryAdmin() {
         <div>
           <h2>委托历史</h2>
           <span className="panel-sub">
-            QuestDB ord_history · 已撤单 / 已撮合完成 · 按终态时间倒序
+            QuestDB ord_history · 已撤销 / 撮合完成 / 入口拒绝 · 按终态时间倒序
           </span>
         </div>
         <div className="admin-header-actions">
@@ -161,7 +163,12 @@ export function OrderHistoryAdmin() {
             value={statusInput}
             onChange={(event) =>
               setStatusInput(
-                event.target.value as '' | 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED',
+                event.target.value as
+                  | ''
+                  | 'FILLED'
+                  | 'CANCELED'
+                  | 'PARTIALLY_FILLED'
+                  | 'REJECTED',
               )
             }
           >
@@ -212,7 +219,7 @@ export function OrderHistoryAdmin() {
               : '尚未查询'}
         </span>
         <span className="admin-summary-note">
-          只归档撤单与撮合完成的委托，委托模块异步写入
+          归档撤单 / 撮合完成 / 入口投递失败（REJECTED）的委托，异步写入
         </span>
       </div>
 
@@ -261,10 +268,10 @@ export function OrderHistoryAdmin() {
                     : formatPrice(order.price, order.priceScale)}
                 </td>
                 <td className="mono align-right">
-                  {formatQuantity(order.quantity, order.quantityScale)}
+                  {formatQuantity(order.quantity, order.baseRawScale)}
                 </td>
                 <td className="mono align-right">
-                  {formatQuantity(order.filledQuantity, order.quantityScale)}
+                  {formatQuantity(order.filledQuantity, order.baseRawScale)}
                 </td>
                 <td>
                   <span className={`order-status ${

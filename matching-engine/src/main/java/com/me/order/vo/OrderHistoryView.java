@@ -8,7 +8,7 @@ import java.time.Instant;
  *
  * <p>{@code status} 只可能是 {@code CANCELED}（撤单）或 {@code FILLED}（撮合完成）；
  * 价格、数量与金额均为对应精度的最小单位整数，前端按 {@code priceScale} /
- * {@code quantityScale} 换算展示。
+ * {@code baseRawScale} 换算展示。
  */
 public record OrderHistoryView(
         long orderId,
@@ -24,8 +24,8 @@ public record OrderHistoryView(
         String frozenCurrency,
         long frozenAmount,
         int priceScale,
-        int quantityScale,
-        int quoteScale,
+        int baseRawScale,
+        int quoteRawScale,
         long seq,
         Instant createdAt,
         Instant finalAt) {
@@ -45,8 +45,8 @@ public record OrderHistoryView(
                 record.frozenCurrency(),
                 record.frozenAmount(),
                 record.priceScale(),
-                record.quantityScale(),
-                record.quoteScale(),
+                record.baseRawScale(),
+                record.quoteRawScale(),
                 record.seq(),
                 record.createdAt(),
                 record.finalAt());

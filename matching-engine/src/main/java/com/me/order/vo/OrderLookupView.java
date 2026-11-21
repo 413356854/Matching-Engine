@@ -37,8 +37,8 @@ public record OrderLookupView(
         String frozenCurrency,
         long frozenAmount,
         int priceScale,
-        int quantityScale,
-        int quoteScale,
+        int baseRawScale,
+        int quoteRawScale,
         long seq,
         Instant createdAt,
         Instant finalAt) {
@@ -50,7 +50,7 @@ public record OrderLookupView(
                 record.orderId(), record.requestId(), record.userId(), record.symbol(),
                 record.side(), record.type(), record.status(), record.price(), record.quantity(),
                 record.filledQuantity(), record.frozenCurrency(), record.frozenAmount(),
-                record.priceScale(), record.quantityScale(), record.quoteScale(), record.seq(),
+                record.priceScale(), record.baseRawScale(), record.quoteRawScale(), record.seq(),
                 record.createdAt(), record.finalAt());
     }
 
@@ -61,7 +61,7 @@ public record OrderLookupView(
                 record.orderId(), record.requestId(), record.userId(), record.symbol(),
                 record.side(), record.type(), record.status(), record.price(), record.quantity(),
                 record.filledQuantity(), record.frozenCurrency(), record.frozenAmount(),
-                record.priceScale(), record.quantityScale(), record.quoteScale(), record.seq(),
+                record.priceScale(), record.baseRawScale(), record.quoteRawScale(), record.seq(),
                 record.createdAt(), record.finalAt());
     }
 

@@ -24,21 +24,29 @@ import org.slf4j.LoggerFactory;
  * 同一 symbol 的订单顺序在批次内保持不变，批次之间也按本线程的发送顺序进入同一分区，
  * 因此价格-时间优先依赖的下单顺序不变。
  *
- * <p>本线程只做内存聚合和 Kafka {@code send} 入队，不等待 broker ack；发送失败记日志后
- * 继续处理下一组，保证单组故障不会阻塞或丢失后续 symbol 的批次。
+ * <p>本线程只做内存聚合和 Kafka {@code send} 入队，不等待 broker ack；同一 symbol 的
+ * 同步入队失败会按配置做有界重试，重试耗尽后把整批命令记录为 {@code REJECTED} 终态，
+ * 然后继续处理下一组，保证单组故障不会阻塞或丢失后续 symbol 的批次。
  */
 final class OrderIngressHandler implements EventHandler<OrderIngressEvent> {
 
     private static final Logger log = LoggerFactory.getLogger(OrderIngressHandler.class);
 
     private final int batchSize;
+    private final int sendRetries;
+    private final long sendRetryBackoffMs;
     private final OrderBatchSender sender;
+    private final OrderRejectionRecorder rejectionRecorder;
     private final boolean publishEnabled;
     private final Map<String, List<OrderCommand>> pendingBySymbol = new LinkedHashMap<>();
 
-    OrderIngressHandler(OrderIngressProperties properties, OrderBatchSender sender) {
+    OrderIngressHandler(OrderIngressProperties properties, OrderBatchSender sender,
+                        OrderRejectionRecorder rejectionRecorder) {
         this.batchSize = properties.batchSize();
+        this.sendRetries = properties.sendRetries();
+        this.sendRetryBackoffMs = properties.sendRetryBackoffMs();
         this.sender = sender;
+        this.rejectionRecorder = rejectionRecorder;
         this.publishEnabled = properties.publishEnabled();
     }
 
@@ -86,12 +94,64 @@ final class OrderIngressHandler implements EventHandler<OrderIngressEvent> {
         }
 
         for (Map.Entry<String, List<OrderCommand>> entry : batch.entrySet()) {
+            sendWithRetry(entry.getKey(), entry.getValue());
+        }
+    }
+
+    /**
+     * 同步入队失败后按配置做有界重试；重试耗尽后记录 {@code REJECTED} 终态。
+     *
+     * <p>{@code KafkaProducer.send} 同步抛出时记录尚未进入 producer 缓冲区（缓冲区满 /
+     * 等元数据超时 / producer 关闭等），因此重试不会产生重复命令。异步 broker ack 失败
+     * 走 publisher 的回调，不在本方法的处理范围内。
+     */
+    private void sendWithRetry(String symbol, List<OrderCommand> commands) {
+        int maxAttempts = sendRetries + 1;
+        int attempts = 0;
+        RuntimeException failure = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            attempts = attempt;
             try {
-                sender.send(entry.getKey(), entry.getValue());
+                sender.send(symbol, commands);
+                return;
             } catch (RuntimeException e) {
-                log.error("order command batch send failed: symbol={}, size={}",
-                        entry.getKey(), entry.getValue().size(), e);
+                failure = e;
+                if (attempt < maxAttempts) {
+                    log.error("order command batch send failed, retrying: symbol={}, size={}, "
+                                    + "attempt={}/{}",
+                            symbol, commands.size(), attempt, maxAttempts, e);
+                    if (!pauseBeforeRetry()) {
+                        break;
+                    }
+                }
             }
+        }
+        log.error("order command batch send failed after {} attempt(s), recording REJECTED: "
+                        + "symbol={}, size={}",
+                attempts, symbol, commands.size(), failure);
+        recordRejected(symbol, commands);
+    }
+
+    /** @return false 表示线程被中断，调用方应停止重试。 */
+    private boolean pauseBeforeRetry() {
+        if (sendRetryBackoffMs <= 0) {
+            return true;
+        }
+        try {
+            Thread.sleep(sendRetryBackoffMs);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private void recordRejected(String symbol, List<OrderCommand> commands) {
+        try {
+            rejectionRecorder.recordRejected(symbol, commands);
+        } catch (RuntimeException e) {
+            log.error("failed to record rejected order history: symbol={}, size={}",
+                    symbol, commands.size(), e);
         }
     }
 }

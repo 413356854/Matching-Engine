@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Currency, TradingPair } from '../api';
+import { AbnormalOrderAdmin } from './AbnormalOrderAdmin';
 import { FundsFlowAdmin } from './FundsFlowAdmin';
 import { KlineAdmin } from './KlineAdmin';
 import { OrderHistoryAdmin } from './OrderHistoryAdmin';
@@ -20,6 +21,7 @@ export type AdminSection =
   | 'pairs'
   | 'flows'
   | 'orders'
+  | 'abnormal'
   | 'trades'
   | 'klines'
   | 'snapshots';
@@ -38,6 +40,7 @@ const SECTIONS = [
   { id: 'pairs' as const, label: '交易对', hint: 'pair_symbol', Icon: PairIcon },
   { id: 'flows' as const, label: '流水', hint: 'funds_flow', Icon: FlowIcon },
   { id: 'orders' as const, label: '委托历史', hint: 'ord_history', Icon: OrderIcon },
+  { id: 'abnormal' as const, label: '异常订单', hint: 'ord_abnormal', Icon: OrderIcon },
   { id: 'trades' as const, label: '成交记录', hint: 'user_trade', Icon: TradeIcon },
   { id: 'klines' as const, label: 'K 线', hint: 'md_kline', Icon: CandleIcon },
   { id: 'snapshots' as const, label: '备份', hint: 'snapshot_backup', Icon: SnapshotIcon },
@@ -98,6 +101,8 @@ export function AdminPage({
           />
         ) : section === 'orders' ? (
           <OrderHistoryAdmin />
+        ) : section === 'abnormal' ? (
+          <AbnormalOrderAdmin />
         ) : section === 'trades' ? (
           <UserTradeAdmin pairs={pairs} currencyScales={currencyScales} />
         ) : section === 'klines' ? (

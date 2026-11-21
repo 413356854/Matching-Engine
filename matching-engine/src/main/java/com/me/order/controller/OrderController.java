@@ -39,9 +39,9 @@ import org.springframework.web.bind.annotation.RestController;
  * QuestDB 访问层由 admin 模块负责。
  *
  * <p>{@code GET /api/v1/orders/by-request-id?userId=...&requestId=...} 按 requestId 查询
- * 一笔委托：先查委托模块内存中的当前委托（任意状态，含 {@code REJECTED}），未命中再通过
- * 币币模块的 {@link OrderHistoryLookupService} 查 QuestDB 历史委托；两处都没有返回 404
- * {@code ORDER_NOT_FOUND}。
+ * 一笔委托：先查委托模块内存中仍保留的委托，未命中再通过币币模块的
+ * {@link OrderHistoryLookupService} 查 QuestDB 历史委托；冻结失败的委托不保留，
+ * 两处都没有返回 404 {@code ORDER_NOT_FOUND}。
  */
 @RestController
 @RequestMapping("/api/v1/orders")
@@ -100,9 +100,9 @@ public class OrderController {
     /**
      * 按 requestId 查询一笔委托：先查内存中的当前委托，再查 QuestDB 历史委托。
      *
-     * <p>当前委托不限制状态，因此冻结失败变成 {@code REJECTED} 的委托也能查到；终态委托
-     * 在历史事件发布后已从委托内存移除，会回退到 QuestDB 历史委托 {@code ord_history}。
-     * 两处都没有时返回 404 + {@code ORDER_NOT_FOUND}。
+     * <p>只查询内存中仍保留的委托；终态委托在历史事件发布后已从委托内存移除，冻结失败的
+     * 委托也不保留，会回退到 QuestDB 历史委托 {@code ord_history}。两处都没有时返回
+     * 404 + {@code ORDER_NOT_FOUND}。
      */
     @GetMapping("/by-request-id")
     public ResponseEntity<OrderLookupView> byRequestId(

@@ -41,12 +41,15 @@ import java.util.TreeMap;
  * <ol>
  *   <li>新委托<b>只与对手方限价单撮合</b>：买吃卖盘最低价、卖吃买盘最高价；
  *       限价单价格不穿越时停止，市价单一路吃到没有可成交的限价单。</li>
- *   <li><b>市价单不与市价单撮合</b>：市价单没有价格，而且按 IOC 不会留在订单簿中。</li>
- *   <li><b>限价单</b>撮合后的剩余量挂入本方价格梯；市价单剩余量撤销，不进入订单簿。</li>
+ *   <li><b>金额按数量基准向下取整</b>：{@code amount = floor(price × quantity / 10^baseRawScale)}。
+ *       金额为 0 的成交不产生：剩余数量在当前价格永远算不出非零金额的挂单会被移除
+ *       （{@link MatchResult#closedOrderIds()}），由委托模块按终态收尾并退回未使用冻结。</li>
+ *   <li><b>限价单</b>撮合后的剩余量挂入本方价格梯；taker 剩余若是粉尘则不挂单
+ *       （{@link MatchResult#remainingRested()} = false），由委托模块收尾。</li>
  *   <li><b>金额驱动的市价买入</b>：{@code frozenAmount > 0} 时，每笔成交量还受剩余
- *       预算约束（预算 / 卖价），预算耗尽即停止；剩余预算由委托模块退回。</li>
+ *       预算约束，预算耗尽即停止；剩余预算由委托模块退回。</li>
  *   <li>每笔成交<b>以数量为基准</b>：成交量 = min(新单剩余量, 挂单剩余量)；
- *       金额 = 成交量 × 成交价。</li>
+ *       金额 = floor(成交量 × 成交价 / 10^baseRawScale)。</li>
  * </ol>
  *
  * <h2>成交价</h2>
@@ -55,9 +58,9 @@ import java.util.TreeMap;
  *   <li>市价 vs 限价：取限价单（maker）价格。</li>
  * </ul>
  *
- * <p><b>幂等</b>：冻结回执可能因 Kafka 事务重投或重复回执再次触发撮合，同一 orderId 只撮合一次，
- * 重复调用返回 {@link MatchResult#duplicate}。已见 orderId 保存在内存 Set 中，
- * 与订单簿一样由快照恢复机制负责清理（M0 不实现快照）。
+ * <p><b>调用约定</b>：撮合引擎不保存已处理 orderId 的去重集合。委托模块保证同一 orderId
+ * 只在 {@code ACCEPTED → PAID} 的状态推进中产生一次 {@link OrderPlacedEvent}；重复冻结回执
+ * 由委托状态机忽略，不会再次进入本方法。
  *
  * <p><b>线程模型</b>：撮合写入由委托模块在冻结回执监听线程中同步驱动（当前
  * {@code concurrency=1}，单线程顺序调用）；REST 深度查询会并发读取价格梯。M0 用同一个监视器锁
@@ -78,9 +81,6 @@ public final class CollectionOrderBook implements OrderBook {
     /** 限价卖盘：价格升序，最低卖价在 firstKey()。 */
     private final NavigableMap<Long, LinkedHashMap<Long, BookOrder>> limitAsks = new TreeMap<>();
 
-    /** 已处理的 orderId，用于 at-least-once 去重。 */
-    private final Set<Long> seenOrderIds = new HashSet<>();
-
     private long nextTradeId = 1L;
 
     public CollectionOrderBook(String symbol) {
@@ -99,10 +99,6 @@ public final class CollectionOrderBook implements OrderBook {
     public synchronized MatchResult place(OrderPlacedEvent order) {
         validate(order);
 
-        if (!seenOrderIds.add(order.orderId())) {
-            return MatchResult.duplicate(order.orderId(), order.quantity());
-        }
-
         boolean buy = order.side() == OrderSide.BUY;
         // 市价买入是金额驱动的即时单：frozenAmount 是计价币预算，撮合时按卖价折算可买数量，
         // 预算耗尽或没有可成交价位即结束，剩余数量不挂单（未用完的预算由委托模块退回）。
@@ -111,22 +107,32 @@ public final class CollectionOrderBook implements OrderBook {
                 : null;
         long remaining = order.quantity();
         List<Trade> trades = new ArrayList<>();
+        List<Long> closedOrderIds = new ArrayList<>();
 
         // 1) 与对手方限价单撮合：价格优先 + 同价 FIFO。
-        remaining = matchLimitOrders(buy ? limitAsks : limitBids, order, remaining, trades, budget);
+        MatchOutcome outcome = matchLimitOrders(buy ? limitAsks : limitBids, order, remaining,
+                trades, budget, closedOrderIds);
+        remaining = outcome.remaining();
 
         // 2) 市价单按 IOC 处理：未成交部分立即撤销，不进入订单簿，由委托模块解冻剩余资金；
-        //    限价单剩余量挂入本方价格梯。
-        if (remaining > 0 && order.type() == OrderType.LIMIT) {
+        //    限价单剩余量挂入本方价格梯，但以下两种情况视为粉尘、不挂单：
+        //    - 撮合过程中出现过金额为 0 的成交（taker 剩余本身就是粉尘）；
+        //    - 剩余量在本方限价下也永远算不出非零金额。
+        boolean dustRemainder = outcome.takerDust()
+                || (remaining > 0 && order.type() == OrderType.LIMIT
+                && isDust(order.price(), remaining, order));
+        boolean rested = false;
+        if (remaining > 0 && order.type() == OrderType.LIMIT && !dustRemainder) {
             rest(order, remaining);
+            rested = true;
         }
-        return MatchResult.matched(order.orderId(), order.quantity(), remaining, trades);
+        return MatchResult.matched(order.orderId(), order.quantity(), remaining, trades,
+                closedOrderIds, rested);
     }
 
     /**
      * 从订单簿移除挂单：限价单按方向 + 价格直接定位价格档位，再按 orderId 移除。
-     * 价格档位被撤空时同步删除该档位，避免深度快照出现 0 数量的空档。撤单不移除去重集合
-     * 中的 orderId，重复的冻结回执仍会返回 duplicate，不会把已撤委托重新挂回订单簿。
+     * 价格档位被撤空时同步删除该档位，避免深度快照出现 0 数量的空档。
      *
      * <p>市价单按 IOC 处理，只在一次撮合调用内存在，永远不会出现在订单簿中，
      * 因此对市价单的撤单返回 {@code null}（未找到）。
@@ -153,11 +159,13 @@ public final class CollectionOrderBook implements OrderBook {
      * 与对手方限价价格梯撮合。买盘吃卖盘（价格从低到高），卖盘吃买盘（价格从高到低）；
      * 新委托是限价单时只吃到自己的限价为止，市价单则一路吃到没有可成交的限价单。
      */
-    private long matchLimitOrders(NavigableMap<Long, LinkedHashMap<Long, BookOrder>> opposite,
+    private MatchOutcome matchLimitOrders(
+                                  NavigableMap<Long, LinkedHashMap<Long, BookOrder>> opposite,
                                   OrderPlacedEvent taker,
                                   long remaining,
                                   List<Trade> trades,
-                                  MatchBudget budget) {
+                                  MatchBudget budget,
+                                  List<Long> closedOrderIds) {
         Iterator<Map.Entry<Long, LinkedHashMap<Long, BookOrder>>> levels =
                 opposite.entrySet().iterator();
         while (remaining > 0 && levels.hasNext()) {
@@ -177,59 +185,82 @@ public final class CollectionOrderBook implements OrderBook {
                     break;
                 }
                 BookOrder maker = makerIt.next();
-                remaining = match(taker, maker, makerPrice, remaining, trades, budget);
+
+                // 挂单剩余在当前价位永远算不出非零金额：从簿中关闭，由委托模块收尾退款。
+                if (isDust(makerPrice, maker.remainingQuantity(), taker)) {
+                    makerIt.remove();
+                    closedOrderIds.add(maker.orderId());
+                    continue;
+                }
+
+                long fillQuantity = Math.min(remaining, maker.remainingQuantity());
+                if (budget != null) {
+                    long affordable = Amounts.maxQuantityForBudget(budget.remaining, makerPrice,
+                            taker.priceScale(), taker.baseRawScale(), taker.quoteRawScale());
+                    if (affordable <= 0) {
+                        budget.exhausted = true;
+                        break;
+                    }
+                    if (affordable < fillQuantity) {
+                        fillQuantity = affordable;
+                        budget.exhausted = true;
+                    }
+                }
+
+                long amount = amountAt(taker, makerPrice, fillQuantity);
+                if (amount <= 0) {
+                    // taker 剩余在该价位已算不出非零金额（挂单剩余本身可算出非零金额）。
+                    // 按粉尘处理：停止撮合，taker 剩余不挂单，由委托模块收尾并退回冻结。
+                    return new MatchOutcome(remaining, true);
+                }
+
+                Trade trade = Trade.matched(
+                        nextTradeId++,
+                        symbol,
+                        taker.orderId(),
+                        maker.orderId(),
+                        taker.userId(),
+                        maker.userId(),
+                        taker.side(),
+                        makerPrice,
+                        fillQuantity,
+                        taker.priceScale(),
+                        taker.baseRawScale(),
+                        taker.quoteRawScale());
+                if (budget != null) {
+                    budget.remaining -= amount;
+                }
+                maker.reduce(fillQuantity);
+                trades.add(trade);
+                remaining -= fillQuantity;
+
                 if (maker.filled()) {
                     makerIt.remove();
+                } else if (isDust(makerPrice, maker.remainingQuantity(), taker)) {
+                    // 部分成交后剩余变成粉尘：立即关闭，不留在簿中等待下一次撮合。
+                    makerIt.remove();
+                    closedOrderIds.add(maker.orderId());
                 }
             }
             if (makers.isEmpty()) {
                 levels.remove();
             }
         }
-        return remaining;
+        return new MatchOutcome(remaining, false);
     }
 
-    /**
-     * 产生一笔成交：数量取双方剩余量的较小值，金额 = 数量 × 价格。
-     * 金额驱动的市价买入还会按剩余预算限制成交量；预算不足以买入最小单位时标记
-     * {@code exhausted}，外层据此停止撮合。
-     * 先构造成交（含金额溢出校验），再扣减挂单，避免异常时订单簿出现半更新状态。
-     */
-    private long match(OrderPlacedEvent taker, BookOrder maker, long price,
-                       long remaining, List<Trade> trades, MatchBudget budget) {
-        long quantity = Math.min(remaining, maker.remainingQuantity());
-        if (budget != null) {
-            // 金额 / 卖价 = 可买数量；整除约束由 Amounts 保证，成交金额不会超过剩余预算。
-            long affordable = Amounts.maxQuantityForBudget(budget.remaining, price,
-                    taker.priceScale(), taker.quantityScale(), taker.quoteScale());
-            if (affordable <= 0) {
-                budget.exhausted = true;
-                return remaining;
-            }
-            if (affordable < quantity) {
-                quantity = affordable;
-                budget.exhausted = true;
-            }
-        }
-        Trade trade = Trade.matched(
-                nextTradeId++,
-                symbol,
-                taker.orderId(),
-                maker.orderId(),
-                taker.userId(),
-                maker.userId(),
-                taker.side(),
-                price,
-                quantity,
-                taker.priceScale(),
-                taker.quantityScale(),
-                taker.quoteScale());
-        if (budget != null) {
-            budget.remaining -= trade.amount();
-        }
-        maker.reduce(quantity);
-        trades.add(trade);
-        return remaining - quantity;
+    /** 撮合结果：剩余量 + taker 剩余是否因金额为 0 被判定为粉尘。 */
+    private record MatchOutcome(long remaining, boolean takerDust) {
+    }
+
+    private static long amountAt(OrderPlacedEvent order, long price, long quantity) {
+        return Amounts.floorAmount(price, quantity,
+                order.priceScale(), order.baseRawScale(), order.quoteRawScale());
+    }
+
+    /** 该数量在给定价格下的成交金额 floor 为 0，视为不可交易的粉尘。 */
+    private static boolean isDust(long price, long quantity, OrderPlacedEvent order) {
+        return amountAt(order, price, quantity) == 0;
     }
 
     /** 金额驱动市价买入的剩余预算；{@code exhausted} 表示预算已买不起下一单位。 */
@@ -305,7 +336,6 @@ public final class CollectionOrderBook implements OrderBook {
                 symbol,
                 snapshotLevels(limitBids),
                 snapshotLevels(limitAsks),
-                sortedSeenOrderIds(),
                 nextTradeId);
     }
 
@@ -322,8 +352,7 @@ public final class CollectionOrderBook implements OrderBook {
             throw new IllegalArgumentException("snapshot book symbol " + snapshot.symbol()
                     + " does not match " + symbol);
         }
-        if (snapshot.bids() == null || snapshot.asks() == null
-                || snapshot.seenOrderIds() == null) {
+        if (snapshot.bids() == null || snapshot.asks() == null) {
             throw new IllegalArgumentException("snapshot book is incomplete: " + symbol);
         }
         if (snapshot.nextTradeId() < 1) {
@@ -334,33 +363,15 @@ public final class CollectionOrderBook implements OrderBook {
         NavigableMap<Long, LinkedHashMap<Long, BookOrder>> restoredBids =
                 new TreeMap<>(Comparator.reverseOrder());
         NavigableMap<Long, LinkedHashMap<Long, BookOrder>> restoredAsks = new TreeMap<>();
-        Set<Long> restoredSeen = new HashSet<>();
         Set<Long> allOrderIds = new HashSet<>();
 
         restoreLevels(snapshot.bids(), OrderSide.BUY, restoredBids, allOrderIds);
         restoreLevels(snapshot.asks(), OrderSide.SELL, restoredAsks, allOrderIds);
 
-        for (Long orderId : snapshot.seenOrderIds()) {
-            if (orderId == null || orderId <= 0) {
-                throw new IllegalArgumentException("invalid seen orderId: " + orderId);
-            }
-            if (!restoredSeen.add(orderId)) {
-                throw new IllegalArgumentException("duplicate seen orderId: " + orderId);
-            }
-        }
-        for (Long orderId : allOrderIds) {
-            if (!restoredSeen.contains(orderId)) {
-                throw new IllegalArgumentException("resting order missing from seenOrderIds: "
-                        + orderId);
-            }
-        }
-
         limitBids.clear();
         limitBids.putAll(restoredBids);
         limitAsks.clear();
         limitAsks.putAll(restoredAsks);
-        seenOrderIds.clear();
-        seenOrderIds.addAll(restoredSeen);
         nextTradeId = snapshot.nextTradeId();
     }
 
@@ -413,12 +424,6 @@ public final class CollectionOrderBook implements OrderBook {
             levels.add(new PriceLevelSnapshot(entry.getKey(), List.copyOf(orders)));
         }
         return List.copyOf(levels);
-    }
-
-    private List<Long> sortedSeenOrderIds() {
-        List<Long> ids = new ArrayList<>(seenOrderIds);
-        ids.sort(Long::compareTo);
-        return List.copyOf(ids);
     }
 
     @Override

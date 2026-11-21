@@ -7,8 +7,8 @@ import com.me.shared.order.OrderSide;
  * 一笔成交。
  *
  * <p><b>撮合以数量为基准</b>：成交量 = min(新单剩余量, 挂单剩余量)；
- * <b>支付 / 交换金额</b> 按价格 / 数量 / 计价币 raw_scale 换算成计价币原始最小单位
- * （见 {@link Amounts#quoteAmount}）。
+ * <b>支付 / 交换金额</b> 按价格 / 数量 / 计价币 raw_scale 换算成计价币原始最小单位，
+ * 并按数量基准向下取整（见 {@link Amounts#floorAmount}）。
  *
  * <p>成交价规则：限价对限价取挂单（maker）价格；限价对市价取限价单价格
  * （市价单价格恒为 0，不能作为成交价）。
@@ -42,14 +42,14 @@ public record Trade(
     }
 
     /**
-     * 按交易对精度生成成交金额；金额溢出 / 无法整除时抛出异常，早于订单簿状态变更。
+     * 按交易对精度生成成交金额，按数量基准向下取整；金额溢出时抛出异常，早于订单簿状态变更。
      */
     public static Trade matched(long tradeId, String symbol,
                                 long takerOrderId, long makerOrderId,
                                 long takerUserId, long makerUserId,
                                 OrderSide takerSide, long price, long quantity,
-                                int priceScale, int quantityScale, int quoteScale) {
-        long amount = Amounts.quoteAmount(price, quantity, priceScale, quantityScale, quoteScale);
+                                int priceScale, int baseRawScale, int quoteRawScale) {
+        long amount = Amounts.floorAmount(price, quantity, priceScale, baseRawScale, quoteRawScale);
         return new Trade(tradeId, symbol, takerOrderId, makerOrderId, takerUserId,
                 makerUserId, takerSide, price, quantity, amount);
     }

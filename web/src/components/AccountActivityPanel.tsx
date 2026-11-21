@@ -356,10 +356,10 @@ export function AccountActivityPanel({
                         : formatPrice(order.price, order.priceScale)}
                     </td>
                     <td className="mono align-right">
-                      {formatQuantity(order.quantity, order.quantityScale)}
+                      {formatQuantity(order.quantity, order.baseRawScale)}
                     </td>
                     <td className="mono align-right">
-                      {formatQuantity(order.filledQuantity, order.quantityScale)}
+                      {formatQuantity(order.filledQuantity, order.baseRawScale)}
                     </td>
                     <td>
                       <span className={`order-status ${statusClass}`}>

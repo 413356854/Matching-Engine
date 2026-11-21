@@ -3,8 +3,9 @@ package com.me.shared.order;
 /**
  * 委托状态。
  *
- * <p>委托通过校验并保存后为 {@link #ACCEPTED}；账户模块回执冻结成功后为 {@link #PAID}，
- * 冻结失败为 {@link #REJECTED}。其余状态预留给撮合、撤单与结算。
+ * <p>委托通过校验并保存后为 {@link #ACCEPTED}；账户模块回执冻结成功后为 {@link #PAID}。
+ * 冻结失败时委托直接从内存移除，不保留 {@link #REJECTED} 记录；该值仅保留为协议状态。
+ * 其余状态用于撮合、撤单与结算。
  */
 public enum OrderStatus {
 
@@ -31,7 +32,7 @@ public enum OrderStatus {
      */
     CANCELED("已撤销"),
 
-    /** 已拒绝 */
+    /** 已拒绝；委托不会以该状态保留在内存中 */
     REJECTED("已拒绝");
 
     private final String description;

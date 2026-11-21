@@ -16,7 +16,8 @@ public class OrderIngressConfig {
 
     @Bean
     public OrderIngressRing orderIngressRing(OrderIngressProperties properties,
-                                             OrderBatchSender sender) {
-        return new OrderIngressRing(properties, sender);
+                                             OrderBatchSender sender,
+                                             OrderRejectionRecorder rejectionRecorder) {
+        return new OrderIngressRing(properties, sender, rejectionRecorder);
     }
 }

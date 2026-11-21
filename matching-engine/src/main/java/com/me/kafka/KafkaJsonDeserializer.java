@@ -13,7 +13,7 @@ import tools.jackson.databind.json.JsonMapper;
  * 每条消费链路在构造时绑定目标类型，不依赖消息头或类型映射。
  *
  * <p>关闭 {@code FAIL_ON_NULL_FOR_PRIMITIVES}：外部生产者 / 旧消息可能省略可选的基础类型字段
- * （例如委托命令的 {@code priceScale} / {@code quantityScale} / {@code quoteScale}），
+ * （例如委托命令的 {@code priceScale} / {@code baseRawScale} / {@code quoteRawScale}），
  * 缺失时按 0 反序列化，再由监听器按交易对配置补齐或校验拒绝。
  */
 public final class KafkaJsonDeserializer<T> implements Deserializer<T> {

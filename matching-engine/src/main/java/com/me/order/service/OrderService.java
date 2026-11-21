@@ -33,10 +33,9 @@ public interface OrderService {
     OrderApplyResult apply(OrderCommand command);
 
     /**
-     * 应用账户模块的冻结回执：成功时把委托推进为已支付，失败时推进为已拒绝。
-     * 回执与委托不匹配时返回 {@code handled=false}，调用方可以忽略。
-     * 委托已支付 / 已成交时，重复的冻结成功回执仍返回 {@code placedEvent}；撮合引擎按
-     * orderId 去重，不会重复产生撮合对/结算。
+     * 应用账户模块的冻结回执：成功时把委托从 {@code ACCEPTED} 推进为已支付；失败时
+     * 委托直接从内存移除，不保留拒绝记录。回执与委托不匹配、或委托已不处于
+     * {@code ACCEPTED} 时返回 {@code handled=false}，调用方可以忽略。
      */
     OrderFreezeApplyResult onFreezeResult(OrderFreezeResultEvent event);
 
@@ -50,19 +49,20 @@ public interface OrderService {
     OrderTradeApplyResult onTrade(TradeEvent trade);
 
     /**
-     * 市价单撮合结束（IOC）：撮合引擎只与对手方限价单成交，未成交部分不挂单。
-     * 委托未全部成交时收尾，并生成一条
-     * {@link com.me.shared.event.FundsLogType#ORDER_UNFREEZE} 清算命令退回剩余冻结：
-     * 买单退回未用完的计价币预算（{@code frozenAmount - settledQuoteAmount}），
-     * 卖单退回未成交的基础币（{@code frozenAmount - filledQuantity}）。
-     * 有成交量时状态保持 {@code PARTIALLY_FILLED} 并固定 {@code finalAt} 进入终态；
-     * 完全没有成交时进入 {@code CANCELED}。
+     * 通用终态收尾：市价单 IOC 未成交部分、撮合引擎判定不可继续成交而关闭的挂单、
+     * 以及未挂单的限价 taker 都走这里。
      *
-     * <p>若委托在成交过程中已按数量全部成交（{@code FILLED}），退款已由最后一笔成交的
+     * <p>订单自审未使用冻结，并生成一条
+     * {@link com.me.shared.event.FundsLogType#ORDER_UNFREEZE} 清算命令退回：
+     * 买单为 {@code frozenAmount - settledQuoteAmount}，卖单为
+     * {@code quantity - filledQuantity}。有成交量时状态保持 {@code PARTIALLY_FILLED}
+     * 并固定 {@code finalAt} 进入终态；完全没有成交时进入 {@code CANCELED}。
+     *
+     * <p>若委托已按数量全部成交（{@code FILLED}），退款已由最后一笔成交的
      * 买方结算命令携带（成交价优于限价时），本方法返回空结果，不重复退款。
-     * 首次进入终态时同时生成历史事件（IOC 剩余量撤销）。
+     * 首次进入终态时同时生成历史事件。
      */
-    OrderTradeApplyResult completeMarketOrder(long orderId);
+    OrderTradeApplyResult complete(long orderId);
 
     /**
      * 撤单准备：查询委托并校验归属、交易对与可撤状态，返回撤单快照。
@@ -112,7 +112,7 @@ public interface OrderService {
     /**
      * 终态委托的历史事件已经写入本批输出后调用：从内存委托表移除这些委托。
      *
-     * <p>只在 {@link #onTrade} / {@link #completeMarketOrder} / {@link #applyCancel}
+     * <p>只在 {@link #onTrade} / {@link #complete} / {@link #applyCancel}
      * 产生历史事件，且调用方确认事件已随当前 Kafka 事务输出后调用。重复调用幂等。
      *
      * <p>终态委托移除后，按 requestId 的当前委托查询会回退到 QuestDB 历史委托。
@@ -127,9 +127,9 @@ public interface OrderService {
     /**
      * 按 {@code userId + requestId} 查询当前内存中的委托；不存在时返回 {@code null}。
      *
-     * <p>不限制委托状态：内存中仍保留的委托（含 {@code REJECTED}）都能查到；终态委托
-     * 在历史事件发布后已从内存移除，查询方应回退到 QuestDB 历史委托。同一用户重复使用
-     * 同一个 {@code requestId} 产生多笔委托时，返回 {@code orderId} 最大（最新）的一笔。
+     * <p>只查询内存中仍保留的委托；终态委托在历史事件发布后已从内存移除，冻结失败的
+     * 委托也已移除，查询方应回退到 QuestDB 历史委托。同一用户重复使用同一个
+     * {@code requestId} 产生多笔委托时，返回 {@code orderId} 最大（最新）的一笔。
      *
      * <p>本方法只做查询；{@code requestId} 索引不改变演示版“不做 requestId 防重”的重投语义。
      *
@@ -150,8 +150,8 @@ public interface OrderService {
     List<OrderView> openOrders(long userId, String symbol, int limit);
 
     /**
-     * 快照用：返回内存中仍保留的委托（未完成 + {@code REJECTED}；终态委托已在发布
-     * 历史事件后移除）及结算 requestId 生成器的只读副本，按 orderId 升序。
+     * 快照用：返回内存中仍保留的未完成委托（终态委托已在发布历史事件后移除，冻结失败
+     * 的委托不保留）及结算 requestId 生成器的只读副本，按 orderId 升序。
      *
      * <p>调用方必须持有委托模块的批次锁（{@code OrderBatchLock}），否则只能得到
      * {@link java.util.concurrent.ConcurrentHashMap} 的弱一致遍历结果。快照服务在

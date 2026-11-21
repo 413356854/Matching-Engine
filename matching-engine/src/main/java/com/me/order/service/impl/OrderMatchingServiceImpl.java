@@ -17,7 +17,6 @@ import com.me.shared.event.TradeEvent;
 import com.me.shared.order.OrderCancelEvent;
 import com.me.shared.order.OrderHistoryEvent;
 import com.me.shared.order.OrderPlacedEvent;
-import com.me.shared.order.OrderType;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,10 +34,9 @@ import org.springframework.stereotype.Service;
  * 撤单移除与“撤单中”标记不会交错修改订单簿和委托状态。
  *
  * <p><b>演示版重投语义</b>：不做撮合结果缓存/重放。Kafka 事务正常提交时输出与 offset
- * 原子提交；事务回滚后的重投会再次调用 {@link MatchingEngine#place}，引擎按 orderId
- * 返回 duplicate，此时不再产生撮合对/结算（{@link OrderMatchResult.Outcome#DUPLICATE_IGNORED}）。
- * 这也意味着回滚重投可能丢失上一次未提交的输出——演示版接受该取舍，后续会补备份消息与
- * 内存状态恢复。
+ * 原子提交；只有本次 {@code ACCEPTED → PAID} 的委托会交给 {@link MatchingEngine#place}，
+ * 重复冻结成功回执由委托状态机忽略。事务回滚后的重投可能丢失上一次未提交的输出——
+ * 演示版接受该取舍，后续会补备份消息与内存状态恢复。
  *
  * <p>不要给本类加 {@code @Transactional}：Kafka 事务由监听容器管理，Spring 的 JDBC 事务注解
  * 只会增加语义歧义。
@@ -121,11 +119,17 @@ public class OrderMatchingServiceImpl implements OrderMatchingService {
             historyEvents.addAll(cleared.historyEvents());
         }
 
-        // 市价单按 IOC 处理，撮合结束后不挂单：未成交部分撤销，并把剩余冻结资金生成
-        // 一条退款清算命令（买单退回未用完的预算，卖单退回未成交数量）。若最后成交已使
-        // 委托全部成交，onTrade 已携带退款腿，completeMarketOrder 不再产生输出。
-        if (order.type() == OrderType.MARKET) {
-            OrderTradeApplyResult completed = orderService.completeMarketOrder(order.orderId());
+        // 撮合引擎关闭的挂单（剩余金额恒为 0）：按终态收尾并退回未使用冻结。
+        for (long closedOrderId : result.closedOrderIds()) {
+            OrderTradeApplyResult completed = orderService.complete(closedOrderId);
+            settlementCommands.addAll(completed.settlementCommands());
+            historyEvents.addAll(completed.historyEvents());
+        }
+
+        // taker 剩余没有挂单（市价单 IOC 或限价单粉尘）：按终态收尾并退回未使用冻结。
+        // 若最后一笔成交已使委托全部成交，onTrade 已携带退款腿，complete 返回空结果。
+        if (result.remainingQuantity() > 0 && !result.remainingRested()) {
+            OrderTradeApplyResult completed = orderService.complete(order.orderId());
             settlementCommands.addAll(completed.settlementCommands());
             historyEvents.addAll(completed.historyEvents());
         }

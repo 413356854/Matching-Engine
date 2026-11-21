@@ -64,12 +64,25 @@ public class OrderCommandAssembler {
         long price = request.type() == OrderType.MARKET ? 0L : request.price();
         // 市价买入的预算：前端按卖一价（没有则最新价）× 1.05 × 数量算出，后端只做冻结与撮合。
         long marketBuyAmount = isMarketBuy(request) ? request.amount() : 0L;
+        CurrencyView baseCurrency = configCache.currency(pair.baseCurrency());
         CurrencyView quoteCurrency = configCache.currency(pair.quoteCurrency());
-        // amount 的原始整数来自计价币 raw_scale；price_scale 只是 amount 的
-        // 计算/展示精度，不参与账户单位换算。
+        // baseRawScale / quoteRawScale 是币种账本原始精度，与账户余额单位一致；
+        // priceScale 只是交易对价格 tick，不参与账本 long 换算。
+        int baseRawScale = baseCurrency == null ? pair.quantityScale() : baseCurrency.rawScale();
         int quoteRawScale = quoteCurrency == null ? 0 : quoteCurrency.rawScale();
+        if (pair.quantityScale() > baseRawScale) {
+            return new Result(requestId, null, symbol, null, "QUANTITY_SCALE_EXCEEDS_RAW_SCALE");
+        }
+        // 接口数量按交易对最小单位（quantityScale）传入，账本按基础币 raw_scale 存储。
+        long quantityRaw;
+        try {
+            quantityRaw = scaleUp(request.quantity(), baseRawScale - pair.quantityScale());
+        } catch (ArithmeticException e) {
+            return new Result(requestId, null, symbol, null, "AMOUNT_OVERFLOW");
+        }
         String pairInvalidReason = validateAgainstPair(
-                pair, price, request.quantity(), marketBuyAmount, quoteRawScale);
+                pair, price, request.quantity(), quantityRaw, marketBuyAmount,
+                baseRawScale, quoteRawScale);
         if (pairInvalidReason != null) {
             return new Result(requestId, null, symbol, null, pairInvalidReason);
         }
@@ -78,8 +91,8 @@ public class OrderCommandAssembler {
         long orderId = orderIdGenerator.nextId();
         OrderCommand command = new OrderCommand(
                 requestId, orderId, request.userId(), symbol,
-                request.side(), request.type(), price, request.quantity(),
-                pair.priceScale(), pair.quantityScale(), quoteRawScale, marketBuyAmount);
+                request.side(), request.type(), price, quantityRaw,
+                pair.priceScale(), baseRawScale, quoteRawScale, marketBuyAmount);
         return new Result(requestId, orderId, symbol, command, null);
     }
 
@@ -132,27 +145,20 @@ public class OrderCommandAssembler {
         return null;
     }
 
-    /** 按交易对配置校验最小下单量、数量步长和最小下单金额；通过返回 {@code null}。 */
+    /** 按交易对配置校验最小下单量和最小下单金额；通过返回 {@code null}。 */
     private String validateAgainstPair(TradingPairView pair, long price, long quantity,
-                                       long marketBuyAmount, int quoteRawScale) {
+                                       long quantityRaw, long marketBuyAmount,
+                                       int baseRawScale, int quoteRawScale) {
         if (pair.minOrderQuantity() > 0 && quantity < pair.minOrderQuantity()) {
             return "BELOW_MIN_ORDER_QUANTITY";
         }
-        // 价格精度高于计价币 raw_scale 时，amount 无法换算回计价币原始整数；
-        // 该交易对配置本身不可用（创建入口已拦截，这里防御存量/手工写入的配置）。
+        // 价格精度不能高于计价币 raw_scale，数量精度不能高于基础币 raw_scale；
+        // 否则展示值无法换算回账本原始整数。创建入口已拦截，这里防御存量/手工写入的配置。
         if (pair.priceScale() > quoteRawScale) {
             return "PRICE_SCALE_EXCEEDS_RAW_SCALE";
         }
-        // 数量必须对齐最小步长，保证与任意 maker 价格成交时价 × 量都能整除成
-        // 计价币最小单位；否则撮合引擎会在成交时因金额不可表示而进入 fatal。
-        // 精度越界的交易对配置也按该原因拒绝，避免把配置错误变成 500。
-        try {
-            if (!Amounts.isQuantityAligned(quantity, pair.priceScale(), pair.quantityScale(),
-                    quoteRawScale)) {
-                return "QUANTITY_STEP_INVALID";
-            }
-        } catch (IllegalArgumentException e) {
-            return "QUANTITY_STEP_INVALID";
+        if (pair.quantityScale() > baseRawScale) {
+            return "QUANTITY_SCALE_EXCEEDS_RAW_SCALE";
         }
         if (marketBuyAmount > 0) {
             // 市价买入直接以预算金额做最小金额校验；预算已由前端换算成计价币最小单位。
@@ -162,12 +168,12 @@ public class OrderCommandAssembler {
             return null;
         }
         if (price > 0) {
-            // 下限价单先把 price × quantity 换算成计价币金额：既用于最小金额校验，
+            // 下限价单先把 price × quantity 换算成计价币金额：用于最小金额校验，
             // 也在同步阶段拦截溢出，避免异步消费时整批失败重投。
             long amount;
             try {
-                amount = Amounts.quoteAmount(price, quantity,
-                        pair.priceScale(), pair.quantityScale(), quoteRawScale);
+                amount = Amounts.floorAmount(price, quantityRaw,
+                        pair.priceScale(), baseRawScale, quoteRawScale);
             } catch (ArithmeticException | IllegalArgumentException e) {
                 return "AMOUNT_OVERFLOW";
             }
@@ -183,8 +189,8 @@ public class OrderCommandAssembler {
             if (referencePrice != null && referencePrice > 0) {
                 long amount;
                 try {
-                    amount = Amounts.quoteAmount(referencePrice, quantity,
-                            pair.priceScale(), pair.quantityScale(), quoteRawScale);
+                    amount = Amounts.floorAmount(referencePrice, quantityRaw,
+                            pair.priceScale(), baseRawScale, quoteRawScale);
                 } catch (ArithmeticException | IllegalArgumentException e) {
                     return "AMOUNT_OVERFLOW";
                 }
@@ -198,6 +204,18 @@ public class OrderCommandAssembler {
 
     private static boolean isMarketBuy(PlaceOrderRequest request) {
         return request.side() == OrderSide.BUY && request.type() == OrderType.MARKET;
+    }
+
+    /** 把交易对最小单位数量换算成基础币账本原始单位：quantity × 10^shift。 */
+    private static long scaleUp(long quantity, int shift) {
+        if (shift < 0) {
+            throw new IllegalArgumentException("negative scale shift: " + shift);
+        }
+        long result = quantity;
+        for (int i = 0; i < shift; i++) {
+            result = Math.multiplyExact(result, 10L);
+        }
+        return result;
     }
 
     private static String normalizeRequestId(String requestId) {

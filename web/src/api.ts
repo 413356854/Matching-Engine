@@ -330,8 +330,8 @@ export interface OrderHistory {
   frozenCurrency: string;
   frozenAmount: number;
   priceScale: number;
-  quantityScale: number;
-  quoteScale: number;
+  baseRawScale: number;
+  quoteRawScale: number;
   seq: number;
   /** ISO-8601，UTC。 */
   createdAt: string;
@@ -350,7 +350,7 @@ interface OrderHistoryQueryResponse {
 export interface AdminOrderHistoryQuery {
   userId?: number | null;
   symbol?: string;
-  status?: 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED';
+  status?: 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED' | 'REJECTED';
   limit?: number;
 }
 
@@ -365,13 +365,51 @@ interface AdminOrderHistoryQueryResponse {
 
 /** 委托历史支持的终态筛选（与后端 ord_history.status 对齐）。 */
 export const ORDER_HISTORY_STATUSES: ReadonlyArray<{
-  value: 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED';
+  value: 'FILLED' | 'CANCELED' | 'PARTIALLY_FILLED' | 'REJECTED';
   label: string;
 }> = [
   { value: 'FILLED', label: '撮合完成' },
   { value: 'PARTIALLY_FILLED', label: '部分成交' },
   { value: 'CANCELED', label: '已撤销' },
+  { value: 'REJECTED', label: '已拒绝' },
 ];
+
+/**
+ * 后台：一条 Kafka 异步投递失败的异常订单（QuestDB ord_abnormal）。
+ *
+ * 表不做去重，同一 orderId 可能因重复回调出现多条记录。
+ */
+export interface AbnormalOrder {
+  orderId: number;
+  requestId: string;
+  userId: number;
+  symbol: string;
+  side: OrderSide;
+  type: OrderType;
+  price: number;
+  quantity: number;
+  amount: number;
+  priceScale: number;
+  baseRawScale: number;
+  quoteRawScale: number;
+  error: string;
+  /** producer 回调报告失败的时间，ISO-8601，UTC。 */
+  failedAt: string;
+}
+
+export interface AdminAbnormalOrderQuery {
+  userId?: number | null;
+  symbol?: string;
+  limit?: number;
+}
+
+interface AdminAbnormalOrderQueryResponse {
+  success: boolean;
+  reason: string | null;
+  userId: number | null;
+  symbol: string | null;
+  orders: AbnormalOrder[];
+}
 
 /** 用户成交记录中的角色：主动成交 / 被动成交。 */
 export type UserTradeRole = 'TAKER' | 'MAKER';
@@ -686,8 +724,8 @@ export interface OrderLookup {
   frozenCurrency: string | null;
   frozenAmount: number;
   priceScale: number;
-  quantityScale: number;
-  quoteScale: number;
+  baseRawScale: number;
+  quoteRawScale: number;
   seq: number;
   /** ISO-8601，UTC。 */
   createdAt: string | null;
@@ -870,6 +908,30 @@ export async function fetchAdminOrderHistory(
   );
   if (!body.success) {
     throw new ApiError(body.reason ?? 'ORDER_HISTORY_REJECTED', 200, body);
+  }
+  return body.orders ?? [];
+}
+
+/** 后台：查询异常订单（Kafka 异步投递失败，按失败时间倒序）。 */
+export async function fetchAdminAbnormalOrders(
+  query: AdminAbnormalOrderQuery = {},
+  signal?: AbortSignal,
+): Promise<AbnormalOrder[]> {
+  const params = new URLSearchParams();
+  if (query.userId != null) {
+    params.set('userId', String(query.userId));
+  }
+  if (query.symbol) {
+    params.set('symbol', query.symbol);
+  }
+  params.set('limit', String(query.limit ?? 100));
+
+  const body = await request<AdminAbnormalOrderQueryResponse>(
+    `/api/v1/admin/abnormal-orders?${params.toString()}`,
+    { signal },
+  );
+  if (!body.success) {
+    throw new ApiError(body.reason ?? 'ABNORMAL_ORDERS_REJECTED', 200, body);
   }
   return body.orders ?? [];
 }

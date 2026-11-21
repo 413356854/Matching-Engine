@@ -90,8 +90,8 @@ public class OrderHistoryRepository {
                 .symbol("frozen_currency", event.frozenCurrency())
                 .longColumn("frozen_amount", event.frozenAmount())
                 .intColumn("price_scale", event.priceScale())
-                .intColumn("quantity_scale", event.quantityScale())
-                .intColumn("quote_scale", event.quoteScale())
+                .intColumn("quantity_scale", event.baseRawScale())
+                .intColumn("quote_scale", event.quoteRawScale())
                 .longColumn("seq", event.seq())
                 .timestampColumn("created_at", event.createdAt())
                 .timestampColumn("archived_at", archivedAt)
@@ -113,8 +113,8 @@ public class OrderHistoryRepository {
         ps.setString(11, event.frozenCurrency());
         ps.setLong(12, event.frozenAmount());
         ps.setInt(13, event.priceScale());
-        ps.setInt(14, event.quantityScale());
-        ps.setInt(15, event.quoteScale());
+        ps.setInt(14, event.baseRawScale());
+        ps.setInt(15, event.quoteRawScale());
         ps.setLong(16, event.seq());
         ps.setTimestamp(17, Timestamp.from(event.createdAt()));
         ps.setTimestamp(18, Timestamp.from(event.finalAt()));

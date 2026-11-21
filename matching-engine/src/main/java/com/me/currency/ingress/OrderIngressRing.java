@@ -49,9 +49,10 @@ public final class OrderIngressRing implements OrderIngress, SmartLifecycle {
     private volatile Thread handlerThread;
     private volatile boolean running;
 
-    public OrderIngressRing(OrderIngressProperties properties, OrderBatchSender sender) {
+    public OrderIngressRing(OrderIngressProperties properties, OrderBatchSender sender,
+                            OrderRejectionRecorder rejectionRecorder) {
         this.properties = properties;
-        this.handler = new OrderIngressHandler(properties, sender);
+        this.handler = new OrderIngressHandler(properties, sender, rejectionRecorder);
         this.disruptor = new Disruptor<>(
                 OrderIngressEvent::new,
                 properties.ringSize(),

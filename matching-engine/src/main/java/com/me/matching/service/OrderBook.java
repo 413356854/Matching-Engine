@@ -23,7 +23,13 @@ public interface OrderBook {
     /**
      * 处理一笔新委托：先与对手方限价单撮合。限价单未成交部分挂入订单簿；市价单按
      * IOC 处理，未成交部分撤销（不挂单），由委托模块退回剩余冻结资金。
-     * 同一 {@code orderId} 重复投递时返回 {@link MatchResult#duplicate}，不会二次撮合。
+     *
+     * <p>金额按数量基准 floor；金额为 0 的成交不产生。剩余数量在当前价格永远算不出
+     * 非零金额的挂单会被移除（{@link MatchResult#closedOrderIds()}），taker 剩余是
+     * 粉尘时不挂单（{@link MatchResult#remainingRested()} = false），两者都由委托模块
+     * 按终态收尾并退回未使用冻结。
+     *
+     * <p>同一 {@code orderId} 只会由委托模块以 {@code ACCEPTED → PAID} 的状态推进投递一次。
      */
     MatchResult place(OrderPlacedEvent order);
 
@@ -33,8 +39,7 @@ public interface OrderBook {
      * <p>{@code side} / {@code type} / {@code price} 用于直接定位挂单所在的价格梯；
      * 委托的方向、类型、价格在生命周期内不变。返回被移除的挂单（携带撤消时的剩余数量）；
      * 委托不在簿中（已全部成交、尚未挂单或重复撤单）时返回 {@code null}。市价单按 IOC
-     * 处理，从不挂单，因此对市价单撤单总是返回 {@code null}。已成交过的 orderId 仍会保留
-     * 在去重集合中，防止重复下单事件在撤单后再次挂单。
+     * 处理，从不挂单，因此对市价单撤单总是返回 {@code null}。
      */
     BookOrder cancel(long orderId, OrderSide side, OrderType type, long price);
 

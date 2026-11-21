@@ -29,7 +29,8 @@ public final class QuestDbSchema {
             """;
 
     /**
-     * 委托历史表：只归档撤单（{@code CANCELED}）与撮合完成（{@code FILLED}）两种终态。
+     * 委托历史表：归档撤单（{@code CANCELED}）、撮合完成（{@code FILLED}）、已收尾的
+     * 部分成交（{@code PARTIALLY_FILLED}），以及下单入口投递失败（{@code REJECTED}）。
      *
      * <p>指定时间戳 {@code final_at} 是委托进入终态的时间；委托模块保证同一委托的
      * {@code final_at} 不变，因此按 {@code (final_at, order_id)} DEDUP 后，Kafka 事务

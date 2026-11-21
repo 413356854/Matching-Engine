@@ -13,8 +13,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
  *
  * <p>每个 {@code execute*} 方法在账户全局锁内完成一个消费批次：
  * <ol>
- *   <li>批次之间严格串行；批内命令按 {@code slot(userId)} 分组提交共享线程池并发执行，
- *       同一 slot 内保持输入顺序；</li>
+ *   <li>批次之间严格串行；批内命令按输入顺序执行，同一账户由账户分片锁保证互斥；</li>
  *   <li>处理完成后按 ConsumerRecord 输入顺序，为每条 Kafka 输入记录
  *       {@code accountSeq.incrementAndGet()} 分配独立序号，因此序号顺序就是输入记录被
  *       账户模块处理的顺序；</li>
@@ -28,8 +27,8 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
  * <p>Kafka 事务仍由 runner 处理：输出在 accountLock 内进入当前批次的 {@link BatchOutput}，
  * runner 打包后交给 committer，让「消费 offset + 输出 + 序列映射」原子提交。
  *
- * <p>批次串行不会破坏批内的多方并发：不同 slot 仍然并行，同一用户的命令仍按输入顺序
- * 执行。拒绝缓存也由本服务维护，保证整批回滚重投时复现原拒绝。
+ * <p>本服务不缓存拒绝结果：整批回滚后的重投会按当时的余额重新执行。结算被拒绝时
+ * 直接抛错进入 fatal，等待重启与恢复。
  */
 public interface AccountOperationService {
 

@@ -276,6 +276,12 @@ app:
       # false 时只把命令从 ring 中 drain 掉，不发送 Kafka；
       # 用于隔离压测 WS → Aeron → 币币 → ingest ring 这一段
       publish-enabled: true
+      # Kafka 同步入队失败（缓冲区满 / 等元数据超时等）后的重试次数（不含首次）；
+      # 重试耗尽仍失败时，把该 symbol 整批命令写明 REJECTED 终态到 order-history，
+      # 使 by-request-id 能区分“从未收到”和“已受理但被丢弃”。
+      send-retries: 2
+      # 每次重试前的等待时间（ms）
+      send-retry-backoff-ms: 50
 
     # 撤单入口：与下单入口独立的 Disruptor。handler 维护 Map<symbol, List<撤单>>，
     # 任一 symbol 达到 batch-size 或定时 tick 到达时，把 map 中所有 symbol 的撤单

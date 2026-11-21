@@ -28,7 +28,7 @@ public record OrderSnapshot(
         String createdAt,
         String finalAt,
         int priceScale,
-        int quantityScale,
-        int quoteScale,
+        int baseRawScale,
+        int quoteRawScale,
         boolean cancelRequested) {
 }

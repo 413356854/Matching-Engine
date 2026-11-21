@@ -20,8 +20,9 @@ import org.springframework.web.bind.annotation.RestController;
  * 管理端委托历史接口。
  *
  * <p>{@code GET /api/v1/admin/order-history} 查询 QuestDB 中归档的终态委托
- * （撤单 / 撮合完成），按最终时间倒序。筛选参数均可选：{@code userId}、{@code symbol}、
- * {@code status}（CANCELED / FILLED）；{@code limit} 缺省 100、上限 1000。
+ * （撤单 / 撮合完成 / 部分成交终态 / 入口投递失败），按最终时间倒序。筛选参数均可选：
+ * {@code userId}、{@code symbol}、{@code status}（CANCELED / FILLED / PARTIALLY_FILLED /
+ * REJECTED）；{@code limit} 缺省 100、上限 1000。
  *
  * <p>这是演示用的管理接口，没有鉴权，部署到公网前必须加权限控制。
  */
@@ -65,10 +66,12 @@ public class AdminOrderHistoryController {
                 return badRequest(userId, normalizedSymbol, normalizedStatus,
                         "STATUS_INVALID");
             }
-            // 历史表只归档终态：FILLED / CANCELED / 部分成交收尾（PARTIALLY_FILLED）。
+            // 历史表只归档终态：FILLED / CANCELED / 部分成交收尾（PARTIALLY_FILLED）
+            // 以及下单入口投递失败的 REJECTED。
             if (parsedStatus != OrderStatus.CANCELED
                     && parsedStatus != OrderStatus.FILLED
-                    && parsedStatus != OrderStatus.PARTIALLY_FILLED) {
+                    && parsedStatus != OrderStatus.PARTIALLY_FILLED
+                    && parsedStatus != OrderStatus.REJECTED) {
                 return badRequest(userId, normalizedSymbol, normalizedStatus,
                         "STATUS_INVALID");
             }

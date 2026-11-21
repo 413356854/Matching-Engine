@@ -36,7 +36,6 @@ final class SnapshotTestData {
                 "BTC-USDT",
                 List.of(new PriceLevelSnapshot(10L, List.of(bookOrder))),
                 List.of(),
-                List.of(1L),
                 1L);
         return new SnapshotPayload(
                 "test-instance",
@@ -69,7 +68,7 @@ final class SnapshotTestData {
                 CREATED_AT.toString(), CREATED_AT.plusSeconds(1).toString(),
                 0, 0, 0, false);
         OrderBookSnapshot book = new OrderBookSnapshot(
-                "BTC-USDT", List.of(), List.of(), List.of(1L), 1L);
+                "BTC-USDT", List.of(), List.of(), 1L);
         return new SnapshotPayload(
                 "test-instance",
                 CREATED_AT.toString(),
@@ -93,7 +92,7 @@ final class SnapshotTestData {
                 0L, 10L, "USDT", 100L, 0L, 0L, OrderStatus.PAID, 2L,
                 CREATED_AT.toString(), null, 0, 0, 0, false);
         OrderBookSnapshot book = new OrderBookSnapshot(
-                "BTC-USDT", List.of(), List.of(), List.of(1L), 1L);
+                "BTC-USDT", List.of(), List.of(), 1L);
         return new SnapshotPayload(
                 "test-instance",
                 CREATED_AT.toString(),

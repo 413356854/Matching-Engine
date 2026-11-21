@@ -79,7 +79,8 @@ import org.springframework.stereotype.Service;
  * 完成，listener 不再在 service 返回后再发布。Kafka 事务仍由 runner 统一提交。
  *
  * <p><b>演示版重投语义</b>：不缓存撮合输出/重放。Kafka 事务回滚后的重投可能重复执行或
- * 丢失上一次未提交的输出；订单状态与撮合引擎的 orderId 去重保证重复回执不会重复撮合。
+ * 丢失上一次未提交的输出；冻结回执只在委托处于 {@code ACCEPTED} 时推进为 {@code PAID}，
+ * 重复成功回执被忽略，不会再次进入撮合。
  */
 @Service
 public class OrderOperationServiceImpl implements OrderOperationService {
@@ -295,10 +296,12 @@ public class OrderOperationServiceImpl implements OrderOperationService {
         if (pair == null) {
             return new SaveOutcome(SaveStatus.UNKNOWN_SYMBOL, null);
         }
+        CurrencyView baseCurrency = configCache.currency(pair.baseCurrency());
         CurrencyView quoteCurrency = configCache.currency(pair.quoteCurrency());
+        int baseRawScale = baseCurrency == null ? pair.quantityScale() : baseCurrency.rawScale();
         int quoteRawScale = quoteCurrency == null ? 0 : quoteCurrency.rawScale();
         OrderCommand scaled = command.withScales(
-                pair.priceScale(), pair.quantityScale(), quoteRawScale);
+                pair.priceScale(), baseRawScale, quoteRawScale);
 
         // apply 内部完成价格/数量/冻结金额校验，并把委托写入内存委托表。
         OrderApplyResult result = orderService.apply(scaled);
@@ -339,7 +342,7 @@ public class OrderOperationServiceImpl implements OrderOperationService {
      *
      * <p>业务流程：
      * <ol>
-     *   <li>回执落地：成功冻结的委托从 ACCEPTED 推进到 PAID，失败则 REJECTED；</li>
+     *   <li>回执落地：成功冻结的委托从 ACCEPTED 推进到 PAID，失败则从内存移除；</li>
      *   <li>撮合：本批 PAID 委托按输入顺序送入撮合引擎，产生成交对；</li>
      *   <li>清算：为每笔成交生成买卖双方的结算命令，并推进委托成交量 / 状态；</li>
      *   <li>聚合输出：撮合对（行情 / 用户成交）、结算命令、委托历史；</li>
@@ -360,7 +363,7 @@ public class OrderOperationServiceImpl implements OrderOperationService {
                         + "] engine is fatal; refusing batch");
             }
             List<PendingFreeze> pending = flattenFreezeResults(records);
-            // 回执先落地委托状态：成功冻结 → PAID，失败 → REJECTED；
+            // 回执先落地委托状态：成功冻结 → PAID，失败 → 从内存移除；
             // 只有真正 PAID 的委托才会进入撮合。
             List<PlacedOrder> placed = applyFreezeResults(pending);
 
@@ -414,8 +417,8 @@ public class OrderOperationServiceImpl implements OrderOperationService {
     }
 
     /**
-     * 把冻结回执逐条落到内存委托：成功冻结的委托 ACCEPTED → PAID，失败的 → REJECTED。
-     * 返回真正进入撮合的 PAID 委托；重复回执由撮合引擎按 orderId 去重，
+     * 把冻结回执逐条落到内存委托：成功冻结的委托 ACCEPTED → PAID，失败的从内存移除。
+     * 只返回本次由 ACCEPTED 推进为 PAID 的委托；重复成功回执按委托状态忽略，
      * 不会重复产生撮合对 / 清算输出。
      *
      * <p><b>顺序执行</b>：A/B 实测逐事件线程池版本 5.62µs/event → 顺序 1.34µs/event，
@@ -451,7 +454,7 @@ public class OrderOperationServiceImpl implements OrderOperationService {
     /**
      * 成交清算（顺序执行；线程池并发收益为负，已移除 workerPool）。
      * 按引擎返回的撮合结果逐笔生成订单状态变化与结算命令；
-     * duplicate 结果只记日志、不重复产生清算输出（演示版不重放）。
+     * 被跳过的撮合结果（如委托正在撤单）只记日志，不产生清算输出。
      */
     private List<OrderMatchResult> clearConcurrently(List<PlacedOrder> placed,
                                                      List<MatchResult> engineResults) {

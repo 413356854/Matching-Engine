@@ -22,7 +22,6 @@ import com.me.shared.event.FundsLogType;
 import com.me.shared.event.OrderFreezeResultEvent;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,18 +64,14 @@ import org.springframework.stereotype.Service;
  * 这样「状态修改 → 分配 accountSeq → 发布输出」在同一个临界区内完成，listener 不再
  * 在 service 返回后再发布。Kafka 事务仍由 runner 统一提交。
  *
- * <p><b>拒绝缓存</b>：整批回滚后内存余额不回滚，重投时其他批次可能已经改变余额。
- * 这里按记录身份缓存拒绝结果（LRU），重投时复现同一拒绝；成功结果不缓存，重投会
- * 再次执行（演示版取舍）。命令按 {@code (topic, partition, offset)} 缓存，结算按
- * {@code (topic, partition, offset, index)} 缓存。
+ * <p><b>不缓存拒绝结果</b>：整批回滚后内存余额不会回滚，重投时其他批次可能已经改变余额；
+ * 本类不按记录身份复现拒绝，重投会按当时的余额重新执行。结算被拒绝时仍直接抛错进入
+ * fatal，等待重启与恢复。
  */
 @Service
 public class AccountOperationServiceImpl implements AccountOperationService {
 
     private static final Logger log = LoggerFactory.getLogger(AccountOperationServiceImpl.class);
-
-    /** 批量重投时复现拒绝结果的缓存上限；只保存拒绝结果。 */
-    static final int REJECTED_CACHE_LIMIT = 65_536;
 
     private final AccountService accountService;
     private final FundsFlowPublisher flowPublisher;
@@ -106,9 +101,6 @@ public class AccountOperationServiceImpl implements AccountOperationService {
      * 排空时不会堵死内部级联。
      */
     private final ReentrantLock commandEntryLock;
-
-    private final Map<RecordKey, AccountApplyResult> rejectedCommands = rejectedCache();
-    private final Map<SettlementRecordKey, String> rejectedSettlements = rejectedCache();
 
     public AccountOperationServiceImpl(
             AccountService accountService,
@@ -323,14 +315,8 @@ public class AccountOperationServiceImpl implements AccountOperationService {
     // ------------------------------------------------------------------
 
     private FundsFlowEvent handleCommand(ConsumerRecord<String, FundsCommand> record) {
-        RecordKey key = new RecordKey(record.topic(), record.partition(), record.offset());
-        if (rejectedCommands.containsKey(key)) {
-            return null;
-        }
-
         AccountApplyResult result = accountService.apply(record.value());
         if (!result.success()) {
-            rejectedCommands.put(key, result);
             log.warn("account command rejected: topic={}, partition={}, offset={}, key={}, "
                             + "reason={}, command={}",
                     record.topic(), record.partition(), record.offset(), record.key(),
@@ -434,22 +420,10 @@ public class AccountOperationServiceImpl implements AccountOperationService {
 
     private List<FundsFlowEvent> handleSettlement(SettleItem item) {
         ConsumerRecord<String, TradeSettlementBatch> record = item.record();
-        SettlementRecordKey key = new SettlementRecordKey(record.topic(), record.partition(),
-                record.offset(), item.index());
-        String cachedReason = rejectedSettlements.get(key);
-        if (cachedReason != null) {
-            log.error("trade settlement rejection replayed from batch cache: partition={}, "
-                            + "offset={}, index={}, requestId={}, reason={}",
-                    record.partition(), record.offset(), item.index(),
-                    item.command() == null ? null : item.command().requestId(), cachedReason);
-            throw new IllegalStateException("trade settlement rejected: " + cachedReason);
-        }
-
         TradeSettleResult result = accountService.settle(item.command());
         if (!result.success()) {
-            rejectedSettlements.put(key, result.reason());
-            log.error("trade settlement rejected, batch will retry: partition={}, offset={}, "
-                            + "index={}, requestId={}, reason={}",
+            log.error("trade settlement rejected: partition={}, offset={}, index={}, "
+                            + "requestId={}, reason={}",
                     record.partition(), record.offset(), item.index(),
                     item.command() == null ? null : item.command().requestId(), result.reason());
             throw new IllegalStateException("trade settlement rejected: " + result.reason());
@@ -476,23 +450,6 @@ public class AccountOperationServiceImpl implements AccountOperationService {
                     accountSeq.incrementAndGet()));
         }
         return offsets;
-    }
-
-    private static <K, V> Map<K, V> rejectedCache() {
-        return Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, false) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
-                return size() > REJECTED_CACHE_LIMIT;
-            }
-        });
-    }
-
-    /** 逐条资金命令的消费位置；整批回滚后重投时复用拒绝结果。 */
-    private record RecordKey(String topic, int partition, long offset) {
-    }
-
-    /** 批量结算消息内的消费位置；整批回滚后重投时复用拒绝原因。 */
-    private record SettlementRecordKey(String topic, int partition, long offset, int index) {
     }
 
     /** 一条待处理的冻结命令及其在批量消息中的位置。 */
