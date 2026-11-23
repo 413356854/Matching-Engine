@@ -85,13 +85,22 @@ app:
     # 与 request 分片下标一一对应，必须和 request 段不重叠
     ack-stream-id: 1101
     # 并行分片数：接收 poller、ack poller、WS publication 各 N 路
-    # 8 路是当前机器上的吞吐拐点；16 路线程/term buffer 竞争反而下降
+    # 8 路是隔离测试的吞吐拐点。注意与 idle 策略的交互：实测 idle-strategy=sleeping 时
+    # 8 路比 4 路快约 2 倍（44k/s vs 21k/s），因为 poller 不再自旋，多一路就是多一路并行；
+    # 而 idle-strategy=backoff 时降路数反而更慢（8 路 15~24k/s vs 4 路 8k/s）。
+    # 结论：不要为了省 CPU 降 stream-count，先换 idle 策略。
     stream-count: 8
     embedded-driver: true
     dir-delete-on-start: true
     term-buffer-length: 16777216
     # 单条 Aeron 消息上限；下单/撤单请求远小于该值
     max-message-bytes: 16384
+    # poll 线程空转策略：sleeping（默认，空 poll 时 park 让出 CPU）/ backoff / busy。
+    # BackoffIdleStrategy 会先自旋 10000 次再 park，而每条消息都会 reset() 把它打回自旋段；
+    # 30k 单/秒下 2N 个 poll 线程几乎全程自旋，等于常驻占满 N 个核。
+    # idle-sleep-nanos 只影响空闲 poll 的唤醒粒度（默认 50µs），不影响正确性。
+    idle-strategy: "${AERON_IDLE_STRATEGY:sleeping}"
+    idle-sleep-nanos: "${AERON_IDLE_SLEEP_NANOS:50000}"
 
   kafka:
     # 关闭后不启动任何裸 consumer/topic initializer

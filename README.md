@@ -120,19 +120,19 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 **接单与撮合**：`币币模块 REST（仅投递命令）→ me.order.commands-batch → 委托模块唯一接单入口 OrderCommandListener → 账户模块预占 → me.account.order-freeze-commands-batch → 账户回执 me.order.freeze-results-batch → 委托模块进程内调用 MatchingEngine → 委托清算 → me.account.settlements-batch / me.match-pair-batch`。
 充值等非冻结资金命令仍走 `me.account.commands`（key=userId），与冻结链路分开；三条账户输入链路的批次由 `AccountOperationService` 的全局锁串行执行，并按 Kafka 输入记录分配 `accountSeq`，批内由 `AccountService` 的分片锁保证同一账户的余额修改互斥（当前批次内顺序执行）。委托侧的下单、冻结回执、撤单三条链路同理，由 `OrderOperationService` 的全局锁串行，并按 Kafka 输入记录分配 `orderSeq`，批内顺序执行。两个模块各自把批次输出封装成 `SendPackage` 放入有界 FIFO 队列，由唯一的 `order-committer` / `account-committer` 按入队顺序提交 Kafka 事务；模块锁只覆盖业务处理、seq 分配和打包，Kafka 提交与下一批业务可以重叠。
 下单命令、冻结命令、冻结回执、撮合对、结算都按 symbol 分组，每个 symbol 一条批量消息（key=symbol）；资金流水按 userId 分组发送（key=userId），每个目标分区一条批量消息。消息体分别是 `OrderCommandBatch` / `OrderFreezeCommandsBatch` / `OrderFreezeResultBatch` / `MatchPairBatch` / `TradeSettlementBatch` / `FundsFlowBatch` / `AccountOffsetSeqBatch`；只有充值等非冻结资金命令 `me.account.commands` 仍是逐条消息。
-`me.orders` 与 `me.trades` 两个 topic 已从撮合链路移除；订单/订单簿状态仍是内存态（演示口径），生产化需另做持久化与快照。
+`me.orders` 与 `me.trades` 两个 topic 已从撮合链路移除；订单/订单簿状态仍是内存态（演示口径），通过本地 JSON 快照 + offset-seq 重放在启动时恢复，管理端可手动或每 8 小时自动备份。
 
 ## 持久化组件（当前实现与规划）
 
 | 层 | 组件 | 作用 | 关键配置 |
 |---|---|---|---|
-| **订单 / 撮合状态** | **进程内内存** | 委托状态机、订单簿；当前不持久化 | 进程重启丢失（演示口径） |
+| **订单 / 撮合状态** | **进程内内存 + 本地 JSON 快照** | 委托状态机、订单簿；管理端手动或每 8 小时自动快照，启动时加载快照并重放已提交输入 | `app.snapshot.*`；快照文件 + MySQL `snapshot_backup`；非逐条持久化 |
 | **冻结 / 结算消息** | **Kafka `me.account.commands` / `me.account.order-freeze-commands-batch` / `me.order.freeze-results-batch` / `me.account.settlements-batch` / `me.account.offset-seq-batch` / `me.order.offset-seq-batch` / `me.funds-batch` / `me.order.history-batch`** | 资金命令、冻结命令/回执、单用户结算命令、账户/委托操作全局序列（输入 offset → seq）、资金流水、委托历史；当前用于传输与审计，快照恢复后按 seq 回溯 | 8 分区；本地 RF=1，RF=3 为生产规划；`acks=all`，幂等 Producer |
-| **订单簿快照（温态）** | **本地 NVMe + 可选 S3** | 订单簿 + 活单 + offset，加速恢复 | 规划；每 1000 万条/15s，CRC 校验，保留 3 份 |
+| **生产化订单簿快照（规划）** | **本地 NVMe + 可选 S3** | 当前实现为低频本地 JSON 快照；高频温态快照用于进一步缩短 RPO | 规划；每 1000 万条/15s，CRC 校验，保留 3 份 |
 | 撮合对输出 | Kafka `me.match-pair-batch`（order 生产） | 成交 tick；行情模块聚合 K 线，admin 归档用户成交记录 | 本地 RF=1；RF=3 为生产规划 |
 | 查询投影 | QuestDB（当前）/ ClickHouse / PostgreSQL（规划） | 流水、委托历史、用户成交、成交 / K 线审计与查询 | 异步，不进热路径 |
 
-**一句话**：Kafka 负责冻结、结算、资金、撮合对与行情的持久化/解耦；**订单与撮合状态是进程内内存态**（演示口径）。生产化恢复需要另做订单持久化 + 订单簿快照，不能依赖已移除的 `me.orders`。
+**一句话**：Kafka 负责冻结、结算、资金、撮合对与行情的持久化/解耦；**订单与撮合状态是进程内内存态**（演示口径），通过本地 JSON 快照 + offset-seq 重放恢复，不是逐条持久化。
 
 **七个关键决策**
 
@@ -140,7 +140,7 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 2. 撮合在冻结回执线程内同步完成；行情、结算、K 线通过 Kafka 异步解耦
 3. 订单簿**先集合版、后数组化**：M0 用 `TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 索引，先把正确性与确定性跑通；数组化（分页价格梯 + 两级位图 + 64B 订单槽 + 侵入式 FIFO，全 O(1)、零分配）列为 M3，换实现不动 `OrderBook` 接口
 4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水按 eventId 去重、QuestDB 按 poll 批次批量写入
-5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照/内存恢复列为后续计划
+5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照 + offset-seq 重放见「备份消息 + 内存状态恢复」
 6. 资金预占前置，撮合器只接收已冻结订单
 7. 背压快速失败（Kafka buffer / consumer lag 水位），绝不无限排队
 
@@ -166,7 +166,7 @@ Matching Engine/                     # 工作区根
 │   │   ├── matching/                #     委托模块内部的纯 JDK 撮合内核（订单簿，零 Spring、无 Kafka）
 │   │   ├── settlement/              # ⑤ 结算中心（当前仅包结构，结算逻辑在 account / order 内）
 │   │   ├── marketdata/              # ⑥ 行情模块（成交 / K 线 / QuestDB 查询）
-│   │   ├── admin/                   # 管理端（充值 / 流水 / 委托历史 / K 线归档与查询）
+│   │   ├── admin/                   # 管理端（充值 / 流水 / 委托历史 / K 线归档与查询 / 备份快照与定时任务）
 │   │   ├── kafka/                   # 裸 kafka-clients 基础设施（Fory 序列化 / 批量消费 / 事务）
 │   │   └── config/                  # Spring 配置（数据源 / 撮合引擎 Bean）
 │   └── src/main/resources/          # application.yml
@@ -501,11 +501,25 @@ curl -G http://localhost:9000/exec `
   - 按 id 倒序返回 MySQL 中的快照记录；`limit` 缺省 50、上限 200。
 - **快照详情**：`GET /api/v1/admin/snapshots/{id}`
   - 返回快照记录和逐分区恢复 offset；不存在返回 404。
+- **自动备份定时任务**：`GET /api/v1/admin/snapshots/schedule`
+  - admin 模块的 `SnapshotAutoBackupScheduler` 默认每 **8 小时**自动触发一次与「立即备份」
+    相同的快照流程，写入同一组 `snapshot_backup / snapshot_backup_offset` 表。
+  - 进程启动、快照恢复和 consumer 都就绪后开始计时：首次在 `initial-delay`（默认 1 分钟）
+    后执行，之后每隔 `interval`（默认 8 小时）执行一次；调度线程独立于 Spring
+    `@Scheduled` 默认单线程，快照排空期间不会阻塞 WebSocket 盘口推送 / ack 超时扫描。
+  - 手动快照执行中或恢复未完成时跳过本次；引擎 fatal、排空超时、元数据写库失败只记录
+    状态与日志，不停止后续周期。
+  - 配置见 `app.snapshot.schedule.*`：`enabled`（默认 true）、`interval`（默认 `8h`）、
+    `initial-delay`（默认 `1m`）；对应环境变量 `SNAPSHOT_SCHEDULE_ENABLED` /
+    `SNAPSHOT_SCHEDULE_INTERVAL` / `SNAPSHOT_SCHEDULE_INITIAL_DELAY`。
+  - 状态响应包含开关、间隔、下次执行时间、已触发次数，以及上一次
+    `SUCCESS / FAILED / SKIPPED` 结果（备份 id、耗时、失败原因），管理端备份页直接展示；
+    调度状态只保存在进程内存，重启后重新计时，快照记录本身仍在 MySQL 中持久化。
 - **启动恢复状态**：`GET /api/v1/admin/snapshots/recovery`
   - 返回当前恢复阶段（DISABLED / PENDING / RUNNING / READY / FAILED）、选中的 backup id、
     重放的批次 / 记录数、调整过的消费组数量和失败原因。恢复期间其他接口统一返回 503。
-- 后台管理页「备份」已对接上述接口：可查看快照列表、展开详情、
-  点击「立即备份」触发快照。
+- 后台管理页「备份」已对接上述接口：可查看快照列表、展开详情、点击「立即备份」触发快照，
+  并在顶部展示自动备份的开关、间隔、下次执行时间和上一次执行结果。
 
 ### 启动快照恢复与 committed offset 重放
 
@@ -546,6 +560,7 @@ curl -X DELETE "http://localhost:8080/api/v1/admin/klines"
 curl -X POST "http://localhost:8080/api/v1/admin/snapshots"
 curl "http://localhost:8080/api/v1/admin/snapshots?limit=10"
 curl "http://localhost:8080/api/v1/admin/snapshots/1"
+curl "http://localhost:8080/api/v1/admin/snapshots/schedule"
 curl "http://localhost:8080/api/v1/admin/snapshots/recovery"
 ```
 
@@ -843,6 +858,12 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
    最后按 broker committed offset 继续正常消费；
 4. 未提交批次没有映射，由正常消费链路重投；下游投影（资金流水 / 委托历史 / 成交、
    K 线）从各自 committed offset 继续消费，不会因恢复重复写入。
+
+恢复的自动化入口是 admin 模块的 `SnapshotAutoBackupScheduler`：默认每 8 小时触发一次
+快照（首次在启动完成后 1 分钟），采用 **固定延迟** —— 一次快照完成后才开始计算下一个
+8 小时，避免慢快照与下一轮重叠；手动快照 / 启动恢复期间自动任务跳过，单次失败不影响
+后续周期。快照结果仍写入 MySQL 与本地文件，当前没有自动清理旧备份文件的保留策略，
+需要按磁盘容量另行归档 / 删除。
 
 后续可继续补齐：
 

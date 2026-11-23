@@ -19,6 +19,10 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param dirDeleteOnStart 启动内嵌 driver 时是否清空目录；共享 driver 时必须为 false
  * @param termBufferLength term buffer 长度，必须是 2 的幂
  * @param maxMessageBytes 单条消息上限
+ * @param idleStrategy    poll 线程空转策略：{@code sleeping}（默认）/ {@code backoff} / {@code busy}，
+ *                        见 {@link AeronIdleStrategies}
+ * @param idleSleepNanos  {@code sleeping} 策略的 park 时长（纳秒），默认 50µs；
+ *                        只影响空闲 poll 的唤醒粒度，不影响正确性
  */
 @ConfigurationProperties(prefix = "app.aeron")
 public record AeronProperties(
@@ -30,7 +34,9 @@ public record AeronProperties(
         @DefaultValue("true") boolean embeddedDriver,
         @DefaultValue("true") boolean dirDeleteOnStart,
         @DefaultValue("16777216") int termBufferLength,
-        @DefaultValue("16384") int maxMessageBytes) {
+        @DefaultValue("16384") int maxMessageBytes,
+        @DefaultValue("sleeping") String idleStrategy,
+        @DefaultValue("50000") long idleSleepNanos) {
 
     private static final int MIN_TERM_BUFFER_LENGTH = 64 * 1024;
     private static final int MIN_MAX_MESSAGE_BYTES = 1024;
@@ -63,5 +69,8 @@ public record AeronProperties(
                             + MIN_MAX_MESSAGE_BYTES + ", " + termBufferLength + "]: "
                             + maxMessageBytes);
         }
+        // 启动即失败优于 poll 线程起来后才抛：策略名写错时不应等到 /ws/trade 有流量才暴露。
+        // 注意：紧凑构造器体内实例字段尚未赋值，必须用参数而不是 this。
+        AeronIdleStrategies.create(idleStrategy, idleSleepNanos);
     }
 }

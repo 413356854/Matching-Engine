@@ -1,6 +1,7 @@
 package com.me.currency.ingress.aeron;
 
 import com.me.aeron.AeronCodec;
+import com.me.aeron.AeronIdleStrategies;
 import com.me.aeron.AeronMediaDriver;
 import com.me.aeron.AeronProperties;
 import com.me.shared.gateway.AeronOrderAck;
@@ -11,7 +12,6 @@ import io.aeron.logbuffer.Header;
 import java.util.concurrent.TimeUnit;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
-import org.agrona.concurrent.BackoffIdleStrategy;
 import org.agrona.concurrent.IdleStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -97,7 +97,9 @@ public final class AeronOrderRequestPoller implements SmartLifecycle {
     private void pollLoop(int index) {
         Subscription subscription = subscriptions[index];
         FragmentAssembler assembler = new FragmentAssembler(this::onFragment);
-        IdleStrategy idleStrategy = new BackoffIdleStrategy();
+        // 默认 sleeping：空 poll 时 park 让出 CPU。原 BackoffIdleStrategy 在 30k/s 下
+        // 因每条消息都 reset()，几乎全程停在自旋段，等于常驻占一个核（见 AeronIdleStrategies）。
+        IdleStrategy idleStrategy = AeronIdleStrategies.create(properties);
         while (running) {
             try {
                 int fragments = subscription.poll(assembler, FRAGMENT_LIMIT);

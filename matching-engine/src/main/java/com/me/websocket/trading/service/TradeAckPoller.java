@@ -1,6 +1,7 @@
 package com.me.websocket.trading.service;
 
 import com.me.aeron.AeronCodec;
+import com.me.aeron.AeronIdleStrategies;
 import com.me.aeron.AeronMediaDriver;
 import com.me.aeron.AeronProperties;
 import com.me.shared.gateway.AeronOrderAck;
@@ -15,7 +16,6 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.agrona.CloseHelper;
 import org.agrona.DirectBuffer;
-import org.agrona.concurrent.BackoffIdleStrategy;
 import org.agrona.concurrent.IdleStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -116,7 +116,8 @@ public final class TradeAckPoller implements SmartLifecycle {
     private void pollLoop(int index) {
         Subscription subscription = subscriptions[index];
         FragmentAssembler assembler = new FragmentAssembler(this::onFragment);
-        IdleStrategy idleStrategy = new BackoffIdleStrategy();
+        // 与 AeronOrderRequestPoller 一致：默认 sleeping，空 poll 时 park 让出 CPU。
+        IdleStrategy idleStrategy = AeronIdleStrategies.create(properties);
         while (running) {
             try {
                 int fragments = subscription.poll(assembler, FRAGMENT_LIMIT);
