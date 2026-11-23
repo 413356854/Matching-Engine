@@ -1180,6 +1180,50 @@ export function createSnapshot(signal?: AbortSignal): Promise<CreateSnapshotResp
   });
 }
 
+/** 自动备份定时任务状态（GET /api/v1/admin/snapshots/schedule）。 */
+export interface SnapshotSchedule {
+  /** app.snapshot.schedule.enabled。 */
+  enabled: boolean;
+  /** 调度线程是否已启动。 */
+  running: boolean;
+  /** 当前是否正在执行自动备份。 */
+  backupRunning: boolean;
+  /** 两次自动备份的间隔（秒），默认 28800。 */
+  intervalSeconds: number;
+  /** 启动后首次自动备份的延迟（秒）。 */
+  initialDelaySeconds: number;
+  /** 已触发的自动备份次数（含成功 / 失败 / 跳过）。 */
+  runCount: number;
+  /** ISO-8601，UTC；未启用时为 null。 */
+  nextRunAt: string | null;
+  lastStartedAt: string | null;
+  lastFinishedAt: string | null;
+  lastOutcome: 'SUCCESS' | 'FAILED' | 'SKIPPED' | null;
+  lastBackupId: number | null;
+  lastDurationMillis: number | null;
+  lastError: string | null;
+}
+
+interface AdminSnapshotScheduleResponse {
+  success: boolean;
+  reason: string | null;
+  schedule: SnapshotSchedule | null;
+}
+
+/** 后台：查询自动备份定时任务的开关、下次执行时间和上一次结果。 */
+export async function fetchSnapshotSchedule(
+  signal?: AbortSignal,
+): Promise<SnapshotSchedule> {
+  const body = await request<AdminSnapshotScheduleResponse>(
+    '/api/v1/admin/snapshots/schedule',
+    { signal },
+  );
+  if (!body.success || !body.schedule) {
+    throw new ApiError(body.reason ?? 'SNAPSHOT_SCHEDULE_REJECTED', 200, body);
+  }
+  return body.schedule;
+}
+
 /** 机器人当前使用的币安最新价（展示单位字符串）。 */
 export interface BotQuote {
   symbol: string;

@@ -3,9 +3,11 @@ import {
   createSnapshot,
   fetchSnapshotDetail,
   fetchSnapshots,
+  fetchSnapshotSchedule,
   isAbortError,
   type SnapshotBackup,
   type SnapshotBackupDetail,
+  type SnapshotSchedule,
 } from '../api';
 import { describeError } from '../errors';
 import { formatDateTime } from '../format';
@@ -42,6 +44,37 @@ function formatDuration(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms`;
 }
 
+function formatInterval(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return '--';
+  }
+  if (seconds % 3600 === 0) {
+    return `${seconds / 3600} 小时`;
+  }
+  if (seconds % 60 === 0) {
+    return `${seconds / 60} 分钟`;
+  }
+  return `${seconds} 秒`;
+}
+
+function lastRunText(schedule: SnapshotSchedule): string {
+  if (schedule.lastOutcome === null) {
+    return '尚未执行过自动备份';
+  }
+  if (schedule.lastOutcome === 'SUCCESS') {
+    const id = schedule.lastBackupId === null ? '?' : schedule.lastBackupId;
+    const duration =
+      schedule.lastDurationMillis === null
+        ? ''
+        : `（${formatDuration(schedule.lastDurationMillis)}）`;
+    return `上次 #${id} 成功${duration}`;
+  }
+  if (schedule.lastOutcome === 'SKIPPED') {
+    return `上次跳过：${schedule.lastError ?? '已有快照在执行'}`;
+  }
+  return `上次失败：${schedule.lastError ?? '未知错误'}`;
+}
+
 export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
   const [backups, setBackups] = useState<SnapshotBackup[]>([]);
   const [loading, setLoading] = useState(false);
@@ -49,6 +82,8 @@ export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
   const [loadedAt, setLoadedAt] = useState<Date | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [creating, setCreating] = useState(false);
+  const [schedule, setSchedule] = useState<SnapshotSchedule | null>(null);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
 
   const [detailId, setDetailId] = useState<number | null>(null);
   const [detail, setDetail] = useState<SnapshotBackupDetail | null>(null);
@@ -75,6 +110,28 @@ export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
       } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
+        }
+      }
+    };
+
+    void load();
+    return () => controller.abort();
+  }, [refreshNonce]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    const load = async () => {
+      setScheduleError(null);
+      try {
+        const value = await fetchSnapshotSchedule(controller.signal);
+        if (!controller.signal.aborted) {
+          setSchedule(value);
+        }
+      } catch (loadError) {
+        if (!isAbortError(loadError) && !controller.signal.aborted) {
+          setSchedule(null);
+          setScheduleError(describeError(loadError));
         }
       }
     };
@@ -160,6 +217,9 @@ export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
     }
   };
 
+  const autoBackupRunning = schedule?.backupRunning ?? false;
+  const backupBusy = creating || autoBackupRunning;
+
   return (
     <section className="panel admin-panel">
       <div className="panel-header admin-panel-header">
@@ -175,7 +235,7 @@ export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
             className="icon-button"
             title="刷新快照列表"
             aria-label="刷新快照列表"
-            disabled={loading || creating}
+            disabled={loading}
             onClick={() => setRefreshNonce((value) => value + 1)}
           >
             <RefreshIcon spinning={loading} />
@@ -183,10 +243,10 @@ export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
           <button
             type="button"
             className="admin-button primary"
-            disabled={creating}
+            disabled={backupBusy}
             onClick={handleCreate}
           >
-            {creating ? '备份中…' : '立即备份'}
+            {backupBusy ? '备份中…' : '立即备份'}
           </button>
         </div>
       </div>
@@ -205,10 +265,66 @@ export function SnapshotAdmin({ notify }: SnapshotAdminProps) {
               : '尚未查询'}
         </span>
         <span className="admin-summary-note">
-          {creating
+          {backupBusy
             ? '备份执行中，下单 / 撤单 / 充值入口暂停…'
             : '备份会短暂暂停入口消费；记录写入 MySQL snapshot_backup'}
         </span>
+      </div>
+
+      <div
+        className={`admin-summary snapshot-schedule-bar ${
+          scheduleError ? 'error' : schedule && !schedule.enabled ? 'off' : ''
+        }`}
+      >
+        <i
+          className={`snapshot-schedule-dot ${
+            scheduleError
+              ? 'error'
+              : schedule?.enabled
+                ? autoBackupRunning
+                  ? 'busy'
+                  : 'on'
+                : 'off'
+          }`}
+        />
+        {scheduleError ? (
+          <span>自动备份状态读取失败：{scheduleError}</span>
+        ) : !schedule ? (
+          <span>读取自动备份状态…</span>
+        ) : !schedule.enabled ? (
+          <span>自动备份已关闭（app.snapshot.schedule.enabled=false）</span>
+        ) : (
+          <>
+            <span>
+              自动备份 <b>每 {formatInterval(schedule.intervalSeconds)}</b>
+            </span>
+            <span>
+              下次{' '}
+              <b>
+                {schedule.nextRunAt
+                  ? formatDateTime(schedule.nextRunAt)
+                  : '--'}
+              </b>
+            </span>
+            <span
+              className={`snapshot-schedule-last ${
+                schedule.lastOutcome === 'FAILED' ? 'error' : ''
+              }`}
+              title={
+                schedule.lastStartedAt
+                  ? `上次触发 ${formatDateTime(schedule.lastStartedAt)}`
+                  : undefined
+              }
+            >
+              {lastRunText(schedule)}
+            </span>
+            {autoBackupRunning ? (
+              <span className="snapshot-schedule-running">自动备份执行中…</span>
+            ) : !schedule.running ? (
+              <span className="snapshot-schedule-last error">调度未运行</span>
+            ) : null}
+          </>
+        )}
       </div>
 
       <div className="admin-table-wrap">

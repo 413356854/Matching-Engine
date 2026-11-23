@@ -1,8 +1,10 @@
 package com.me.admin.controller;
 
+import com.me.admin.schedule.SnapshotAutoBackupScheduler;
 import com.me.admin.vo.AdminSnapshotDetailView;
 import com.me.admin.vo.AdminSnapshotQueryView;
 import com.me.admin.vo.AdminSnapshotRecoveryView;
+import com.me.admin.vo.AdminSnapshotScheduleView;
 import com.me.admin.vo.AdminSnapshotView;
 import com.me.snapshot.SnapshotInProgressException;
 import com.me.snapshot.SnapshotService;
@@ -33,7 +35,9 @@ import org.springframework.web.bind.annotation.RestController;
  * 快照完成前请求会阻塞，调用方应设置足够的 HTTP 超时。
  *
  * <p>{@code GET /api/v1/admin/snapshots?limit=50} 查询最近快照记录；
- * {@code GET /api/v1/admin/snapshots/{id}} 查询单次快照的详情和逐分区 offset。
+ * {@code GET /api/v1/admin/snapshots/{id}} 查询单次快照的详情和逐分区 offset；
+ * {@code GET /api/v1/admin/snapshots/schedule} 查询定时自动备份（默认每 8 小时一次）
+ * 的开关、间隔、下次执行时间和上一次执行结果。
  *
  * <p>同一时间只允许一个快照；并发调用返回 409。引擎 fatal、committer 停止、
  * 排空超时或一致性校验失败返回 503。
@@ -47,11 +51,14 @@ public class AdminSnapshotController {
 
     private final SnapshotService snapshotService;
     private final RecoveryState recoveryState;
+    private final SnapshotAutoBackupScheduler autoBackupScheduler;
 
     public AdminSnapshotController(SnapshotService snapshotService,
-                                   RecoveryState recoveryState) {
+                                   RecoveryState recoveryState,
+                                   SnapshotAutoBackupScheduler autoBackupScheduler) {
         this.snapshotService = snapshotService;
         this.recoveryState = recoveryState;
+        this.autoBackupScheduler = autoBackupScheduler;
     }
 
     /**
@@ -60,6 +67,14 @@ public class AdminSnapshotController {
     @GetMapping("/recovery")
     public ResponseEntity<AdminSnapshotRecoveryView> recovery() {
         return ResponseEntity.ok(AdminSnapshotRecoveryView.success(recoveryState.status()));
+    }
+
+    /**
+     * 定时自动备份状态。管理端备份页用它展示“每 8 小时 / 下次 / 上次结果”。
+     */
+    @GetMapping("/schedule")
+    public ResponseEntity<AdminSnapshotScheduleView> schedule() {
+        return ResponseEntity.ok(AdminSnapshotScheduleView.success(autoBackupScheduler.status()));
     }
 
     @GetMapping

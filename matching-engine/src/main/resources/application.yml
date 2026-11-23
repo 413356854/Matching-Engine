@@ -249,6 +249,17 @@ app:
     validate-invariant: true
     # true 输出带缩进的 JSON，便于人工查看；默认紧凑格式
     pretty-print: false
+    # 定时自动备份（admin 模块 SnapshotAutoBackupScheduler）：进程启动、快照恢复和
+    # consumer 都就绪后，每隔 interval 自动调用一次完整的 POST /admin/snapshots 流程。
+    # 一次只允许一个快照；自动任务遇到手动快照或恢复中会跳过本次，失败只记录状态，
+    # 不会停止后续周期。单实例部署时每个实例只备份自己的内存状态。
+    schedule:
+      # false = 关闭定时任务，只保留管理端「立即备份」
+      enabled: "${SNAPSHOT_SCHEDULE_ENABLED:true}"
+      # 两次自动备份的间隔；支持 8h / 30m / 10s 写法
+      interval: "${SNAPSHOT_SCHEDULE_INTERVAL:8h}"
+      # 启动后首次自动备份的延迟；恢复 / consumer 启动完成后开始计时
+      initial-delay: "${SNAPSHOT_SCHEDULE_INITIAL_DELAY:1m}"
     # 启动恢复：加载快照 → 恢复内存 → 重放快照切点之后已提交的输入 → 对齐消费 offset。
     # 默认关闭；开启后恢复失败会阻止 consumer 启动。
     recovery:
