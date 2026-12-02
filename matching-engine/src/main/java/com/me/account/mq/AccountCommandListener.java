@@ -13,10 +13,8 @@ import org.springframework.stereotype.Component;
  * <p>业务执行、accountSeq 分配以及资金流水 / offset-seq 的发布都在
  * {@link AccountOperationService} 的 accountLock 内完成；本类只做 Kafka 适配。
  *
- * <p>下单冻结命令是独立链路：委托模块按 symbol 分组发往
- * {@code me.account.order-freeze-commands-batch}，由 {@link AccountFreezeCommandListener}
- * 消费。两条链路是不同的 consumer group，但都经 {@link AccountOperationService} 的
- * 批次锁串行执行。
+ * <p>下单冻结不再经过 Kafka：委托模块通过 Aeron 直接发账户模块，由 Aeron listener
+ * 调 {@link AccountOperationService}，与充值命令共用同一把批次锁串行执行。
  */
 @Component
 public class AccountCommandListener {

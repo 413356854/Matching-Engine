@@ -2,35 +2,29 @@ package com.me.order.service;
 
 import com.me.kafka.BatchOutput;
 import com.me.order.dto.OrderOperationResult;
-import com.me.shared.event.OrderFreezeResultBatch;
+import com.me.shared.event.AeronFreezeResultBatch;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCommandBatch;
 import java.util.List;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
 /**
- * 委托操作执行器：三条委托输入链路（下单命令、冻结回执、撤单命令）的统一业务入口。
+ * 委托操作执行器：Kafka 输入（下单命令、撤单命令）与 Aeron 回执（冻结结果）的业务入口。
  *
  * <p>每个 {@code execute*} 方法在全局 {@code orderLock} 内完成一个消费批次：
  * <ol>
  *   <li>批次之间严格串行；批内记录在消费线程上顺序执行（下单逐条保存、冻结回执
- *       顺序更新 + 聚合撮合 + 顺序清算、撤单顺序查询 + 聚合撤销 + 顺序更新）。
- *       A/B 实测逐单/逐笔线程池的固定开销大于并行收益，已移除 orderOperationExecutor；</li>
- *   <li>处理完成后按 ConsumerRecord 输入顺序，为每条 Kafka 输入记录
- *       {@code orderSeq.incrementAndGet()} 分配独立序号，因此序号顺序就是输入记录被
- *       委托模块处理的顺序；</li>
- *   <li>在同一把 orderLock 内把冻结命令 / 撮合对 / 结算命令 / 委托历史和 offset-seq
- *       映射写入调用方传入的 {@link BatchOutput}，最终由 runner / committer 在同一个
- *       Kafka 事务里提交；</li>
- *   <li>返回 {@link OrderOperationResult}（输出内容的快照，供调用方检查 / 测试）：
- *       每条输入消费记录的 {@code (topic, partition, offset)} 与其独立序号、冻结命令 /
- *       撮合对 / 结算命令 / 委托历史；批次水位可由最后一条 offset 的序号推导。</li>
+ *       顺序更新 + 聚合撮合 + 顺序清算、撤单顺序查询 + 聚合撤销 + 顺序更新）；</li>
+ *   <li>处理完成后按输入顺序分配 {@code orderSeq}；Kafka 输入记录每条一个，
+ *       Aeron 回执每个账单一个；</li>
+ *   <li>撮合对 / 委托历史和 offset-seq 映射写入 {@link BatchOutput}，由模块 committer
+ *       按 FIFO 发送；冻结 / 清算账单走 Aeron（序列号模块 WAL + 对端模块），不经过
+ *       Kafka；</li>
+ *   <li>返回 {@link OrderOperationResult}（输出内容的快照，供调用方检查 / 测试）。</li>
  * </ol>
  *
- * <p>Kafka 事务仍由 runner 处理：输出在 orderLock 内进入当前批次的 {@link BatchOutput}，
- * runner 打包后交给 committer，让「消费 offset + 输出 + 序列映射」原子提交。
- *
- * <p>批次串行只改变了跨链路的交错关系；当前批内顺序执行，撮合引擎对象锁的语义不变。
+ * <p>输入 offset 只做诊断水位，不再与输出做 Kafka 事务级原子提交；恢复权威是序列号模块
+ * WAL + 快照。
  */
 public interface OrderOperationService {
 
@@ -38,10 +32,19 @@ public interface OrderOperationService {
     OrderOperationResult executeCommands(
             List<ConsumerRecord<String, OrderCommandBatch>> records, BatchOutput output);
 
-    /** 执行一个 {@code me.order.freeze-results-batch} 冻结回执批次。 */
-    OrderOperationResult executeFreezeResults(
-            List<ConsumerRecord<String, OrderFreezeResultBatch>> records,
-            BatchOutput output);
+    /**
+     * 执行一条 Aeron 冻结回执（账户模块已分配 {@code linkSeq}）。
+     *
+     * <p>没有 Kafka 输入 offset，不发布 offset-seq；撮合 / 清算 / 委托历史仍走 Kafka。
+     */
+    OrderOperationResult executeFreezeResults(AeronFreezeResultBatch batch, BatchOutput output);
+
+    /**
+     * 已由 ack dispatcher 完成 linkSeq 去重与顺序保证：只应用批次，不检查/推进
+     * 全局接收水位（水位由 dispatcher 的连续完成序列器推进）。
+     */
+    OrderOperationResult executeFreezeResultsOrdered(AeronFreezeResultBatch batch,
+                                                     BatchOutput output);
 
     /** 执行一个 {@code me.order.cancels-batch} 撤单批次。 */
     OrderOperationResult executeCancels(

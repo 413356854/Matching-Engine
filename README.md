@@ -83,17 +83,11 @@ Client
 Kafka me.order.commands-batch（8 分区，key=symbol，每个 symbol 一条批量消息）
   │ ③④ 委托模块唯一接单入口 OrderCommandListener 消费，顺序保存委托，冻结命令按原顺序聚合
   ▼
-③④ 委托与撮合模块 order（保存委托 → 发出冻结命令）
-  │ 冻结资金
-  ▼
-Kafka me.account.order-freeze-commands-batch（8 分区，key=symbol，每个 symbol 一条批量命令）
-  │ ① 账户模块 account 消费（按 symbol 分区并行）
+③④ 委托与撮合模块 order（保存委托 → 发出冻结账单）
+  │ 冻结资金：Aeron 2001 写序列号模块 WAL，2002 发账户模块
   ▼
 ① 账户模块 account（available → frozen，预占成功才接单）
-  │ 冻结回执
-  ▼
-Kafka me.order.freeze-results-batch（8 分区，key=symbol，每个 symbol 一条批量回执）
-  │ ③④ 委托与撮合模块消费冻结回执批量消息
+  │ 冻结回执：Aeron 2003（先写序列号模块 WAL）
   ▼
 ③④ 委托模块 order 冻结回执消费端
   │ 顺序推进委托（ACCEPTED → PAID；冻结失败则移除），生成撮合单
@@ -108,7 +102,7 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
   │     ├─▶ ⑥ 行情模块 marketdata（→ 成交明细 / K 线 → QuestDB）
   │     └─▶ admin（→ 用户成交记录 user_trade → QuestDB）
   │
-  └─ 结算 Kafka me.account.settlements-batch（按 userId slot 分区，每个 slot 一条批量结算消息，内含单用户命令）
+  └─ 清算：Aeron 2004 发账户模块（先写序列号模块 WAL；撤单解冻同样走这条链路）
         │
         ▼
      ① 账户模块 account（买方/卖方两条单用户命令分别结清，产出 me.funds-batch）
@@ -117,9 +111,9 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 
 **五个业务模块跑在同一个进程里**：Kafka 是同机部署的持久化与消息组件，不是服务边界；模块间同步调用走 `service` 接口，异步解耦走事件。撮合引擎不再是 Kafka 消费者/生产者，而是委托模块进程内的纯 JDK 组件。
 
-**接单与撮合**：`币币模块 REST（仅投递命令）→ me.order.commands-batch → 委托模块唯一接单入口 OrderCommandListener → 账户模块预占 → me.account.order-freeze-commands-batch → 账户回执 me.order.freeze-results-batch → 委托模块进程内调用 MatchingEngine → 委托清算 → me.account.settlements-batch / me.match-pair-batch`。
-充值等非冻结资金命令仍走 `me.account.commands`（key=userId），与冻结链路分开；三条账户输入链路的批次由 `AccountOperationService` 的全局锁串行执行，并按 Kafka 输入记录分配 `accountSeq`，批内由 `AccountService` 的分片锁保证同一账户的余额修改互斥（当前批次内顺序执行）。委托侧的下单、冻结回执、撤单三条链路同理，由 `OrderOperationService` 的全局锁串行，并按 Kafka 输入记录分配 `orderSeq`，批内顺序执行。两个模块各自把批次输出封装成 `SendPackage` 放入有界 FIFO 队列，由唯一的 `order-committer` / `account-committer` 按入队顺序提交 Kafka 事务；模块锁只覆盖业务处理、seq 分配和打包，Kafka 提交与下一批业务可以重叠。
-下单命令、冻结命令、冻结回执、撮合对、结算都按 symbol 分组，每个 symbol 一条批量消息（key=symbol）；资金流水按 userId 分组发送（key=userId），每个目标分区一条批量消息。消息体分别是 `OrderCommandBatch` / `OrderFreezeCommandsBatch` / `OrderFreezeResultBatch` / `MatchPairBatch` / `TradeSettlementBatch` / `FundsFlowBatch` / `AccountOffsetSeqBatch`；只有充值等非冻结资金命令 `me.account.commands` 仍是逐条消息。
+**接单与撮合**：`币币模块 REST（仅投递命令）→ me.order.commands-batch → 委托模块唯一接单入口 OrderCommandListener → Aeron 冻结账单（先写序列号模块 WAL，再发账户模块）→ 账户模块预占 → Aeron 2003 冻结回执 → 委托模块进程内调用 MatchingEngine → 委托清算 → Aeron 2004 清算账单 / me.match-pair-batch`。
+充值等非冻结资金命令仍走 `me.account.commands`（key=userId）；账户的 Kafka 输入（充值 / 结算）批次由 `AccountOperationService` 的全局锁串行执行，并按 Kafka 输入记录分配 `accountSeq`，批内由 `AccountService` 的分片锁保证同一账户的余额修改互斥（当前批次内顺序执行）。委托侧的下单、冻结回执、撤单三条链路同理，由 `OrderOperationService` 的全局锁串行，并按 Kafka 输入记录分配 `orderSeq`，批内顺序执行。两个模块各自把批次输出封装成 `SendPackage` 放入有界 FIFO 队列，由唯一的 `order-committer` / `account-committer` 按入队顺序提交 Kafka 事务；模块锁只覆盖业务处理、seq 分配和打包，Kafka 提交与下一批业务可以重叠。
+下单命令、撮合对按 symbol 分组，每个 symbol 一条批量消息（key=symbol）；资金流水按 userId 分组发送（key=userId），每个目标分区一条批量消息。消息体分别是 `OrderCommandBatch` / `MatchPairBatch` / `FundsFlowBatch` / `AccountOffsetSeqBatch`；冻结、清算、冻结回执全部走 Aeron，只有充值等非冻结资金命令 `me.account.commands` 仍是逐条消息。
 `me.orders` 与 `me.trades` 两个 topic 已从撮合链路移除；订单/订单簿状态仍是内存态（演示口径），通过本地 JSON 快照 + offset-seq 重放在启动时恢复，管理端可手动或每 8 小时自动备份。
 
 ## 持久化组件（当前实现与规划）
@@ -127,7 +121,7 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 | 层 | 组件 | 作用 | 关键配置 |
 |---|---|---|---|
 | **订单 / 撮合状态** | **进程内内存 + 本地 JSON 快照** | 委托状态机、订单簿；管理端手动或每 8 小时自动快照，启动时加载快照并重放已提交输入 | `app.snapshot.*`；快照文件 + MySQL `snapshot_backup`；非逐条持久化 |
-| **冻结 / 结算消息** | **Kafka `me.account.commands` / `me.account.order-freeze-commands-batch` / `me.order.freeze-results-batch` / `me.account.settlements-batch` / `me.account.offset-seq-batch` / `me.order.offset-seq-batch` / `me.funds-batch` / `me.order.history-batch`** | 资金命令、冻结命令/回执、单用户结算命令、账户/委托操作全局序列（输入 offset → seq）、资金流水、委托历史；当前用于传输与审计，快照恢复后按 seq 回溯 | 8 分区；本地 RF=1，RF=3 为生产规划；`acks=all`，幂等 Producer |
+| **冻结 / 结算消息** | **Aeron（冻结 / 清算 / 冻结回执）+ Kafka `me.account.commands` / `me.account.offset-seq-batch` / `me.order.offset-seq-batch` / `me.funds-batch` / `me.order.history-batch`** | 冻结 / 清算 / 冻结回执经 Aeron + 序列号模块 WAL；资金命令、操作全局序列（输入 offset → seq）、资金流水、委托历史走 Kafka | 8 分区；本地 RF=1，RF=3 为生产规划；`acks=all`，幂等 Producer |
 | **生产化订单簿快照（规划）** | **本地 NVMe + 可选 S3** | 当前实现为低频本地 JSON 快照；高频温态快照用于进一步缩短 RPO | 规划；每 1000 万条/15s，CRC 校验，保留 3 份 |
 | 撮合对输出 | Kafka `me.match-pair-batch`（order 生产） | 成交 tick；行情模块聚合 K 线，admin 归档用户成交记录 | 本地 RF=1；RF=3 为生产规划 |
 | 查询投影 | QuestDB（当前）/ ClickHouse / PostgreSQL（规划） | 流水、委托历史、用户成交、成交 / K 线审计与查询 | 异步，不进热路径 |
@@ -136,10 +130,10 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 
 **七个关键决策**
 
-1. 撮合在委托模块冻结回执流程中进程内执行；冻结回执消费端顺序推进委托状态与成交清算，撮合阶段在引擎对象锁内按回执顺序串行，保证按 symbol 过滤后的价格-时间优先；`me.order.commands-batch` 与 `me.account.order-freeze-commands-batch` 都按 symbol 分区并可多 consumer 并行，同一 symbol 仍由单分区/单 consumer 串行处理；充值等非冻结资金命令留在 `me.account.commands`（key=userId）
+1. 撮合在委托模块冻结回执流程中进程内执行；冻结回执消费端顺序推进委托状态与成交清算，撮合阶段在引擎对象锁内按回执顺序串行，保证按 symbol 过滤后的价格-时间优先；`me.order.commands-batch` 按 symbol 分区并可多 consumer 并行，同一 symbol 仍由单分区/单 consumer 串行处理；冻结账单走 Aeron 链路，充值等非冻结资金命令留在 `me.account.commands`（key=userId）
 2. 撮合在冻结回执线程内同步完成；行情、结算、K 线通过 Kafka 异步解耦
 3. 订单簿**先集合版、后数组化**：M0 用 `TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 索引，先把正确性与确定性跑通；数组化（分页价格梯 + 两级位图 + 64B 订单槽 + 侵入式 FIFO，全 O(1)、零分配）列为 M3，换实现不动 `OrderBook` 接口
-4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水按 eventId 去重、QuestDB 按 poll 批次批量写入
+4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水由账户模块分配全局流水号、QuestDB 按 poll 批次批量写入
 5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照 + offset-seq 重放见「备份消息 + 内存状态恢复」
 6. 资金预占前置，撮合器只接收已冻结订单
 7. 背压快速失败（Kafka buffer / consumer lag 水位），绝不无限排队
@@ -242,7 +236,7 @@ pwsh -File .\stop-kafka.ps1
 ```powershell
 # 列表 / 建 topic
 .\bin-local\kafka-tool.cmd org.apache.kafka.tools.TopicCommand --list --bootstrap-server localhost:9092
-.\bin-local\kafka-tool.cmd org.apache.kafka.tools.TopicCommand --create --topic me.order.freeze-results-batch --partitions 8 --replication-factor 1 --bootstrap-server localhost:9092
+.\bin-local\kafka-tool.cmd org.apache.kafka.tools.TopicCommand --create --topic me.order.commands-batch --partitions 8 --replication-factor 1 --bootstrap-server localhost:9092
 # 生产 / 消费（value 是 Fory 二进制，ConsoleConsumer 只用于确认消息到达，不可读内容）
 .\bin-local\kafka-tool.cmd org.apache.kafka.tools.ConsoleProducer --bootstrap-server localhost:9092 --topic me.match-pair-batch
 .\bin-local\kafka-tool.cmd org.apache.kafka.tools.consumer.ConsoleConsumer --bootstrap-server localhost:9092 --topic me.match-pair-batch --from-beginning
@@ -257,17 +251,14 @@ pwsh -File .\stop-kafka.ps1
 | `me.order.commands-batch` | 8 | 委托命令批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCommandBatch`；币币 REST 经 Disruptor 按 symbol 攒批，任一 symbol 2000 条或 50ms flush，委托模块唯一接单入口；应用内部 topic，只由币币模块的批量 producer 写入，不支持外部直写；消费端按原顺序保存、冻结命令按原顺序聚合） |
 | `me.order.cancels-batch` | 8 | 撤单批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCancelBatch`；币币 REST 经**独立撤单 Disruptor** 按「单 symbol 1000 条或 20ms」聚合，委托模块消费后撤销挂单并解冻剩余资金） |
 | `me.account.commands` | 8 | 充值 / 扣账等**非冻结**资金命令（`key=userId`，`logType` 指定业务日志类型；逐条消息） |
-| `me.account.order-freeze-commands-batch` | 8 | 下单冻结命令批量消息（`logType=ORDER_FREEZE`，`key=symbol`；每个 symbol 一条，body=`OrderFreezeCommandsBatch`；账户冻结按 symbol 分区并行，同一 symbol 内保序） |
-| `me.order.freeze-results-batch` | 8 | 下单冻结回执批量消息（`key=symbol`，每个 symbol 一条，body=`OrderFreezeResultBatch`；触发进程内撮合） |
 | `me.match-pair-batch` | 8 | 撮合对批量消息（`key=symbol`，每个 symbol 一条，body=`MatchPairBatch`；行情模块消费生成 K 线 / 成交明细，admin 以独立消费组 `admin-user-trade` 消费并归档用户成交记录 `user_trade`，建表脚本 `doc/questdb/user_trade.sql`） |
-| `me.account.settlements-batch` | 8 | 单用户成交结算批量消息（`key/partition=slot(userId)`，每个 slot 一条，body=`TradeSettlementBatch`；每笔成交拆成买方 `-b`、卖方 `-s` 两条命令，每个元素只含一个用户的资金腿） |
 | `me.account.offset-seq-batch` | 8 | 账户操作全局序列（固定 `key=batch`，body=`AccountOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `accountSeq` 的映射；与资金流水 / 冻结回执 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息） |
 | `me.funds-batch` | 8 | 资金流水批量消息（按 userId 哈希分区，每个分区每批一条，body=`FundsFlowBatch`；8 个 admin consumer 并行归档 QuestDB） |
 | `me.order.history-batch` | 8 | 委托历史批量消息（`key=symbol`，每个 symbol 一条，body=`OrderHistoryBatch`；只包含终态：撮合完成 `FILLED`、未成交撤销 `CANCELED`、部分成交终态 `PARTIALLY_FILLED`；admin 消费并归档 QuestDB `ord_history`，建表脚本 `doc/questdb/ord_history.sql`） |
 | `me.order.offset-seq-batch` | 8 | 委托操作全局序列（固定 `key=batch`，body=`OrderOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `orderSeq` 的映射；与撮合输出 / 结算命令 / 委托历史 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息） |
 | `me.depth` | 8 | 深度 / BBO 事件（规划；当前代码未使用） |
 
-> 下单、撤单、冻结回执、撮合对、委托历史按 symbol 分组（`key=symbol`），同一 symbol 的批次落在同一分区并保持顺序；结算按 `slot(userId)` 分组（`key/partition=slot`），同一 slot 的清算命令保持顺序；资金流水按 userId 哈希分区，每个分区每批聚合一条批量消息；账户 / 委托 offset-seq 映射使用固定 `key=batch`，所有批次写入同一分区。单条批量消息最多封装 2000 个元素，超过时拆成多条。旧的 `me.account.order-freeze-commands` / `me.order.freeze-results` / `me.marketdata` / `me.marketdata-batch` / `me.account.settlements` / `me.funds` topic 已由上述 `-batch` topic 取代（行情批量 topic 现为 `me.match-pair-batch`），broker 中可能保留历史消息。
+> 下单、撤单、撮合对、委托历史按 symbol 分组（`key=symbol`），同一 symbol 的批次落在同一分区并保持顺序；资金流水按 userId 哈希分区，每个分区每批聚合一条批量消息；账户 / 委托 offset-seq 映射使用固定 `key=batch`，所有批次写入同一分区。单条批量消息最多封装 2000 个元素，超过时拆成多条。冻结 / 清算 / 冻结回执已改走 Aeron；旧的 `me.account.order-freeze-commands` / `me.account.order-freeze-commands-batch` / `me.order.freeze-results-batch` / `me.account.settlements-batch` / `me.order.freeze-results` / `me.marketdata` / `me.marketdata-batch` / `me.account.settlements` / `me.funds` topic 已删除或被 `-batch` topic 取代（行情批量 topic 现为 `me.match-pair-batch`），broker 中可能保留历史消息。
 
 > `me.orders` / `me.trades` 已从撮合链路退役（撮合改为委托模块进程内调用），broker 中可能仍保留历史消息；不再有消费者，可按需在停 broker 后清理。
 
@@ -306,9 +297,9 @@ pwsh -File .\stop-kafka.ps1
 
 七条消费链路直接使用 `org.apache.kafka:kafka-clients`（4.2.2），不依赖 Spring Kafka。
 `KafkaConsumerConfiguration` 默认为每条链路创建一个 `KafkaConsumerRunner`，单线程 poll；
-`order-command`、`account-order-freeze`、`order-freeze-result`、`funds-flow` 链路分别通过
-`app.kafka.consumer.concurrency.order-command=8`、`account-order-freeze=8`、`order-freeze-result=2`、
-`funds-flow=8` 起多个 runner，同组内按分区分配、并行消费。前三条按 symbol 分区，同一 symbol 内顺序不变；
+`order-command`、`funds-flow` 链路分别通过
+`app.kafka.consumer.concurrency.order-command=8`、`funds-flow=8` 起多个 runner，
+同组内按分区分配、并行消费。order-command 按 symbol 分区，同一 symbol 内顺序不变；
 资金流水按 userId 哈希分区，8 个 consumer 并行写 QuestDB。撮合产出的行情与结算也按 symbol 分组发送。
 处理方法与原来一致，接收 `List<ConsumerRecord<...>>`，按顺序处理一个 poll 批次；
 下单 topic 的每条 record 是 `OrderCommandBatch`，批内订单顺序保存，结果再按
@@ -344,7 +335,7 @@ pwsh -File .\stop-kafka.ps1
   本 stage 的 consumer，撮合 / 冻结 / 结算 / 撤单继续运行，offset 未提交、重启后重投。
   有状态 stage 配置到豁免列表会在 runner 构造时 fail-fast，避免把交易链路误配成本地重试。
 - `AccountOperationService`（三条账户输入链路共用）：不按记录身份缓存拒绝结果。整批回滚后的重投会按当时的余额重新执行，可能出现“先拒绝、后入账”被重算成成功；结算被拒绝时直接抛错进入 fatal，等待重启与恢复。
-- `FundsFlowConsumer`：按 `eventId` 去重（`funds_flow` 无 QuestDB DEDUP），整批 `insertBatch` 成功后才记录本批 eventId，整批重投不产生重复行；极端情况下 batch 已写入前缀行后才失败，重投可能重复该前缀。
+- `FundsFlowConsumer`：整批展开后按 `INSERT_BATCH_SIZE` 切块写入 QuestDB；`funds_flow` 无 DEDUP，Kafka 事务回滚重投可能重复写入已写入的前缀行。
 - `OrderOperationService`（下单 / 冻结回执 / 撤单三条链路共用）：业务执行迁到 service 后保持原有幂等语义；演示版不缓存撮合输出，冻结成功回执只允许推进 `ACCEPTED → PAID` 一次，重复成功回执按委托状态忽略，不会重复产生行情/结算；若上一次事务未提交，重投可能丢输出（后续由备份消息/内存恢复解决）。
 - `MarketDataListener`：`md_trade` DEDUP 与 K 线 offset 水位保证批量重投幂等。
 - `OrderCommandListener`：每个批次只查一次币种表，并按 symbol 在批内缓存交易对，消除逐条 2 次 MySQL 查询。
@@ -372,10 +363,9 @@ pwsh -File .\stop-kafka.ps1
   但未提交序号，因此映射中的 `accountSeq` 单调递增但不保证连续；进程重启后从快照水位恢复。
 - **资金流水**：成功操作生成 `FundsFlowEvent`，封装进 `FundsFlowBatch` 发送到
   `me.funds-batch`（按 userId 哈希分区），事件携带日志类型、可用/冻结余额前后值。
-- **下单冻结回执**：`ORDER_FREEZE` 命令处理完（无论成功还是余额不足）都会向委托模块的
-  `me.order.freeze-results-batch` 回执 `OrderFreezeResultEvent`（封装进 `OrderFreezeResultBatch`）；
-  回执中的 `orderId` 来自命令的 `refId`，与消费 offset、`me.funds-batch` 流水在同一个
-  Kafka 事务内提交。
+- **下单冻结回执**：`ORDER_FREEZE` 命令处理完（无论成功还是余额不足）都会经 Aeron（2003）
+  向委托模块回执 `OrderFreezeResultEvent`（封装进 `AeronFreezeResultBatch`），不再写 Kafka；
+  回执中的 `orderId` 来自命令的 `refId`，资金流水仍走 `me.funds-batch`。
 - **Kafka 事务（消费 offset + 产出流水原子提交）**：有状态 stage 由模块 committer 统一提交，
   `transactional.id = 前缀 + order/account-committer + instance-id`；committer 按 FIFO 队列
   一次处理最多 2 个 `SendPackage`，`beginTransaction → 发送流水/回执 → sendOffsetsToTransaction
@@ -518,6 +508,19 @@ curl -G http://localhost:9000/exec `
 - **启动恢复状态**：`GET /api/v1/admin/snapshots/recovery`
   - 返回当前恢复阶段（DISABLED / PENDING / RUNNING / READY / FAILED）、选中的 backup id、
     重放的批次 / 记录数、调整过的消费组数量和失败原因。恢复期间其他接口统一返回 503。
+- **实时队列监控**：`GET /api/v1/admin/queues`
+  - 返回主链路全部已注册队列的当前堆积：Aeron（`freeze-2002` / `freeze-ack-2003` /
+    `settle-2004` / `seq-*`）以未消费字节为单位，FIFO 发送器 / committer 队列与
+    Disruptor ring（下单 / 撤单入口、`order-ack-ring-*`、`account-slot-ring-*`）以条目
+    为单位；每条只返回监控页需要的 `depth` / `capacity` / `peakDepth` /
+    `peakAtMillis` / `connected` / `sampledAtMillis`。首次非空、最后非空、最后排空、
+    Aeron position 等开发测试指标不进入本接口。
+  - `QueueBacklogStats` 不在后台采样：只有接口调用（本接口 / 快照排空检查）时才读取
+    一次队列当前位置，避免监控线程周期性触碰业务线程的缓存行；峰值与首末活动时间的
+    精度取决于调用频率。`app.metrics.queues.enabled=false` 时返回空数组。
+    引擎 fatal 后仍可读取，便于确认失败时各队列的残留。
+- 后台管理页「实时监控」已对接该接口：按主链路流程图展示各队列当前值 / 占比，
+  下方附逐队列明细表；默认每 5 秒刷新，可暂停或手动刷新。
 - 后台管理页「备份」已对接上述接口：可查看快照列表、展开详情、点击「立即备份」触发快照，
   并在顶部展示自动备份的开关、间隔、下次执行时间和上一次执行结果。
 
@@ -622,9 +625,10 @@ curl "http://localhost:8080/api/v1/currency/user-trades?userId=1001&limit=50"
    `OrderCommandListener` 消费该 topic，是**唯一的下单方式与入口**。消费端按批内原顺序校验
    并保存在内存 `ConcurrentHashMap<orderId, Order>`，初始状态 `ACCEPTED`
    （`seq=1`）；结果按批内原顺序收集，保证同一 symbol 的冻结命令顺序与下单顺序一致。
-2. **发出冻结命令**：委托模块按 symbol 分组，向 `me.account.order-freeze-commands-batch`
-   （`key=symbol`）发送 `OrderFreezeCommandsBatch`（每个 symbol 一条，元素为 `FundsCommand`）：
-   - `logType=ORDER_FREEZE`，`requestId=order-freeze:<orderId>`，`refId=orderId`；
+2. **发出冻结账单**：委托模块把每条有冻结输出的输入 record 组装成 `AeronFreezeCommandsBatch`
+   （元素为 `FundsCommand`），分配 `sendFreezeSeq` 后经 Aeron 发序列号模块（2001，先落 WAL），
+   再发账户模块（2002）执行；冻结不经过 Kafka：
+   - `logType=ORDER_FREEZE`，`requestId=<orderId>`，`refId=orderId`；
    - 限价买单按 `ceil(price × quantity × 10^quoteRawScale / 10^(priceScale + baseRawScale))`
      换算成计价币**原始最小单位**后冻结（`baseRawScale` / `quoteRawScale` 是基础币 / 计价币
      的账本 `raw_scale`，与账户余额单位一致；`priceScale` 只是价格 tick）；卖单冻结基础币
@@ -632,16 +636,15 @@ curl "http://localhost:8080/api/v1/currency/user-trades?userId=1001&limit=50"
    - 市价买入冻结前端提交的 `amount`（卖一价，没有卖一则最新价 × 1.05 × 数量）。
      撮合时按实际卖价把预算换算成可买数量，未用完的金额在撮合结束后退回。
 3. **账户回执**：账户模块处理完冻结命令后，把成功 / 失败原因作为 `OrderFreezeResultEvent`
-   按 symbol 分组回执到 `me.order.freeze-results-batch`（`key=symbol`），与消费 offset、
-   `me.funds-batch` 流水同事务提交。
-4. **更新为已支付**：委托模块消费回执，成功时 `ACCEPTED → PAID`（`seq+1`）；
-   余额不足时委托直接从内存和 requestId 索引中移除，不撮合。
-5. **进程内撮合与清算**：冻结回执消费端顺序推进委托状态
+   经 Aeron（2003，`AeronFreezeResultBatch`）回执给委托模块；不再写 Kafka。
+4. **更新为已支付**：委托模块的 Aeron 回执 poller 推进委托状态，成功时 `ACCEPTED → PAID`
+   （`seq+1`）；余额不足时委托直接从内存和 requestId 索引中移除，不撮合。
+5. **进程内撮合与清算**：冻结回执 poller 顺序推进委托状态
    （`ACCEPTED → PAID`；冻结失败则移除），生成撮合单；按原回执顺序聚合后由
    `OrderMatchingService.matchBatch` 在引擎对象锁内调用 `MatchingEngine.place()`，收集成交对；
    再顺序调用 `OrderMatchingService.clear`（内部 `OrderService.onTrade` /
-   `OrderService.complete`），最后在同一个冻结回执监听事务里发布 `me.match-pair-batch` 与
-   `me.account.settlements-batch`。不再写 `me.orders`，也不再由 matching 模块消费 Kafka。
+   `OrderService.complete`），最后发布 `me.match-pair-batch` 并经 Aeron（2004）发送清算账单。
+   不再写 `me.orders`，也不再由 matching 模块消费 Kafka。
    引擎对象锁覆盖撮合与清算两个阶段，撤单的引擎阶段会等待，避免与清算交错。
    - 冻结回执重复是正常路径：账户模块对重复 `requestId` 会再次发布回执，并可能再次执行冻结
      （演示版不做 requestId 防重）。只有处于 `ACCEPTED` 的委托会推进为 `PAID`；委托已是
@@ -777,9 +780,8 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
   3. `OrderCancelListener` 消费批量消息：在 `orderLock` 内顺序校验委托并生成撮合撤消单 →
      在**引擎对象锁**内逐条调用 `MatchingEngine.cancel` 并标记“撤单中” → 顺序把委托
      推进为终态（无成交 `CANCELED`，有成交则 `PARTIALLY_FILLED` 终态）并生成
-     `ORDER_UNFREEZE` 清算单 → 聚合清算单发送
-     `me.account.settlements-batch`；
-  4. 账户模块按 userId slot 结算解冻，资金流水 `logType=ORDER_UNFREEZE`。
+     `ORDER_UNFREEZE` 清算单 → 按来源撤单 record 经 Aeron（2004）发送清算账单；
+  4. 账户模块结算解冻，资金流水 `logType=ORDER_UNFREEZE`。
 - **并发安全**：`MatchingEngine.place` 与 `cancel` 都是 `synchronized` 实例方法（引擎对象锁），
   下单撮合与撤单不会同时修改订单簿。撤单在同一个锁内把委托标记为“撤单中”，
   `OrderMatchingService.matchBatch` 在锁内检查该标记后才挂单，避免“撤单先生效、下单后挂单”
@@ -809,8 +811,8 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 > （批量 `OrderCommandBatch`）取代。升级时需删除 / 排空旧 topic；若消费组仍从旧 topic
 > 的 offset 启动，会因消息格式不匹配而反序列化失败。
 
-下单后的可观测信号：`me.match-pair-batch` 可消费到撮合对，`me.account.settlements-batch`
-可消费到结算命令，`me.orders` / `me.trades` 不再有新增消息。未充值或余额不足时冻结失败，
+下单后的可观测信号：`me.match-pair-batch` 可消费到撮合对，`me.funds-batch` 可消费到
+结算资金流水；`me.orders` / `me.trades` 不再有新增消息。未充值或余额不足时冻结失败，
 委托直接从内存移除、不会撮合，按 requestId 查询返回 404；`FILLED` / `CANCELED` 等终态委托
 在历史事件发布后已从内存移除，按 requestId 查询回退到 QuestDB `ord_history`；
 `GET /api/v1/orders` 只返回未完成委托。
@@ -833,9 +835,8 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 > 进入 fatal，不在本进程内整批重试。
 
 - 去掉 `me.orders`、`me.trades` 两次 Kafka 往返和两个消费阶段；一单从“冻结回执”直接进入撮合。
-- 冻结回执按 symbol 分区：同一 symbol 的消息固定落一个分区、由同一个 consumer 处理，
+- 冻结回执经 Aeron 按 `linkSeq` 顺序到达；撮合阶段在全局 `orderLock` 内串行，
   按 symbol 过滤后的子序列与旧 `me.orders` 路径一致，价格-时间优先不变。
-  不同 symbol 的冻结回执可以由多个 consumer 并行读取，但撮合阶段在全局 `orderLock` 内串行（当前 `order-freeze-result=2`）。
 - 演示版**不做防重/重放缓存**：
   - `OrderServiceImpl` 不再缓存 `appliedRequests` / `appliedTrades`；
   - `AccountServiceImpl` 不再缓存 `appliedRequests` / `appliedSettlements`；
@@ -899,14 +900,13 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 
 ### 事件链路
 
-- 委托模块冻结回执 consumer（group `order-freeze-result-consumer`，当前 2 个 runner，
-  按 symbol 分区分配）先顺序推进委托状态，再调用
+- 委托模块的 Aeron 冻结回执 poller 先顺序推进委托状态，再调用
   `OrderMatchingService.matchBatch(List<OrderPlacedEvent>)`，按原顺序在引擎对象锁内撮合；
 - `MatchingEngine.place()` 同步返回 `MatchResult`；同一委托只会在 `ACCEPTED → PAID` 时进入一次；
 - 成交清算顺序调用 `OrderMatchingService.clear`，委托状态推进后再聚合发送输出；
-- 委托模块先按 symbol 分组发布 `me.match-pair-batch` 撮合对批量消息，再按 userId slot 分组发布
-  `me.account.settlements-batch` 结算批量消息（`amount` 已按交易对 / 币种 raw_scale 换算成计价币原始最小单位）；
-- 撮合对/结算发送与 `me.order.freeze-results-batch` 消费 offset 在同一个 Kafka 事务内提交；
+- 委托模块先按 symbol 分组发布 `me.match-pair-batch` 撮合对批量消息，再经 Aeron（2004）
+  发送清算账单（`amount` 已按交易对 / 币种 raw_scale 换算成计价币原始最小单位）；
+- 撮合对由模块 committer 发送；清算账单经 Aeron（2004）发送；输入 offset 只做诊断水位。
   行情模块与 admin 各自以独立消费组消费 `me.match-pair-batch`（见「行情模块 M0」与「用户成交记录」）。
 
 ## 已实现：成交清算 + 双边资金结清
@@ -920,20 +920,20 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
    - taker、maker 两笔委托同时推进 `filledQuantity`；
    - 状态 `PAID → PARTIALLY_FILLED → FILLED`，每次推进 `seq + 1`；
    - 成交对不做内存幂等缓存；重复清算由订单状态拒绝。
-3. **两条单用户命令**：每笔成交拆成买方、卖方两条 `TradeSettlementCommand`，按 userId slot
-   分组、以 `key/partition=slot` 写入 `me.account.settlements-batch`
-   （group `account-trade-settlement-consumer`），每条命令取一个独立的进程内计数器 `requestId`：
+3. **两条单用户命令**：每笔成交拆成买方、卖方两条 `TradeSettlementCommand`，封装进
+   `AeronSettlementBatch` 经 Aeron（2004）发账户模块，每条命令取一个独立的进程内计数器
+   `requestId`：
    - 买方：冻结计价币扣账（`TRADE_SETTLE_OUT`）、可用基础币到账（`TRADE_SETTLE_IN`）；
    - 卖方：冻结基础币扣账、可用计价币到账；
    - 买单全部成交且成交价优于限价时，买方命令附一条 `ORDER_UNFREEZE` 把多冻结的计价币释放回可用。
-4. **账户按命令原子结算**：`AccountOperationService` 在账户全局锁内承接清算批次，按输入记录
+4. **账户按命令原子结算**：`AccountOperationService` 在账户全局锁内承接 Aeron 清算账单，
    分配 `accountSeq`，并在 `accountLock` 内按输入顺序逐条结算。
    每条命令在涉及的账户分片锁内、先在副本上顺序执行
    全部资金腿，全部腿成功后才写回余额；任一腿余额不足则该条命令不生效并抛错重试。
    全部完成后按原始命令顺序汇合资金流水，发送 `me.funds-batch`（`FundsFlowBatch`）。
    买卖两侧是两条独立命令，不保证跨用户原子性，可能出现一侧已结算、另一侧重试中的短暂状态。
 
-### 消息示例（`me.account.settlements-batch` 中的 `TradeSettlementCommand` 元素，每笔成交两条，key/partition=slot）
+### 消息示例（`AeronSettlementBatch.msgList` 中的 `TradeSettlementCommand` 元素，每笔成交两条）
 
 ```json
 [
@@ -968,8 +968,8 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 - 成交对（演示版）：委托模块不缓存清算结果；冻结成功回执只推进 `ACCEPTED → PAID` 一次，
   重复成功回执按委托状态忽略；重复成交由订单状态拒绝。
 - 结算消息：`requestId` 由委托模块的进程内 `AtomicLong` 计数器生成（当前毫秒时间戳起步，避免每笔成交做两次 Long 转字符串 + 拼接），仅用于日志/审计/资金流水；演示版账户模块不做 requestId 防重，重投会再次执行。计数器后续随内存状态持久化/恢复。
-- `me.order.freeze-results-batch` 消费 offset、`me.match-pair-batch` 撮合对与结算批量消息同事务提交；发送失败回滚 offset，重投会重发同一批消息。
-- 账户结算成功时每条资金腿生成一条 `me.funds-batch` 流水（4~5 条/成交），与消费 offset 同事务。
+- `me.match-pair-batch` 撮合对由模块 committer 发送；清算账单经 Aeron，发送失败进入 fatal。
+- 账户结算成功时每条资金腿生成一条 `me.funds-batch` 流水（4~5 条/成交），由模块 committer 发送。
 
 ## 已实现：行情模块 M0（撮合对消费 + K 线落 QuestDB）
 
@@ -978,15 +978,14 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 行情模块生成 K 线并把近期成交（每个 poll 批次最后 50 条）保存到 QuestDB，同时维护每个
 交易对的最新 50 笔内存缓存供接口 / WebSocket 查询；admin 把每个
 撮合对拆成 taker / maker 两条用户成交记录归档到 QuestDB `user_trade`。
-行情写库与 K 线聚合在独立消费组中异步进行，不占用撮合/清算线程；撮合对消息与
-`me.account.settlements-batch` 结算批量消息、冻结回执消费 offset 在同一个 Kafka 事务内发送，
-任一发送失败会一起回滚并重投。
+行情写库与 K 线聚合在独立消费组中异步进行，不占用撮合/清算线程；撮合对由模块
+committer 发送，清算账单 / 冻结回执走 Aeron，任一发送失败进入 fatal。
 
 ### 链路
 
 1. **撮合输出撮合对**：`OrderMatchingService` 为每笔成交生成 `MatchPairEvent`（tradeId、symbol、
    taker / maker orderId、taker / maker userId、方向、价格、数量、金额、成交时间），由
-   `OrderFreezeResultListener` 与结算命令一起发布。
+   Aeron 冻结回执 poller 与清算账单一起产出。
 2. **消费撮合对**：`com.me.marketdata.mq.MarketDataListener` 消费 `me.match-pair-batch`
    （group `marketdata-trade-consumer`），把记录与 `partition/offset` 交给 `MarketDataService`。
 3. **成交明细**：每个 poll 批次只取**最后 50 条**成交写入 QuestDB `md_trade`（近期成交查询口径，

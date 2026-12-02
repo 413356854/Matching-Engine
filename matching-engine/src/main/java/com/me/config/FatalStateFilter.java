@@ -29,6 +29,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class FatalStateFilter extends OncePerRequestFilter {
 
     private static final String RECOVERY_STATUS_PATH = "/api/v1/admin/snapshots/recovery";
+    /** 只读队列堆积：fatal 后仍允许读取，便于确认失败时各队列的残留情况。 */
+    private static final String QUEUE_MONITOR_PATH = "/api/v1/admin/queues";
 
     private final FatalState fatalState;
     private final RecoveryState recoveryState;
@@ -42,6 +44,10 @@ public class FatalStateFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain filterChain) throws ServletException, IOException {
         if (fatalState.isFatal()) {
+            if (isReadOnlyMetricsRequest(request)) {
+                filterChain.doFilter(request, response);
+                return;
+            }
             writeUnavailable(response,
                     "{\"code\":\"ENGINE_RESTART_REQUIRED\","
                             + "\"message\":\"matching engine stopped after a fatal consumer error; "
@@ -62,6 +68,18 @@ public class FatalStateFilter extends OncePerRequestFilter {
         String uri = request.getRequestURI();
         return RECOVERY_STATUS_PATH.equals(uri)
                 || (RECOVERY_STATUS_PATH + "/").equals(uri);
+    }
+
+    private static boolean isReadOnlyMetricsRequest(HttpServletRequest request) {
+        if (!"GET".equals(request.getMethod())) {
+            return false;
+        }
+        String uri = request.getRequestURI();
+        return matchesPath(uri, QUEUE_MONITOR_PATH);
+    }
+
+    private static boolean matchesPath(String uri, String path) {
+        return path.equals(uri) || (path + "/").equals(uri);
     }
 
     private static void writeUnavailable(HttpServletResponse response, String body)

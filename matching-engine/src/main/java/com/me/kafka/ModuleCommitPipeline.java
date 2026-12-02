@@ -1,16 +1,19 @@
 package com.me.kafka;
 
+import com.me.metrics.QueueBacklogStats;
+import com.me.seq.protocol.ModuleId;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -20,12 +23,16 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 
 /**
- * 单个模块（委托 / 账户）的 FIFO 事务提交管线。
+ * 单个模块（委托 / 账户）的 FIFO 提交管线。
  *
  * <p>有状态 service（由 runner 调用）在模块锁内完成业务、分配 seq，并把输出消息与
  * 输入 offset 收集成 {@link SendPackage} 入队；本类唯一的 committer 线程按入队顺序
- * 开启 Kafka 事务，一次最多合并 {@code maxPackagesPerTransaction} 个包，统一发送消息、
- * 提交消费 offset、commit。runner 入队后立即回去 poll 下一批，不等待提交结果。
+ * 执行 send（与下单入口一致：不显式 flush、不等待 broker ack，由客户端按 linger 攒批），
+ * 一次最多合并 {@code maxPackagesPerTransaction} 个包。
+ * runner 入队后立即回去 poll 下一批，不等待发送结果。
+ *
+ * <p>输入 offset 不在这里提交：committer 只记录诊断水位 {@link #publishedOffsets()}，
+ * runner 用该水位做诊断性 commitSync；恢复权威是序列号模块 WAL + 快照。
  *
  * <p><b>FIFO</b>：入队由 service 在 accountLock / orderLock 内通过
  * {@link BatchOutput#enqueue()} 触发，因此队列顺序 == seq 分配顺序 == 状态推进顺序；
@@ -35,26 +42,43 @@ import org.springframework.context.SmartLifecycle;
  * （service 在锁内调用 {@link BatchOutput#enqueue()}），不拒绝、不超时；
  * 压力沿 consumer lag → 下单 ingress ring → HTTP 503 向上传导。
  *
- * <p><b>失败语义</b>：committer 任一事务失败即 abort、进入全局 fatal、丢弃本批和
- * 队列中所有未提交包，并停止 committer；后续 runner / service 看到 fatal 退出，
- * 由外部监控重启整个进程。
+ * <p><b>失败语义</b>：{@code producer.send} 同步失败（缓冲区满 / 序列化等）进入全局
+ * fatal、丢弃本批和队列中所有未提交包，并停止 committer；异步发送失败只在回调里记
+ * error，不阻塞、不触发 fatal。后续 runner / service 看到 fatal 退出，由外部监控重启
+ * 整个进程。
  *
- * <p><b>flush</b>：快照需要确认「已入队的包全部提交完成」。{@link #flush(long)} 按包子数
- * 等待 {@code committedPackages >= enqueuedPackages(target)}；committer 失败或停止时
- * 立即抛错，不会让快照在未提交状态上继续。
+ * <p><b>flush</b>：快照需要确认「已入队的包全部交给 producer」。{@link #flush(long)}
+ * 按包子数等待 {@code committedPackages >= enqueuedPackages(target)}；这里的提交完成
+ * 指 record 已进入 producer 缓冲（不等待 broker ack）。committer 失败或停止时立即抛错，
+ * 不会让快照在未提交状态上继续。
  */
 public final class ModuleCommitPipeline implements SmartLifecycle {
 
     private static final Logger log = LoggerFactory.getLogger(ModuleCommitPipeline.class);
 
-    /** 统计日志周期；只由 committer 线程读写，不需要同步。 */
+    /** 队列空闲时的 poll 等待；用于周期性复查 running / 中断。 */
+    private static final long DEQUEUE_WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+
+    /** gate 等待链路序号持久化的总超时；超时进入 fatal。 */
+    private static final long DURABLE_TIMEOUT_MS = 60_000;
+
+    /** 水位未覆盖目标序号时的重试间隔。 */
+    private static final long DURABLE_RETRY_PARK_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
 
     private final String name;
     private final KafkaClientFactory clientFactory;
     private final FatalState fatalState;
-    private final BlockingQueue<SendPackage> queue;
-    private final int queueCapacity;
+    /** 在数据载体之外执行 gate 的持久化等待；committer 线程独占使用。 */
+    private final DurabilityGateService gateService;
+    private final QueueBacklogStats queues;
+    private final ArrayBlockingQueue<SendPackage> queue;
+    private final int pendingLimit;
+    /** 已出队、等待提交的包数；只由 committer 线程修改。 */
+    private final AtomicInteger pendingDepth = new AtomicInteger();
     private final int maxPackagesPerTransaction;
+    private final ConcurrentHashMap<TopicPartition, Long> sentOffsets = new ConcurrentHashMap<>();
+    /** (module, linkType) → 最近一次查到的持久化水位；水位单调，只由 committer 线程读写。 */
+    private final Map<WatermarkKey, Long> durableLinkSeqCache = new HashMap<>();
     private final AtomicBoolean running = new AtomicBoolean();
 
     /**
@@ -76,7 +100,9 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                                 KafkaClientFactory clientFactory,
                                 FatalState fatalState,
                                 int queueCapacity,
-                                int maxPackagesPerTransaction) {
+                                int maxPackagesPerTransaction,
+                                DurabilityGateService gateService,
+                                QueueBacklogStats queues) {
         if (queueCapacity <= 0) {
             throw new IllegalArgumentException("queue capacity must be positive: " + queueCapacity);
         }
@@ -87,8 +113,16 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         this.name = name;
         this.clientFactory = clientFactory;
         this.fatalState = fatalState;
-        this.queue = new ArrayBlockingQueue<>(queueCapacity, true);
-        this.queueCapacity = queueCapacity;
+        this.gateService = gateService;
+        this.queues = queues;
+        // 非公平锁：入队顺序由 service 的模块锁串行保证，与锁的公平性无关；公平锁在
+        // CPU 超卖时会把「消费者被调度走」放大成生产者排队的 convoy（实测 queue 深度
+        // 仅 6/1024 却出现 147 次 >100µs 的 put 等待），因此这里使用默认非公平锁。
+        this.queue = new ArrayBlockingQueue<>(queueCapacity);
+        if (queues != null) {
+            queues.registerFifo(name, this.queue);
+        }
+        this.pendingLimit = queueCapacity;
         this.maxPackagesPerTransaction = maxPackagesPerTransaction;
     }
 
@@ -101,8 +135,7 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
      */
     public void enqueue(SendPackage pkg) throws InterruptedException {
         if (!running.get() || fatalState.isFatal()) {
-            throw new IllegalStateException(
-                    "[" + name + "] transaction committer is not running");
+            throw new IllegalStateException("[" + name + "] committer is not running");
         }
         // 先计数再 put：flush 的目标包数必须覆盖已经决定入队的包，
         // 否则 flush 可能在 put 完成前看到 queue 为空而提前返回。
@@ -168,6 +201,11 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         }
     }
 
+    /** P5 诊断水位：record 已交给 producer 的位置；只做诊断，不是恢复权威。 */
+    public Map<TopicPartition, Long> publishedOffsets() {
+        return Map.copyOf(sentOffsets);
+    }
+
     /** 已入队但尚未提交完成的包子数；用于快照等待日志。 */
     public long inFlightPackages() {
         synchronized (flushMonitor) {
@@ -185,9 +223,11 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             committedPackages = 0;
             committerStalled = false;
         }
-        KafkaProducer<String, Object> txProducer =
-                clientFactory.createProducer(name, 0);
-        producer = txProducer;
+        // 重启时序列号模块可能换了实现 / 恢复了更早的快照，缓存不能跨进程生命周期复用。
+        durableLinkSeqCache.clear();
+        // 与 REST 下单入口同款 producer 配置（覆盖 linger / batch.size）；committer 不显式
+        // flush、不等待 broker ack，由客户端按 linger 攒批。
+        producer = clientFactory.createOrderIngressProducer(name, 0);
         Thread thread = new Thread(this::commitLoop, name + "-thread");
         thread.setDaemon(true);
         committerThread = thread;
@@ -195,33 +235,100 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     }
 
     private void commitLoop() {
+        List<SendPackage> pending = new ArrayList<>();
         while (running.get() && !Thread.currentThread().isInterrupted()) {
-            SendPackage first;
             try {
-                first = queue.take();
+                if (!drainQueue(pending)) {
+                    continue;
+                }
+                while (!pending.isEmpty() && running.get()
+                        && !Thread.currentThread().isInterrupted()) {
+                    commitHead(pending, Math.min(pending.size(), maxPackagesPerTransaction));
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
+            } catch (RuntimeException e) {
+                fatalState.markFatal(name, e);
+                running.set(false);
+                break;
             }
-            List<SendPackage> batch = new ArrayList<>(maxPackagesPerTransaction);
-            batch.add(first);
-            if (maxPackagesPerTransaction > 1) {
-                // 不等待第二个包：只有已经排队的包才合并进同一个事务。
-                queue.drainTo(batch, maxPackagesPerTransaction - 1);
-            }
-            commit(batch);
         }
         clearPending();
     }
 
-    private void commit(List<SendPackage> batch) {
-        boolean transactionOpen = false;
-        try {
-            producer.beginTransaction();
-            transactionOpen = true;
+    /**
+     * 把队列里已有的包取到 pending（最多 {@code pendingLimit} 个）。
+     *
+     * @return false 表示等待 {@link #DEQUEUE_WAIT_NANOS} 后队列仍为空
+     */
+    private boolean drainQueue(List<SendPackage> pending) throws InterruptedException {
+        SendPackage first = queue.poll(DEQUEUE_WAIT_NANOS, TimeUnit.NANOSECONDS);
+        if (first == null) {
+            return false;
+        }
+        List<SendPackage> taken = new ArrayList<>();
+        taken.add(first);
+        queue.drainTo(taken, pendingLimit - 1);
+        pending.addAll(taken);
+        pendingDepth.addAndGet(taken.size());
+        return true;
+    }
 
+    private void commitHead(List<SendPackage> pending, int count) {
+        List<SendPackage> batch = new ArrayList<>(pending.subList(0, count));
+        pending.subList(0, count).clear();
+        pendingDepth.addAndGet(-count);
+        commit(batch);
+    }
+
+    /**
+     * 等待 gate 要求的链路序号持久化：先比较本地缓存，未覆盖时查询水位并更新缓存，
+     * 仍不覆盖则在总超时内重试。
+     *
+     * <p>水位单调（随序列号模块写入页缓存前进），缓存可以跨批复用：缓存值已覆盖
+     * linkSeq 时直接返回，不再发 Aeron 查询。查询失败返回 0，只参与本次比较，
+     * 不会让缓存回退。
+     */
+    void awaitDurable(DurabilityGate gate) {
+        if (gate == null) {
+            return;
+        }
+        WatermarkKey key = new WatermarkKey(gate.module(), gate.linkType());
+        Long cached = durableLinkSeqCache.get(key);
+        if (cached != null && cached >= gate.linkSeq()) {
+            return;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DURABLE_TIMEOUT_MS);
+        while (true) {
+            long durableLinkSeq = gateService.await(key.module(), key.linkType());
+            if (cached == null || durableLinkSeq > cached) {
+                durableLinkSeqCache.put(key, durableLinkSeq);
+                cached = durableLinkSeq;
+            }
+            if (cached >= gate.linkSeq()) {
+                return;
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new IllegalStateException(
+                        "sequence module did not persist link before timeout: module="
+                                + gate.module() + ", linkType=" + gate.linkType()
+                                + ", linkSeq=" + gate.linkSeq());
+            }
+            LockSupport.parkNanos(DURABLE_RETRY_PARK_NANOS);
+        }
+    }
+
+    private void commit(List<SendPackage> batch) {
+        // send + 检查 future；输入 offset 由 runner 诊断提交。
+        try {
             for (SendPackage pkg : batch) {
+                // 持久化 gate 在 committer 线程、真正 send 之前执行；业务线程
+                // 已经释放模块锁，避免把 seq fsync 等待带进 accountLock / orderLock。
+                awaitDurable(pkg.gate());
                 for (ProducerRecord<String, Object> record : pkg.records()) {
+                    // 与下单入口一致：只把 record 放入 producer 缓冲，不等待 broker ack；
+                    // 异步失败只在回调里记 error。
                     producer.send(record, (metadata, error) -> {
                         if (error != null) {
                             log.error("[{}] kafka send failed: topic={}, key={}, source={}",
@@ -230,46 +337,23 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                     });
                 }
             }
-
-            // 先按 ConsumerGroupMetadata 分组，再在组内按 TopicPartition 合并；
-            // 同一 consumer 的多个在途包只提交一次 offset。不同 member / generation
-            // 的包不能混用 metadata，必须分别提交。
-            Map<ConsumerGroupMetadata, Map<TopicPartition, OffsetAndMetadata>> offsetsByGroup =
-                    new LinkedHashMap<>();
-            for (SendPackage pkg : batch) {
-                if (pkg.offsets().isEmpty()) {
-                    continue;
-                }
-                Map<TopicPartition, OffsetAndMetadata> merged =
-                        offsetsByGroup.computeIfAbsent(
-                                pkg.groupMetadata(), ignored -> new HashMap<>());
-                for (Map.Entry<TopicPartition, OffsetAndMetadata> entry
-                        : pkg.offsets().entrySet()) {
-                    merged.merge(entry.getKey(), entry.getValue(),
-                            (left, right) -> left.offset() >= right.offset() ? left : right);
-                }
-            }
-            for (Map.Entry<ConsumerGroupMetadata, Map<TopicPartition, OffsetAndMetadata>> entry
-                    : offsetsByGroup.entrySet()) {
-                producer.sendOffsetsToTransaction(entry.getValue(), entry.getKey());
-            }
-            producer.commitTransaction();
-            transactionOpen = false;
+            recordSentOffsets(batch);
             synchronized (flushMonitor) {
                 committedPackages += batch.size();
                 flushMonitor.notifyAll();
             }
         } catch (RuntimeException e) {
-            if (transactionOpen) {
-                try {
-                    producer.abortTransaction();
-                } catch (RuntimeException abortError) {
-                    log.error("[{}] abortTransaction failed after commit error", name, abortError);
-                }
-            }
             fatalState.markFatal(name, e);
             clearPending();
             running.set(false);
+        }
+    }
+
+    private void recordSentOffsets(List<SendPackage> batch) {
+        for (SendPackage pkg : batch) {
+            for (Map.Entry<TopicPartition, OffsetAndMetadata> entry : pkg.offsets().entrySet()) {
+                sentOffsets.merge(entry.getKey(), entry.getValue().offset(), Math::max);
+            }
         }
     }
 
@@ -280,6 +364,7 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         if (!pending.isEmpty()) {
             log.warn("[{}] dropped {} queued package(s) after committer stop", name, pending.size());
         }
+        pendingDepth.set(0);
         // 无论正常停机还是失败，都唤醒 flush：未提交的包不会再被提交。
         synchronized (flushMonitor) {
             committerStalled = true;
@@ -289,7 +374,7 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
 
     @Override
     public void stop() {
-        boolean wasRunning = running.getAndSet(false);
+        running.set(false);
         Thread thread = committerThread;
         if (thread != null) {
             thread.interrupt();
@@ -300,16 +385,14 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             }
         }
         clearPending();
-        KafkaProducer<String, Object> txProducer = producer;
+        KafkaProducer<String, Object> currentProducer = producer;
         producer = null;
-        if (txProducer != null) {
+        if (currentProducer != null) {
             try {
-                txProducer.close(Duration.ofSeconds(5));
+                currentProducer.close(Duration.ofSeconds(5));
             } catch (RuntimeException e) {
                 log.warn("[{}] producer close failed", name, e);
             }
-        }
-        if (wasRunning) {
         }
     }
 
@@ -322,5 +405,9 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     public int getPhase() {
         // 早于 KafkaConsumerManager(100) 启动、晚于它停止：先停消费者，再停 committer。
         return 50;
+    }
+
+    /** 水位缓存 key：一条链路由 (module, linkType) 唯一确定。 */
+    private record WatermarkKey(ModuleId module, int linkType) {
     }
 }

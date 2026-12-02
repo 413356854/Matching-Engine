@@ -100,6 +100,31 @@ public final class Amounts {
 
         // net = quoteRawScale - priceScale - baseRawScale
         int netScale = quoteRawScale - priceScale - baseRawScale;
+        // 热路径：市价买的每次成交都要调用本方法，先用 long 运算；只有乘积溢出
+        // （极端精度 / 预算）才回退到 BigInteger。原实现每次都分配 3 个 BigInteger。
+        try {
+            long numerator = budget;
+            long denominator = price;
+            if (netScale >= 0) {
+                if (netScale > MAX_SCALE) {
+                    throw new ArithmeticException("scale out of long range");
+                }
+                denominator = Math.multiplyExact(denominator, POW10[netScale]);
+            } else {
+                int shift = -netScale;
+                if (shift > MAX_SCALE) {
+                    throw new ArithmeticException("scale out of long range");
+                }
+                numerator = Math.multiplyExact(numerator, POW10[shift]);
+            }
+            return numerator / denominator;
+        } catch (ArithmeticException e) {
+            return maxQuantityForBudgetWide(budget, price, netScale);
+        }
+    }
+
+    /** {@link #maxQuantityForBudget} 的 BigInteger 回退路径。 */
+    private static long maxQuantityForBudgetWide(long budget, long price, int netScale) {
         BigInteger numerator = BigInteger.valueOf(budget);
         BigInteger denominator = BigInteger.valueOf(price);
         if (netScale >= 0) {

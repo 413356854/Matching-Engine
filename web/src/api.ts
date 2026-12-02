@@ -159,7 +159,8 @@ export const FUNDS_LOG_TYPES: ReadonlyArray<{ value: FundsLogType; label: string
 
 /** 一条资金流水（QuestDB funds_flow）。 */
 export interface FundsFlow {
-  eventId: string;
+  /** 账户模块分配的全局资金流水序号（long）。 */
+  eventId: number;
   requestId: string;
   userId: number;
   currency: string;
@@ -973,6 +974,42 @@ export async function clearAllKlines(signal?: AbortSignal): Promise<number> {
     throw new ApiError(body.reason ?? 'CLEAR_FAILED', 200, body);
   }
   return body.deletedCount ?? 0;
+}
+
+/** 队列类型：Aeron 通道 / 单线程 FIFO / Disruptor ring / Kafka 消费 lag / 业务 gauge。 */
+export type QueueKind = 'aeron' | 'fifo' | 'ring' | 'kafka' | 'gauge';
+
+/** 队列堆积的单位：Aeron 未消费字节，FIFO / ring 条目数。 */
+export type QueueUnit = 'bytes' | 'items';
+
+/**
+ * 一条主链路队列的实时堆积（GET /api/v1/admin/queues）。
+ *
+ * <p>`depth` 是当前堆积：Aeron 为未消费字节，FIFO / Disruptor ring 为条目数，
+ * Kafka 为「分区 latest offset − 消费组已提交 offset」的未消费记录数；
+ * `capacity` 是当前容量（Aeron 为流控窗口字节），Kafka lag 与未连接时为 -1。
+ * `connected=false` 表示 Aeron 还没有订阅 image，或 Kafka lag 查询失败。
+ * 首次非空 / 最后非空 / 最后排空等时间线属于开发测试指标，不在本接口返回。
+ */
+export interface QueueBacklog {
+  name: string;
+  kind: QueueKind;
+  unit: QueueUnit;
+  depth: number;
+  capacity: number;
+  peakDepth: number;
+  peakAtMillis: number;
+  connected: boolean;
+  sampledAtMillis: number;
+}
+
+/** 后台：查询主链路全部队列的当前堆积；埋点关闭时返回空数组。 */
+export async function fetchQueues(signal?: AbortSignal): Promise<QueueBacklog[]> {
+  const body = await request<QueueBacklog[]>('/api/v1/admin/queues', { signal });
+  if (!Array.isArray(body)) {
+    throw new ApiError('QUEUES_UNAVAILABLE', 200, body);
+  }
+  return body;
 }
 
 /**

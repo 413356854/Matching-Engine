@@ -22,11 +22,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>由委托模块在冻结回执流程中<b>进程内同步调用</b>（{@code OrderMatchingService}），
  * 不再消费 {@code me.orders}、也不再直接对接 Kafka。
  *
- * <p><b>引擎对象锁（TPS）</b>：{@link #place} 与 {@link #cancel} 都是 {@code synchronized}
- * 实例方法，多个冻结回执 / 撤单消费线程并发调用时，所有交易对的撮合写入严格串行。
- * 这保证了下单与撤单不会同时修改同一份订单簿状态；单个订单簿的深度查询仍由订单簿
- * 自己的监视器锁保护。压测口径下，引擎锁是撮合阶段的唯一全局串行点，因此消费并发再高
- * 也不会放大订单簿的锁竞争。
+ * <p><b>锁模型</b>：引擎不再持有全局对象锁，直接以 {@link OrderBook} 实例作为监视器。
+ * 同一交易对的 place / cancel / depth / snapshot 串行，不同交易对可并行；订单簿 map
+ * 使用 {@link ConcurrentHashMap}，创建订单簿用 {@code computeIfAbsent} 原子完成。
+ * 需要全局一致快照时，由快照服务先冻结全部 symbol 批次锁再调用 {@link #snapshot()}。
  *
  * <p>纯 JDK、零 Spring；装配为 Bean 由 {@code com.me.config.MatchingConfig} 负责。
  */
@@ -34,20 +33,23 @@ public final class MatchingEngine {
 
     private final ConcurrentHashMap<String, OrderBook> books = new ConcurrentHashMap<>();
 
-    public synchronized MatchResult place(OrderPlacedEvent order) {
+    public MatchResult place(OrderPlacedEvent order) {
         if (order == null || order.symbol() == null || order.symbol().isBlank()) {
             throw new IllegalArgumentException("order and symbol are required");
         }
-        return books.computeIfAbsent(order.symbol(), CollectionOrderBook::new).place(order);
+        OrderBook book = books.computeIfAbsent(order.symbol(), CollectionOrderBook::new);
+        synchronized (book) {
+            return book.place(order);
+        }
     }
 
     /**
      * 撮合撤单：从对应交易对的订单簿移除挂单。
      *
-     * <p>与 {@link #place} 使用同一把引擎对象锁；订单簿不存在或委托不在簿中时返回
+     * <p>与 {@link #place} 使用同一个 OrderBook 监视器；订单簿不存在或委托不在簿中时返回
      * {@link CancelResult#notFound}，委托模块仍然按委托成交进度解冻剩余冻结资金。
      */
-    public synchronized CancelResult cancel(OrderCancelEvent cancel) {
+    public CancelResult cancel(OrderCancelEvent cancel) {
         if (cancel == null || cancel.symbol() == null || cancel.symbol().isBlank()) {
             throw new IllegalArgumentException("cancel order and symbol are required");
         }
@@ -70,8 +72,11 @@ public final class MatchingEngine {
         if (book == null) {
             return CancelResult.notFound(cancel.orderId(), cancel.symbol());
         }
-        BookOrder removed = book.cancel(cancel.orderId(), cancel.side(), cancel.type(),
-                cancel.price());
+        BookOrder removed;
+        synchronized (book) {
+            removed = book.cancel(cancel.orderId(), cancel.side(), cancel.type(),
+                    cancel.price());
+        }
         if (removed == null) {
             return CancelResult.notFound(cancel.orderId(), cancel.symbol());
         }
@@ -94,7 +99,12 @@ public final class MatchingEngine {
             throw new IllegalArgumentException("symbol is required");
         }
         OrderBook book = books.get(symbol);
-        return book == null ? DepthSnapshot.empty(symbol) : book.depth(levels);
+        if (book == null) {
+            return DepthSnapshot.empty(symbol);
+        }
+        synchronized (book) {
+            return book.depth(levels);
+        }
     }
 
     public int symbolCount() {
@@ -104,13 +114,15 @@ public final class MatchingEngine {
     /**
      * 备份快照：按 symbol 升序复制全部订单簿。
      *
-     * <p>与 {@link #place} / {@link #cancel} 使用同一把引擎对象锁，复制期间不会有
-     * 撮合或撤单修改订单簿。调用方通常还持有委托模块的批次锁，形成完整的静止点。
+     * <p>每本订单簿在自己的监视器内复制；跨 symbol 的一致静止点由调用方保证——
+     * 快照服务会先冻结全部 symbol 批次锁再调用本方法。
      */
-    public synchronized List<OrderBookSnapshot> snapshot() {
+    public List<OrderBookSnapshot> snapshot() {
         List<OrderBookSnapshot> snapshots = new ArrayList<>(books.size());
         for (OrderBook book : books.values()) {
-            snapshots.add(book.snapshot());
+            synchronized (book) {
+                snapshots.add(book.snapshot());
+            }
         }
         snapshots.sort(Comparator.comparing(OrderBookSnapshot::symbol));
         return List.copyOf(snapshots);
@@ -122,7 +134,7 @@ public final class MatchingEngine {
      * <p>只能在启动恢复阶段、委托 consumer 尚未启动时调用。先在局部结构中构建全部
      * 订单簿，全部成功后再替换，避免异常时留下半恢复状态。
      */
-    public synchronized void restore(List<OrderBookSnapshot> snapshots) {
+    public void restore(List<OrderBookSnapshot> snapshots) {
         if (snapshots == null) {
             throw new IllegalArgumentException("snapshot books must not be null");
         }

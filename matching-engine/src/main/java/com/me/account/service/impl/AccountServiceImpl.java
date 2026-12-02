@@ -4,12 +4,14 @@ import com.me.account.dto.AccountApplyResult;
 import com.me.account.dto.FundsCommand;
 import com.me.account.dto.TradeSettleResult;
 import com.me.account.dto.TradeSettlementCommand;
+import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.AccountService;
 import com.me.account.sharding.AccountSharding;
 import com.me.account.vo.AccountView;
 import com.me.shared.event.FundsFlowEvent;
 import com.me.shared.event.FundsLogType;
 import com.me.shared.event.FundsOp;
+import com.me.shared.time.CachedClock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,7 +22,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import org.springframework.stereotype.Service;
 
@@ -60,6 +61,13 @@ public class AccountServiceImpl implements AccountService {
     /** userId → 已开立账户的币种集合，用于按用户查询余额时避免全量扫描。 */
     private final ConcurrentHashMap<Long, Set<String>> currenciesByUser = new ConcurrentHashMap<>();
 
+    /** 账户序列对象：每条资金流水的 eventId 从 {@link AccountSeqWatermarks#nextFlowId()} 取。 */
+    private final AccountSeqWatermarks seqWatermarks;
+
+    public AccountServiceImpl(AccountSeqWatermarks seqWatermarks) {
+        this.seqWatermarks = seqWatermarks;
+    }
+
     @Override
     public AccountApplyResult apply(FundsCommand command) {
         String invalidReason = validate(command);
@@ -80,18 +88,34 @@ public class AccountServiceImpl implements AccountService {
     private AccountApplyResult applyLocked(FundsCommand command, AccountKey key) {
         FundsLogType logType = command.logType();
         FundsOp op = logType.op();
-        AtomicReference<Balance> beforeRef = new AtomicReference<>();
-        AtomicReference<Balance> afterRef = new AtomicReference<>();
+
+        // 同一 userId slot 的写操作已由槽锁串行，可以直接 get/创建后就地修改 Balance。
+        Balance account = balances.get(key);
+        if (account == null) {
+            account = new Balance(0L, 0L, 0L);
+            balances.put(key, account);
+            // 币种索引只在账户首次创建时维护；已存在的 (userId, currency) 一定已在集合中。
+            Set<String> currencies = currenciesByUser.computeIfAbsent(
+                    command.userId(), userId -> ConcurrentHashMap.newKeySet());
+            currencies.add(key.currency());
+        }
+
+        Instant occurredAt = CachedClock.now();
+
+        // 先构造事件并记录 before，applyOp 成功后回填 after。
+        FundsFlowEvent event = new FundsFlowEvent(
+                // eventId 取账户序列对象的全局流水号，不做字符串拼接。
+                seqWatermarks.nextFlowId(),
+                command.requestId(),
+                command.userId(),
+                command.currency(),
+                logType,
+                command.amount(),
+                occurredAt);
+        event.setBeforeAmount(account.available(), account.frozen());
 
         try {
-            // compute 对同一 key 的读改写是原子的；不同 key 可以并行。
-            balances.compute(key, (k, current) -> {
-                Balance before = current == null ? Balance.ZERO : current;
-                Balance after = applyOp(before, op, command.amount());
-                beforeRef.set(before);
-                afterRef.set(after);
-                return after;
-            });
+            applyOp(account, op, command.amount());
         } catch (InsufficientAvailableBalanceException e) {
             return AccountApplyResult.rejected("INSUFFICIENT_AVAILABLE_BALANCE");
         } catch (InsufficientFrozenBalanceException e) {
@@ -100,26 +124,8 @@ public class AccountServiceImpl implements AccountService {
             return AccountApplyResult.rejected("AMOUNT_OVERFLOW");
         }
 
-        Balance before = beforeRef.get();
-        Balance after = afterRef.get();
-        currenciesByUser.computeIfAbsent(command.userId(), userId -> ConcurrentHashMap.newKeySet())
-                .add(key.currency());
+        event.setAfterAmount(account.available(), account.frozen(), account.seq());
 
-        FundsFlowEvent event = new FundsFlowEvent(
-                // 一个账户命令只产生一条流水，requestId 本身就是稳定、唯一的 eventId；
-                // 不再为每条流水生成 UUID（重投时也保持同一 id，便于 admin 端去重）。
-                command.requestId(),
-                command.requestId(),
-                command.userId(),
-                command.currency(),
-                logType,
-                command.amount(),
-                before.available(),
-                after.available(),
-                before.frozen(),
-                after.frozen(),
-                after.seq(),
-                Instant.now());
         return AccountApplyResult.success(event);
     }
 
@@ -131,6 +137,7 @@ public class AccountServiceImpl implements AccountService {
         }
 
         int[] slots = settlementSlots(command);
+
         lockSlots(slots);
         try {
             return settleLocked(command);
@@ -187,25 +194,50 @@ public class AccountServiceImpl implements AccountService {
     /**
      * 在涉及的账户锁内顺序执行一条结算消息的全部资金腿。
      *
-     * <p>先在 {@code working} 副本上执行，全部成功后才写回余额，
+     * <p>多腿命令先在账户的 {@code pre} 字段上预校验，全部成功后才正式写真实余额，
      * 因此任一腿余额不足时整条结算消息不会产生任何余额变化。
      */
     private TradeSettleResult settleLocked(TradeSettlementCommand command) {
-        Map<AccountKey, Balance> working = new LinkedHashMap<>();
-        List<FundsFlowEvent> flowEvents = new ArrayList<>(command.legs().size());
-        Instant occurredAt = Instant.now();
+        // 单腿是撮合清算的绝对主流，直接原地修改账户；多腿必须保持“全部成功才生效”的
+        // 原子性，走 pre 字段预校验路径（只分配 map + 每腿 Balance 引用数组，不复制账户）。
+        if (command.legs().size() == 1) {
+            return settleSingleLeg(command);
+        }
+        return settleMultiLeg(command);
+    }
 
-        int legIndex = 0;
+    /** 单腿清算：get/创建账户 → 构造事件 → applyOp 原地修改 → 回填 after。 */
+    private TradeSettleResult settleSingleLeg(TradeSettlementCommand command) {
+        List<FundsFlowEvent> flowEvents = new ArrayList<>(command.legs().size());
+        Instant occurredAt = CachedClock.now();
+
         for (TradeSettlementCommand.SettlementLeg leg : command.legs()) {
             AccountKey key = new AccountKey(leg.userId(), leg.currency());
-            Balance before = working.get(key);
-            if (before == null) {
-                before = balances.getOrDefault(key, Balance.ZERO);
+            // 槽锁内可直接就地修改账户，不再维护 working 副本。
+            Balance account = balances.get(key);
+            if (account == null) {
+                account = new Balance(0L, 0L, 0L);
+                balances.put(key, account);
+                // 币种索引只在账户首次创建时维护。
+                Set<String> currencies = currenciesByUser.computeIfAbsent(
+                        leg.userId(), userId -> ConcurrentHashMap.newKeySet());
+                currencies.add(leg.currency());
             }
 
-            Balance after;
+            // 先构造事件并记录 before，applyOp 成功后回填 after。
+            FundsFlowEvent event = new FundsFlowEvent(
+                    // eventId 取账户序列对象的全局流水号，不做字符串拼接。
+                    seqWatermarks.nextFlowId(),
+                    command.requestId(),
+                    leg.userId(),
+                    leg.currency(),
+                    leg.logType(),
+                    leg.amount(),
+                    occurredAt);
+            event.setBeforeAmount(account.available(), account.frozen());
+
             try {
-                after = applyOp(before, leg.logType().op(), leg.amount());
+                applyOp(account, leg.logType().op(), leg.amount());
             } catch (InsufficientAvailableBalanceException e) {
                 return TradeSettleResult.rejected("INSUFFICIENT_AVAILABLE_BALANCE");
             } catch (InsufficientFrozenBalanceException e) {
@@ -214,30 +246,92 @@ public class AccountServiceImpl implements AccountService {
                 return TradeSettleResult.rejected("AMOUNT_OVERFLOW");
             }
 
-            working.put(key, after);
-            flowEvents.add(new FundsFlowEvent(
-                    // 结算 requestId 唯一，腿序号稳定；拼出的 eventId 在重投时不变，
-                    // 无需为每条腿生成 UUID。
-                    command.requestId() + ":" + legIndex,
+            event.setAfterAmount(account.available(), account.frozen(), account.seq());
+
+            flowEvents.add(event);
+        }
+
+        return TradeSettleResult.success(flowEvents);
+    }
+
+    /**
+     * 多腿清算：第一遍收集账户并把 pre 快照重置为真实余额；第二遍只在
+     * {@code Balance.preAvailable/preFrozen} 上顺序执行全部腿，任何一腿透支或溢出就整单
+     * 拒绝；全部通过后才在第三遍正式修改真实账户并构造流水事件。
+     *
+     * <p>这样不需要为每个账户复制 {@code Balance} 对象，也不存在“部分腿已生效”的中间态：
+     * 预校验失败时真实余额和 seq 都没有变化，新账户也不会写入 {@code balances}。
+     */
+    private TradeSettleResult settleMultiLeg(TradeSettlementCommand command) {
+        List<TradeSettlementCommand.SettlementLeg> legs = command.legs();
+        int legCount = legs.size();
+        Balance[] legAccounts = new Balance[legCount];
+        Map<AccountKey, Balance> accounts = new LinkedHashMap<>();
+        List<FundsFlowEvent> flowEvents = new ArrayList<>(legCount);
+        Instant occurredAt = CachedClock.now();
+
+        // 第一遍：收集涉及账户；同一账户只读取 / 重置一次 pre 快照。
+        for (int i = 0; i < legCount; i++) {
+            TradeSettlementCommand.SettlementLeg leg = legs.get(i);
+            AccountKey key = new AccountKey(leg.userId(), leg.currency());
+            Balance account = accounts.get(key);
+            if (account == null) {
+                account = balances.get(key);
+                if (account == null) {
+                    account = new Balance(0L, 0L, 0L);
+                }
+                account.resetPre();
+                accounts.put(key, account);
+            }
+            legAccounts[i] = account;
+        }
+
+        // 第二遍：只在 pre 字段上做原子性校验，真实余额 / seq 保持不变。
+        for (int i = 0; i < legCount; i++) {
+            TradeSettlementCommand.SettlementLeg leg = legs.get(i);
+            try {
+                applyOp(legAccounts[i], leg.logType().op(), leg.amount(), true);
+            } catch (InsufficientAvailableBalanceException e) {
+                return TradeSettleResult.rejected("INSUFFICIENT_AVAILABLE_BALANCE");
+            } catch (InsufficientFrozenBalanceException e) {
+                return TradeSettleResult.rejected("INSUFFICIENT_FROZEN_BALANCE");
+            } catch (ArithmeticException e) {
+                return TradeSettleResult.rejected("AMOUNT_OVERFLOW");
+            }
+        }
+
+        // 第三遍：预校验已保证不会失败，正式修改真实账户并生成流水事件。
+        for (int i = 0; i < legCount; i++) {
+            TradeSettlementCommand.SettlementLeg leg = legs.get(i);
+            Balance account = legAccounts[i];
+
+            FundsFlowEvent event = new FundsFlowEvent(
+                    // eventId 取账户序列对象的全局流水号，不做字符串拼接。
+                    seqWatermarks.nextFlowId(),
                     command.requestId(),
                     leg.userId(),
                     leg.currency(),
                     leg.logType(),
                     leg.amount(),
-                    before.available(),
-                    after.available(),
-                    before.frozen(),
-                    after.frozen(),
-                    after.seq(),
-                    occurredAt));
-            legIndex++;
+                    occurredAt);
+            event.setBeforeAmount(account.available(), account.frozen());
+
+            applyOp(account, leg.logType().op(), leg.amount());
+
+            event.setAfterAmount(account.available(), account.frozen(), account.seq());
+
+            flowEvents.add(event);
         }
 
-        working.forEach(balances::put);
-
-        for (AccountKey key : working.keySet()) {
-            currenciesByUser.computeIfAbsent(key.userId(), userId -> ConcurrentHashMap.newKeySet())
-                    .add(key.currency());
+        // 已有账户在第三遍已就地修改；只有新账户需要写入 balances 并维护币种索引。
+        for (Map.Entry<AccountKey, Balance> entry : accounts.entrySet()) {
+            AccountKey key = entry.getKey();
+            if (balances.get(key) == null) {
+                balances.put(key, entry.getValue());
+                Set<String> currencies = currenciesByUser.computeIfAbsent(
+                        key.userId(), userId -> ConcurrentHashMap.newKeySet());
+                currencies.add(key.currency());
+            }
         }
 
         return TradeSettleResult.success(flowEvents);
@@ -350,12 +444,20 @@ public class AccountServiceImpl implements AccountService {
         currenciesByUser.putAll(restoredCurrencies);
     }
 
+    /** 正式修改真实余额（apply / 单腿结算 / 多腿结算的提交阶段）。 */
+    private void applyOp(Balance account, FundsOp op, long amount) {
+        applyOp(account, op, amount, false);
+    }
+
     /**
-     * 按原子操作类型修改余额；余额不足时抛出异常，compute 不会写入变更。
+     * 按原子操作类型修改余额；余额不足时抛出异常，调用方不会写入变更。
+     *
+     * <p>{@code pre=true} 时只改 {@code preAvailable/preFrozen} 做多腿原子性预校验，
+     * 不推进真实余额和 seq；{@code pre=false} 时才是正式执行。
      */
-    private Balance applyOp(Balance before, FundsOp op, long amount) {
-        long available = before.available();
-        long frozen = before.frozen();
+    private void applyOp(Balance account, FundsOp op, long amount, boolean pre) {
+        long available = pre ? account.preAvailable() : account.available();
+        long frozen = pre ? account.preFrozen() : account.frozen();
 
         switch (op) {
             case AVAILABLE_CREDIT -> available = Math.addExact(available, amount);
@@ -380,7 +482,11 @@ public class AccountServiceImpl implements AccountService {
             }
             default -> throw new IllegalArgumentException("unsupported funds op: " + op);
         }
-        return new Balance(available, frozen, before.seq() + 1);
+        if (pre) {
+            account.setPre(available, frozen);
+        } else {
+            account.set(available, frozen, account.seq() + 1);
+        }
     }
 
     private void requireAvailable(long available, long amount) {
@@ -424,8 +530,69 @@ public class AccountServiceImpl implements AccountService {
     private record AccountKey(long userId, String currency) {
     }
 
-    private record Balance(long available, long frozen, long seq) {
-        private static final Balance ZERO = new Balance(0L, 0L, 0L);
+    /**
+     * 可变账户余额：热路径直接在原对象上 get → applyOp → set，避免每次操作分配新对象。
+     *
+     * <p>字段用 volatile 保证 REST 查询线程能看到写线程的最新值；一次 {@link #set} 的
+     * 三个字段不是原子快照，查询可能读到跨版本的组合，属于可接受的最終一致口径。
+     *
+     * <p>{@code preAvailable} / {@code preFrozen} 只给多腿结算做原子性预校验：先在 pre
+     * 字段上顺序执行全部腿，全部通过后再改真实字段。pre 字段只在账户槽锁内读写，
+     * 不需要 volatile，也不参与对外查询。
+     */
+    private static final class Balance {
+
+        private volatile long available;
+        private volatile long frozen;
+        private volatile long seq;
+
+        /** 多腿结算预校验用的可用余额。 */
+        private long preAvailable;
+        /** 多腿结算预校验用的冻结余额。 */
+        private long preFrozen;
+
+        private Balance(long available, long frozen, long seq) {
+            this.available = available;
+            this.frozen = frozen;
+            this.seq = seq;
+        }
+
+        long available() {
+            return available;
+        }
+
+        long frozen() {
+            return frozen;
+        }
+
+        long seq() {
+            return seq;
+        }
+
+        long preAvailable() {
+            return preAvailable;
+        }
+
+        long preFrozen() {
+            return preFrozen;
+        }
+
+        /** 多腿结算开始前，把 pre 快照重置为当前真实余额。 */
+        void resetPre() {
+            preAvailable = available;
+            preFrozen = frozen;
+        }
+
+        void setPre(long available, long frozen) {
+            this.preAvailable = available;
+            this.preFrozen = frozen;
+        }
+
+        void set(long available, long frozen, long seq) {
+            this.available = available;
+            this.frozen = frozen;
+            this.seq = seq;
+        }
     }
 
     private static final class InsufficientAvailableBalanceException extends RuntimeException {

@@ -14,10 +14,10 @@ import org.springframework.stereotype.Component;
  * {@code me.order.commands-batch} 投递命令，不直接调用委托模块；本监听器消费该 topic，
  * 是系统唯一的下单方式与入口。
  *
- * <p>业务执行、orderSeq 分配以及冻结命令 / offset-seq 的发布都在
+ * <p>业务执行、orderSeq / sendFreezeSeq 分配以及 offset-seq 的发布都在
  * {@link OrderOperationService} 的 orderLock 内完成；本类只做 Kafka 适配。
  *
- * <p>冻结命令按 symbol 分组后发往 {@code me.account.order-freeze-commands-batch}，key=symbol；
+ * <p>冻结账单经 Aeron 发序列号模块与账户模块，不经过 Kafka。
  * 充值等其它资金命令仍在 {@code me.account.commands}（key=userId）。
  */
 @Component

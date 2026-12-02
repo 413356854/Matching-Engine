@@ -62,10 +62,10 @@ import java.util.TreeMap;
  * 只在 {@code ACCEPTED → PAID} 的状态推进中产生一次 {@link OrderPlacedEvent}；重复冻结回执
  * 由委托状态机忽略，不会再次进入本方法。
  *
- * <p><b>线程模型</b>：撮合写入由委托模块在冻结回执监听线程中同步驱动（当前
- * {@code concurrency=1}，单线程顺序调用）；REST 深度查询会并发读取价格梯。M0 用同一个监视器锁
- * 保护 {@link #place} 和 {@link #depth}，保证快照一致性；读查询低频，锁开销可忽略。
- * 若将来提高消费并发，需要按 symbol 串行化后才能保持价格-时间优先。
+ * <p><b>线程模型</b>：每个订单簿实例自身就是监视器锁，{@link #place}、{@link #cancel}、
+ * {@link #depth} 与快照在同一本订单簿内串行；不同 symbol 的订单簿可以并行。委托模块在
+ * 进入撮合前已持有对应 symbol 的批次锁，因此在同一 symbol 上不会出现跨线程的
+ * 下单 / 撤单交错，价格-时间优先不变。
  */
 public final class CollectionOrderBook implements OrderBook {
 

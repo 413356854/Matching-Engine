@@ -56,7 +56,7 @@ class OrderServiceImplTest {
         assertEquals(OrderStatus.PAID, buyView.status());
         assertEquals(expectedFreeze, buyView.frozenAmount());
         assertEquals("USDT", buyView.frozenCurrency());
-        assertEquals("order-freeze:" + buy.orderId(), buy.freeze().requestId());
+        assertEquals(Long.toString(buy.orderId()), buy.freeze().requestId());
         assertEquals(buy.orderId(), buy.freeze().refId().longValue());
 
         PlacedOrder sell = place(9_002L, OrderSide.SELL, OrderType.LIMIT,
@@ -88,20 +88,20 @@ class OrderServiceImplTest {
                 5_000_000L, ONE_BTC, 0L);
 
         OrderFreezeApplyResult duplicate = orders.onFreezeResult(new OrderFreezeResultEvent(
-                "order-freeze:" + order.orderId(), order.orderId(), 9_001L, "USDT",
-                order.freeze().amount(), true, null, Instant.now()));
+                Long.toString(order.orderId()), order.orderId(), 9_001L, "USDT",
+                order.freeze().amount(), true, null, Instant.now()), SYMBOL);
         assertFalse(duplicate.handled());
         assertNull(duplicate.placedEvent());
 
         OrderFreezeApplyResult mismatched = orders.onFreezeResult(new OrderFreezeResultEvent(
-                "order-freeze:999999", order.orderId(), 9_001L, "USDT",
-                order.freeze().amount(), true, null, Instant.now()));
+                "999999", order.orderId(), 9_001L, "USDT",
+                order.freeze().amount(), true, null, Instant.now()), SYMBOL);
         assertFalse(mismatched.handled());
         assertNull(mismatched.placedEvent());
     }
 
     @Test
-    void freezeFailureRemovesOrderAndRequestIndex() {
+    void freezeFailureRemovesOrder() {
         long orderId = ++nextOrderId;
         String requestId = "req-" + orderId;
         OrderApplyResult applied = orders.apply(new OrderCommand(
@@ -114,7 +114,8 @@ class OrderServiceImplTest {
 
         OrderFreezeApplyResult rejected = orders.onFreezeResult(new OrderFreezeResultEvent(
                 freeze.requestId(), freeze.refId(), freeze.userId(), freeze.currency(),
-                freeze.amount(), false, "INSUFFICIENT_AVAILABLE_BALANCE", Instant.now()));
+                freeze.amount(), false, "INSUFFICIENT_AVAILABLE_BALANCE", Instant.now()),
+                SYMBOL);
 
         assertTrue(rejected.handled());
         assertNull(rejected.placedEvent());
@@ -172,7 +173,7 @@ class OrderServiceImplTest {
         assertEquals(OrderStatus.PARTIALLY_FILLED, orders.view(buyer.orderId()).status());
         assertEquals(ONE_BTC, orders.view(buyer.orderId()).filledQuantity());
 
-        OrderTradeApplyResult completed = orders.complete(buyer.orderId());
+        OrderTradeApplyResult completed = orders.complete(buyer.orderId(), SYMBOL);
 
         assertEquals(1, completed.settlementCommands().size());
         TradeSettlementCommand refund = completed.settlementCommands().get(0);
@@ -185,7 +186,7 @@ class OrderServiceImplTest {
         assertEquals(ONE_BTC, history.filledQuantity());
         assertNotNull(history.finalAt());
 
-        assertTrue(orders.complete(buyer.orderId()).settlementCommands().isEmpty());
+        assertTrue(orders.complete(buyer.orderId(), SYMBOL).settlementCommands().isEmpty());
     }
 
     @Test
@@ -247,7 +248,7 @@ class OrderServiceImplTest {
         assertNotNull(freeze);
         OrderFreezeApplyResult paid = orders.onFreezeResult(new OrderFreezeResultEvent(
                 freeze.requestId(), freeze.refId(), freeze.userId(), freeze.currency(),
-                freeze.amount(), true, null, Instant.now()));
+                freeze.amount(), true, null, Instant.now()), SYMBOL);
         assertTrue(paid.handled());
         assertNotNull(paid.placedEvent());
         return new PlacedOrder(orderId, requestId, paid.placedEvent(), freeze);

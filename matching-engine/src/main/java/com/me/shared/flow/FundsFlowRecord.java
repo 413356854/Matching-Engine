@@ -12,7 +12,7 @@ import java.time.Instant;
  * 账户操作发生时间，查询结果按它倒序（最新在前）。
  */
 public record FundsFlowRecord(
-        String eventId,
+        long eventId,
         String requestId,
         long userId,
         String currency,

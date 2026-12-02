@@ -13,7 +13,9 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
+import java.util.TimeZone;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -53,38 +55,67 @@ public class FundsFlowRepository {
      * {@code app.questdb.write-mode=jdbc} 时退回 PostgreSQL wire 的 JDBC batch。
      *
      * <p>两种写入都不是原子操作：执行中途失败时前缀行可能已经写入。
-     * {@code funds_flow} 没有 DEDUP，调用方只能在整批成功后才把 eventId 记入去重窗口，
-     * 因此极端情况下重投可能重复写入该前缀。
+     * {@code funds_flow} 没有 DEDUP，Kafka 事务回滚后的重投可能重复写入该前缀。
      */
     public void insertBatch(List<FundsFlowEvent> events) {
         if (events.isEmpty()) {
             return;
         }
+        insertChunks(List.of(events));
+    }
+
+    /**
+     * 在同一个 QWP Sender 上连续写多个分块：每块 append 后 flush 成一帧。
+     *
+     * <p><b>不等待服务端 ack</b>：帧写入 socket 即视为完成；runner 在本方法返回后直接
+     * 提交 Kafka offset，写入进度对账后续单独实现。
+     *
+     * <p>{@code write-mode=jdbc} 回退时逐块 batchUpdate，没有帧管线语义。
+     */
+    public void insertChunks(List<List<FundsFlowEvent>> chunks) {
+        if (chunks == null || chunks.isEmpty()) {
+            return;
+        }
         ensureTable();
         Instant archivedAt = Instant.now();
         if (ingestClient.enabled()) {
-            ingestClient.writeBatch(sender -> events.forEach(
-                    event -> append(sender, event, archivedAt)));
+            List<QuestDbIngestClient.Chunk> qwpChunks = new ArrayList<>(chunks.size());
+            for (List<FundsFlowEvent> chunk : chunks) {
+                if (chunk.isEmpty()) {
+                    continue;
+                }
+                qwpChunks.add(new QuestDbIngestClient.Chunk(
+                        sender -> chunk.forEach(event -> append(sender, event, archivedAt))));
+            }
+            if (qwpChunks.isEmpty()) {
+                return;
+            }
+            ingestClient.writeChunks(qwpChunks);
             return;
         }
-        jdbcTemplate.batchUpdate(INSERT_SQL, new BatchPreparedStatementSetter() {
-            @Override
-            public void setValues(PreparedStatement ps, int i) throws SQLException {
-                bind(ps, events.get(i), archivedAt);
+        for (List<FundsFlowEvent> chunk : chunks) {
+            if (chunk.isEmpty()) {
+                continue;
             }
+            jdbcTemplate.batchUpdate(INSERT_SQL, new BatchPreparedStatementSetter() {
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+                    bind(ps, chunk.get(i), archivedAt);
+                }
 
-            @Override
-            public int getBatchSize() {
-                return events.size();
-            }
-        });
+                @Override
+                public int getBatchSize() {
+                    return chunk.size();
+                }
+            });
+        }
     }
 
     /** 把一条流水追加到 QWP sender；{@code occurred_at} 是表指定时间戳，用 {@code at()} 写入。 */
     private static void append(Sender sender, FundsFlowEvent event, Instant archivedAt) {
         FundsLogType logType = event.logType();
         sender.table("funds_flow")
-                .stringColumn("event_id", event.eventId())
+                .longColumn("event_id", event.eventId())
                 .stringColumn("request_id", event.requestId())
                 .symbol("user_id", String.valueOf(event.userId()))
                 .symbol("currency", event.currency())
@@ -104,7 +135,7 @@ public class FundsFlowRepository {
     private static void bind(PreparedStatement ps, FundsFlowEvent event, Instant archivedAt)
             throws SQLException {
         FundsLogType logType = event.logType();
-        ps.setString(1, event.eventId());
+        ps.setLong(1, event.eventId());
         ps.setString(2, event.requestId());
         ps.setString(3, String.valueOf(event.userId()));
         ps.setString(4, event.currency());
@@ -175,7 +206,7 @@ public class FundsFlowRepository {
 
     private static FundsFlowRow mapRow(ResultSet rs, int rowNum) throws SQLException {
         return new FundsFlowRow(
-                rs.getString("event_id"),
+                rs.getLong("event_id"),
                 rs.getString("request_id"),
                 Long.parseLong(rs.getString("user_id")),
                 rs.getString("currency"),
@@ -188,7 +219,13 @@ public class FundsFlowRepository {
                 rs.getLong("frozen_before"),
                 rs.getLong("frozen_after"),
                 rs.getLong("seq"),
-                rs.getTimestamp("occurred_at").toInstant());
+                readInstant(rs, "occurred_at"));
+    }
+
+    /** QuestDB 存的是 UTC；不带 UTC Calendar 读取会按 JVM 默认时区解释，Instant 偏移 8 小时。 */
+    private static Instant readInstant(ResultSet rs, String column) throws SQLException {
+        return rs.getTimestamp(column, Calendar.getInstance(TimeZone.getTimeZone("UTC")))
+                .toInstant();
     }
 
     /**

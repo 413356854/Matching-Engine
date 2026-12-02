@@ -7,12 +7,10 @@ package com.me.account.sharding;
  * {@code slot(userId)} 锁，保证不会并发修改同一账户。Kafka 分区策略按 topic 区分：
  *
  * <ul>
- *   <li>{@code me.account.commands}（充值 / 扣账）与
- *       {@code me.account.settlements-batch}（清算）显式使用 {@code partition=slot}，
+ *   <li>{@code me.account.commands}（充值 / 扣账）显式使用 {@code partition=slot}，
  *       让同一 slot 的消息由同一个 consumer 处理，避免跨 consumer 争锁；</li>
- *   <li>{@code me.account.order-freeze-commands-batch}（冻结）按 {@code key=symbol} 分区，
- *       以保持同一 symbol 的顺序；消费端在批内再按 {@code slot(userId)} 分组并发处理，
- *       正确性仍由 slot 锁保证；</li>
+ *   <li>冻结 / 清算账单走 Aeron，不经过 Kafka；账户在批内按 {@code slot(userId)}
+ *       处理，正确性仍由 slot 锁保证；</li>
  *   <li>服务端的正确性只依赖 {@code slot(userId)} 与锁数组，不依赖 Kafka 实际分区。</li>
  * </ul>
  *

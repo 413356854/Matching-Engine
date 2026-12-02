@@ -1,5 +1,13 @@
 package com.me.aeron;
 
+import com.me.account.dto.AeronFreezeCommandsBatch;
+import com.me.account.dto.AeronSettlementBatch;
+import com.me.account.dto.FundsCommand;
+import com.me.account.dto.TradeSettlementCommand;
+import com.me.shared.event.AeronFreezeResultBatch;
+import com.me.shared.event.FundsLogType;
+import com.me.shared.event.FundsOp;
+import com.me.shared.event.OrderFreezeResultEvent;
 import com.me.shared.gateway.AeronAction;
 import com.me.shared.gateway.AeronOrderAck;
 import com.me.shared.gateway.AeronOrderRequest;
@@ -33,6 +41,21 @@ public final class AeronFory {
         fory.register(AeronAction.class, 3);
         fory.register(OrderSide.class, 4);
         fory.register(OrderType.class, 5);
+
+        // 委托 → 账户冻结账单；ID 一旦上线必须保持稳定。
+        fory.register(AeronFreezeCommandsBatch.class, 10);
+        fory.register(FundsCommand.class, 11);
+        fory.register(FundsLogType.class, 12);
+        fory.register(FundsOp.class, 13);
+
+        // 账户 → 委托冻结回执。
+        fory.register(AeronFreezeResultBatch.class, 14);
+        fory.register(OrderFreezeResultEvent.class, 15);
+
+        // 委托 → 账户清算账单。
+        fory.register(AeronSettlementBatch.class, 16);
+        fory.register(TradeSettlementCommand.class, 17);
+        fory.register(TradeSettlementCommand.SettlementLeg.class, 18);
         return fory;
     }
 }

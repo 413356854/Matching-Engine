@@ -36,8 +36,10 @@ public interface OrderService {
      * 应用账户模块的冻结回执：成功时把委托从 {@code ACCEPTED} 推进为已支付；失败时
      * 委托直接从内存移除，不保留拒绝记录。回执与委托不匹配、或委托已不处于
      * {@code ACCEPTED} 时返回 {@code handled=false}，调用方可以忽略。
+     *
+     * @param symbol 回执批次所属交易对，用于定位内存委托分片
      */
-    OrderFreezeApplyResult onFreezeResult(OrderFreezeResultEvent event);
+    OrderFreezeApplyResult onFreezeResult(OrderFreezeResultEvent event, String symbol);
 
     /**
      * 成交清算：把撮合成交对的两笔委托推进为部分成交 / 已成交，并生成一条包含买方、卖方
@@ -61,8 +63,10 @@ public interface OrderService {
      * <p>若委托已按数量全部成交（{@code FILLED}），退款已由最后一笔成交的
      * 买方结算命令携带（成交价优于限价时），本方法返回空结果，不重复退款。
      * 首次进入终态时同时生成历史事件。
+     *
+     * @param symbol 委托所属交易对，用于定位内存委托分片
      */
-    OrderTradeApplyResult complete(long orderId);
+    OrderTradeApplyResult complete(long orderId, String symbol);
 
     /**
      * 撤单准备：查询委托并校验归属、交易对与可撤状态，返回撤单快照。
@@ -89,8 +93,10 @@ public interface OrderService {
     /**
      * 委托是否已被标记为“撤单中”。{@code OrderMatchingServiceImpl.match} 在引擎对象锁内
      * 检查该标记，已开始的撤单不会再被撮合挂单。
+     *
+     * @param symbol 委托所属交易对，用于定位内存委托分片
      */
-    boolean isCancelPending(long orderId);
+    boolean isCancelPending(long orderId, String symbol);
 
     /**
      * 撤单更新：把委托从可撤状态原子推进为终态，并按成交进度计算解冻金额，
@@ -127,11 +133,10 @@ public interface OrderService {
     /**
      * 按 {@code userId + requestId} 查询当前内存中的委托；不存在时返回 {@code null}。
      *
-     * <p>只查询内存中仍保留的委托；终态委托在历史事件发布后已从内存移除，冻结失败的
-     * 委托也已移除，查询方应回退到 QuestDB 历史委托。同一用户重复使用同一个
-     * {@code requestId} 产生多笔委托时，返回 {@code orderId} 最大（最新）的一笔。
+     * <p>只扫描内存中仍保留的在途委托；终态委托在历史事件发布后已从内存移除，冻结失败
+     * 的委托也已移除，查询方应回退到 QuestDB 历史委托。
      *
-     * <p>本方法只做查询；{@code requestId} 索引不改变演示版“不做 requestId 防重”的重投语义。
+     * <p>本方法只做查询，不做 requestId 防重；同一 requestId 重复下单仍会生成多笔委托。
      *
      * @param userId    用户 ID，必须为正数
      * @param requestId 请求标识，不能为空
@@ -153,9 +158,10 @@ public interface OrderService {
      * 快照用：返回内存中仍保留的未完成委托（终态委托已在发布历史事件后移除，冻结失败
      * 的委托不保留）及结算 requestId 生成器的只读副本，按 orderId 升序。
      *
-     * <p>调用方必须持有委托模块的批次锁（{@code OrderBatchLock}），否则只能得到
-     * {@link java.util.concurrent.ConcurrentHashMap} 的弱一致遍历结果。快照服务在
-     * orderLock 内调用本方法。
+     * <p>调用方必须持有委托模块对应 symbol 的 insert + update 批次锁
+     * （{@code OrderSymbolLocks}），否则只能得到
+     * {@link java.util.concurrent.ConcurrentHashMap} 的弱一致遍历结果。
+     * 快照服务在全部 symbol 的两个维度批次锁内调用本方法。
      */
     OrderStateSnapshot snapshotState();
 

@@ -10,15 +10,13 @@ import com.me.currency.service.OrderCommandAssembler;
 import com.me.kafka.FatalState;
 import com.me.snapshot.recovery.RecoveryState;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * 币币模块的 Aeron 消费者装配；{@code app.aeron.enabled=false} 时整组关闭。
+ * 币币模块的 Aeron 消费者装配。
  */
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnProperty(name = "app.aeron.enabled", havingValue = "true", matchIfMissing = true)
 public class CurrencyAeronConfiguration {
 
     @Bean

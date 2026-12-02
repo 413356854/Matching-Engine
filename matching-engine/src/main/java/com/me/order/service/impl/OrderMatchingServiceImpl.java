@@ -11,12 +11,14 @@ import com.me.order.dto.OrderCancelMatchResult;
 import com.me.order.dto.OrderMatchResult;
 import com.me.order.dto.OrderTradeApplyResult;
 import com.me.order.service.OrderMatchingService;
+import com.me.order.service.OrderOutputCollector;
 import com.me.order.service.OrderService;
 import com.me.shared.event.MatchPairEvent;
 import com.me.shared.event.TradeEvent;
 import com.me.shared.order.OrderCancelEvent;
 import com.me.shared.order.OrderHistoryEvent;
 import com.me.shared.order.OrderPlacedEvent;
+import com.me.shared.time.CachedClock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,11 +29,10 @@ import org.springframework.stereotype.Service;
 /**
  * 委托侧撮合编排实现：进程内撮合 → 成交清算 → 生成撮合对/结算输出。
  *
- * <p><b>调用约束</b>：下单由 {@code OrderFreezeResultListener} 调用，撤单由
- * {@code OrderCancelListener} 调用；两个入口来自不同 topic / consumer，可能并发。
- * 冻结回执的 {@link #matchBatch} 与 {@link #clear} 由监听器放在同一个引擎对象锁临界区内
- * （clear 分发到线程池执行），{@link #cancel} 使用同一把锁，因此下单撮合、成交清算、
- * 撤单移除与“撤单中”标记不会交错修改订单簿和委托状态。
+ * <p><b>调用约束</b>：下单由 Aeron 冻结回执 poller 调用，撤单由
+ * {@code OrderCancelListener} 调用；两个入口可能并发。调用方必须已持有对应 symbol 的
+ * 委托批次锁：同一 symbol 的撮合、成交清算、撤单与“撤单中”标记串行；不同 symbol 的
+ * 撮合以各自 {@link MatchingEngine} 的 OrderBook 实例为锁并行。
  *
  * <p><b>演示版重投语义</b>：不做撮合结果缓存/重放。Kafka 事务正常提交时输出与 offset
  * 原子提交；只有本次 {@code ACCEPTED → PAID} 的委托会交给 {@link MatchingEngine#place}，
@@ -48,7 +49,6 @@ public class OrderMatchingServiceImpl implements OrderMatchingService {
 
     private final MatchingEngine matchingEngine;
     private final OrderService orderService;
-
     public OrderMatchingServiceImpl(MatchingEngine matchingEngine, OrderService orderService) {
         this.matchingEngine = matchingEngine;
         this.orderService = orderService;
@@ -60,17 +60,17 @@ public class OrderMatchingServiceImpl implements OrderMatchingService {
             return List.of();
         }
         List<MatchResult> results = new ArrayList<>(orders.size());
-        // 整批委托在同一个引擎对象锁临界区内按输入顺序撮合；已撤单中的委托不再挂单。
-        synchronized (matchingEngine) {
-            for (OrderPlacedEvent order : orders) {
-                if (orderService.isCancelPending(order.orderId())) {
-                    log.warn("matching skipped, order is being canceled: orderId={}, symbol={}",
-                            order.orderId(), order.symbol());
-                    results.add(MatchResult.duplicate(order.orderId(), order.quantity()));
-                    continue;
-                }
-                results.add(matchingEngine.place(order));
+        // 同一批委托属于同一 symbol，且调用方已持有该 symbol 的批次锁；订单簿内部
+        // 以 OrderBook 实例为锁，不同 symbol 的撮合可以并行。
+        for (OrderPlacedEvent order : orders) {
+            boolean cancelPending = orderService.isCancelPending(order.orderId(), order.symbol());
+            if (cancelPending) {
+                log.warn("matching skipped, order is being canceled: orderId={}, symbol={}",
+                        order.orderId(), order.symbol());
+                results.add(MatchResult.duplicate(order.orderId(), order.quantity()));
+                continue;
             }
+            results.add(matchingEngine.place(order));
         }
         return results;
     }
@@ -80,7 +80,24 @@ public class OrderMatchingServiceImpl implements OrderMatchingService {
         if (order == null || result == null || result.duplicate()) {
             return OrderMatchResult.duplicateIgnored(order == null ? 0L : order.orderId());
         }
-        return buildOutputs(order, result, Instant.now());
+        OrderOutputCollector collector = new OrderOutputCollector();
+        buildOutputs(order, result, CachedClock.now(), collector);
+        List<MatchPairEvent> matchPairs = new ArrayList<>();
+        for (List<MatchPairEvent> events : collector.matchPairsBySymbol().values()) {
+            matchPairs.addAll(events);
+        }
+        return OrderMatchResult.matched(order.orderId(), matchPairs,
+                collector.settlementCommands(), collector.historyEvents());
+    }
+
+    @Override
+    public boolean clearInto(OrderPlacedEvent order, MatchResult result,
+                             OrderOutputCollector collector) {
+        if (order == null || result == null || result.duplicate()) {
+            return false;
+        }
+        buildOutputs(order, result, CachedClock.now(), collector);
+        return true;
     }
 
     @Override
@@ -89,53 +106,46 @@ public class OrderMatchingServiceImpl implements OrderMatchingService {
             return List.of();
         }
         List<OrderCancelMatchResult> results = new ArrayList<>(contexts.size());
-        // 引擎对象锁：与 place 共用同一把锁。整批撤消单在一个临界区内依次移除挂单并标记
-        // “撤单中”，避免与冻结回执线程的下单撮合交错修改订单簿与委托状态。
-        synchronized (matchingEngine) {
-            for (OrderCancelContext context : contexts) {
-                CancelResult engineResult = matchingEngine.cancel(new OrderCancelEvent(
-                        context.orderId(), context.symbol(), context.side(),
-                        context.type(), context.price()));
-                OrderCancelBeginResult beginResult = orderService.beginCancel(context);
-                results.add(new OrderCancelMatchResult(context, engineResult,
-                        beginResult.accepted(), beginResult.reason()));
-            }
+        // 调用方已持有本批涉及 symbol 的批次锁；订单簿以 OrderBook 实例为锁，
+        // 不同 symbol 的撤单与撮合可以并行。
+        for (OrderCancelContext context : contexts) {
+            CancelResult engineResult = matchingEngine.cancel(new OrderCancelEvent(
+                    context.orderId(), context.symbol(), context.side(),
+                    context.type(), context.price()));
+            OrderCancelBeginResult beginResult = orderService.beginCancel(context);
+            results.add(new OrderCancelMatchResult(context, engineResult,
+                    beginResult.accepted(), beginResult.reason()));
         }
         return results;
     }
 
-    private OrderMatchResult buildOutputs(OrderPlacedEvent order, MatchResult result,
-                                          Instant executedAt) {
-        List<MatchPairEvent> matchPairEvents = new ArrayList<>(result.trades().size());
-        List<TradeSettlementCommand> settlementCommands =
-                new ArrayList<>(result.trades().size() + 1);
-        List<OrderHistoryEvent> historyEvents = new ArrayList<>(2);
+    private void buildOutputs(OrderPlacedEvent order, MatchResult result, Instant executedAt,
+                              OrderOutputCollector collector) {
 
         for (Trade trade : result.trades()) {
-            matchPairEvents.add(toMatchPair(trade, executedAt));
+            collector.addMatchPair(trade.symbol(), toMatchPair(trade, executedAt));
             TradeEvent tradeEvent = toTradeEvent(trade, executedAt);
             OrderTradeApplyResult cleared = orderService.onTrade(tradeEvent);
-            settlementCommands.addAll(cleared.settlementCommands());
-            historyEvents.addAll(cleared.historyEvents());
+            collector.addSettlements(cleared.settlementCommands());
+            collector.addHistory(cleared.historyEvents());
         }
 
         // 撮合引擎关闭的挂单（剩余金额恒为 0）：按终态收尾并退回未使用冻结。
+        // 关闭的挂单都来自 taker 所在的订单簿，交易对与 order 相同。
         for (long closedOrderId : result.closedOrderIds()) {
-            OrderTradeApplyResult completed = orderService.complete(closedOrderId);
-            settlementCommands.addAll(completed.settlementCommands());
-            historyEvents.addAll(completed.historyEvents());
+            OrderTradeApplyResult completed = orderService.complete(closedOrderId, order.symbol());
+            collector.addSettlements(completed.settlementCommands());
+            collector.addHistory(completed.historyEvents());
         }
 
         // taker 剩余没有挂单（市价单 IOC 或限价单粉尘）：按终态收尾并退回未使用冻结。
         // 若最后一笔成交已使委托全部成交，onTrade 已携带退款腿，complete 返回空结果。
         if (result.remainingQuantity() > 0 && !result.remainingRested()) {
-            OrderTradeApplyResult completed = orderService.complete(order.orderId());
-            settlementCommands.addAll(completed.settlementCommands());
-            historyEvents.addAll(completed.historyEvents());
+            OrderTradeApplyResult completed = orderService.complete(order.orderId(),
+                    order.symbol());
+            collector.addSettlements(completed.settlementCommands());
+            collector.addHistory(completed.historyEvents());
         }
-
-        return OrderMatchResult.matched(result.orderId(),
-                matchPairEvents, settlementCommands, historyEvents);
     }
 
     private static MatchPairEvent toMatchPair(Trade trade, Instant executedAt) {

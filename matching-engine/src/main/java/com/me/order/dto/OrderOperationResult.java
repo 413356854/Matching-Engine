@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 一个委托操作批次的执行结果。
+ * 一个委托操作批次的 Kafka 执行结果。
  *
  * <p>{@code offsets} 是本批每条 Kafka 输入记录与自己独立序号的对应关系，
  * {@code OrderOperationServiceImpl} 在 orderLock 内把它发往
@@ -18,22 +18,20 @@ import java.util.Map;
  *
  * <p>不同链路的输出分别落在对应字段：
  * <ul>
- *   <li>下单命令：{@code freezeCommands}（发往账户冻结 topic）；</li>
  *   <li>冻结回执：{@code matchPairsBySymbol} / {@code settlementCommands} /
  *       {@code historyEvents}；</li>
  *   <li>撤单：{@code settlementCommands} / {@code historyEvents}。</li>
  * </ul>
+ * 下单冻结账单不在结果里：它已在 orderLock 内通过 Aeron 先发序列号模块再发账户模块。
  */
 public record OrderOperationResult(
         List<OrderOffsetSeq> offsets,
-        List<FreezeCommand> freezeCommands,
         Map<String, List<MatchPairEvent>> matchPairsBySymbol,
         List<TradeSettlementCommand> settlementCommands,
         List<OrderHistoryEvent> historyEvents) {
 
     public OrderOperationResult {
         offsets = offsets == null ? List.of() : List.copyOf(offsets);
-        freezeCommands = freezeCommands == null ? List.of() : List.copyOf(freezeCommands);
         matchPairsBySymbol = matchPairsBySymbol == null || matchPairsBySymbol.isEmpty()
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(matchPairsBySymbol));
@@ -44,7 +42,6 @@ public record OrderOperationResult(
 
     /** 没有可执行命令或没有产生输出时的空结果。 */
     public static OrderOperationResult empty() {
-        return new OrderOperationResult(
-                List.of(), List.of(), Map.of(), List.of(), List.of());
+        return new OrderOperationResult(List.of(), Map.of(), List.of(), List.of());
     }
 }

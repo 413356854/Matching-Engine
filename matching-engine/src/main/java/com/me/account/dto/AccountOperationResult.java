@@ -16,8 +16,7 @@ import java.util.Map;
  * {@code accountSeq} 推导，不再单独保存。
  *
  * <p>{@code flows} 按输入记录/命令的原始顺序汇总，供 {@code me.funds-batch} 使用；
- * {@code freezeResults} 只在下单冻结链路非空，按 symbol 分组供
- * {@code me.order.freeze-results-batch} 使用。
+ * {@code freezeResults} 只在下单冻结链路非空，按 symbol 分组供 Aeron 冻结回执使用。
  */
 public record AccountOperationResult(
         List<AccountOffsetSeq> offsets,

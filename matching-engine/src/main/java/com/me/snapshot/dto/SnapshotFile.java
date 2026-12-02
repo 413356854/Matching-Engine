@@ -27,6 +27,13 @@ public record SnapshotFile(
      * <p>版本 5 将订单快照的 {@code quantityScale} / {@code quoteScale} 改名为
      * {@code baseRawScale} / {@code quoteRawScale}，金额规则改为冻结 ceil、成交 floor，
      * 与旧快照的字段和语义均不兼容。
+     *
+     * <p>版本 6 在 payload 中新增 {@code orderLinkSeqs} / {@code accountLinkSeqs}，
+     * 保存全部 send/recv 链路序号；同时账户不再记录 Kafka 输入 offset，
+     * {@code inputOffsets} 只保留委托模块的三条输入 topic。
+     *
+     * <p>版本 7 在 {@code accountLinkSeqs} 中新增 {@code flowId}：资金流水的全局序号
+     * 水位，恢复后从该值继续分配，避免 eventId 在重启后与历史数据重复。
      */
-    public static final int CURRENT_FORMAT_VERSION = 5;
+    public static final int CURRENT_FORMAT_VERSION = 7;
 }

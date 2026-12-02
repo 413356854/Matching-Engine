@@ -14,10 +14,12 @@
 | 机器 | 单机 4核8G |
 | 组件 | Kafka 4.4.0 / MySQL / QuestDB 10.1.0 / 应用同机 |
 | JVM | `-Xms2g -Xmx2g -XX:+UseG1GC` |
-| 用户 | 200 个用户预充值（USDT 1,000,000 / BTC 1,000 / ETH 10,000 每人） |
+| 用户 | 200 个用户预充值（HTTP / 批量 1001..1200；WS 200001..200200；每轮重新充值） |
 | 订单 | 每轮 1,000,000 单，BTC-USDT 500k + ETH-USDT 500k 交错提交 |
 | 预热 | 每轮 10,000 单，预热排空后才开始计时 |
-| 隔离 | 每轮重启应用、重置消费组 offset 到 latest、重新充值 |
+| 隔离 | 每轮重启应用、重置消费组 offset 到 latest、重新充值；WS 每轮重新 `prepare-both` 600 笔 |
+| 清场 | 每轮应用停机后 `ClearTopics me.`（9 topic / 72 分区）、`TRUNCATE` QuestDB 6 表、移走 `seq-receiver-wal` |
+| 后台噪声 | bot 与自动快照关闭（`--app.bot.enabled=false`、`--app.snapshot.schedule.enabled=false`） |
 
 **入口**
 
@@ -45,8 +47,9 @@
 ```
 
 - HTTP accepted = `202` 笔数。
-- 全链路排空 = order-command / account-order-freeze / order-freeze-result /
-  account-trade-settlement 四个消费组 lag 回到阈值内。
+- 全链路排空：批量 / WS 以 `me.seq-info` 水位稳定（order-command lag 回到阈值内）为准；
+  HTTP 以 `order-command` 组 offset 稳定 + `ord_history` 归档行数达到 1,000,000 为准
+  （余额校验在排空后立即执行，实际清算已完成）。
 - marketdata / funds-flow / order-history 三个 off-path 组单独等待排空。
 
 ## 2. 测试结果
@@ -57,99 +60,95 @@
 
 | 轮次 | 并发 | 受理 | 失败(4xx/5xx/IO) | 灌入耗时 s | 受理 TPS | 清算排空 s | 总时间 s | 端到端 TPS | p50 ms | p99 ms | 残余挂单 | 余额差 |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| HTTP c16 #1 | 16 | 1,000,000 | 0/0/0 | 90.324 | 11,071.3 | 0.000 | 90.324 | 11,071.3 | 0.80 | 7.33 | 0 | 0 |
-| HTTP c16 #2 | 16 | 1,000,000 | 0/0/0 | 85.452 | 11,702.5 | 0.000 | 85.452 | 11,702.5 | 0.86 | 6.63 | 0 | 0 |
-| HTTP c32 #1 | 32 | 1,000,000 | 0/0/0 | 88.109 | 11,349.6 | 0.000 | 88.109 | 11,349.6 | 1.75 | 13.88 | 0 | 0 |
-| HTTP c32 #2 | 32 | 1,000,000 | 0/0/0 | 85.210 | 11,735.7 | 0.000 | 85.210 | 11,735.7 | 1.79 | 11.94 | 0 | 0 |
-| socket ws200 #1 | 200 | 1,000,000 | 0（补发 8） | 21.414 | 46,698.6 | 14.386 | 35.800 | 27,932.6 | 186.6 | 2,233.4 | 10 | 0† |
-| socket ws200 #2 | 200 | 1,000,000 | 0（补发 8） | 19.908 | 50,231.0 | 14.173 | 34.081 | 29,341.5 | 180.9 | 2,430.2 | — | 0† |
+| HTTP c16 #1 | 16 | 1,000,000 | 0/0/0 | 86.594 | 11,548.1 | 1.102 | 87.696 | 11,403.0 | 0.81 | 7.54 | 0 | 0 |
+| HTTP c16 #2 | 16 | 1,000,000 | 0/0/0 | 85.470 | 11,700.0 | 0.000 | 85.470 | 11,700.0 | 0.82 | 6.87 | 0 | 0 |
+| HTTP c32 #1 | 32 | 1,000,000 | 0/0/0 | 82.061 | 12,186.1 | 0.000 | 82.061 | 12,186.1 | 1.79 | 11.88 | 0 | 0 |
+| HTTP c32 #2 | 32 | 1,000,000 | 0/0/0 | 84.247 | 11,869.9 | 0.000 | 84.247 | 11,869.9 | 1.84 | 13.27 | 0 | 0 |
+| socket ws200 #1 | 200 | 1,000,000 | 0（补发 15） | 22.928 | 43,614.3 | 7.172 | 30.100 | 33,222.3 | 207.53 | 2,214.76 | — | — |
+| socket ws200 #2 | 200 | 1,000,000 | 0（补发 10） | 20.249 | 49,385.2 | 6.947 | 27.196 | 36,770.0 | 236.67 | 1,868.72 | — | — |
 
 均值（HTTP / WebSocket 均为两轮算术平均）：
 
 | 并发 | 受理 TPS | 灌入耗时 s | 端到端 TPS | p50 ms | p99 ms |
 |---:|---:|---:|---:|---:|---:|
-| HTTP c16 | **11,386.9** | 87.888 | **11,386.9** | 0.83 | 6.98 |
-| HTTP c32 | **11,542.7** | 86.660 | **11,542.7** | 1.77 | 12.91 |
-| socket ws200 | **48,464.8** | 20.661 | **28,637.1** | 183.7 | 2,331.8 |
+| HTTP c16 | **11,624.1** | 86.032 | **11,551.5** | 0.82 | 7.21 |
+| HTTP c32 | **12,028.0** | 83.154 | **12,028.0** | 1.82 | 12.58 |
+| socket ws200 | **46,499.8** | 21.589 | **34,996.2** | 222.1 | 2,041.7 |
 
 > **socket ws200（sleeping，2 轮）**：WebSocket SBE + `AckBatch`，200 条连接对应 200 个
 > 用户，BTC-USDT 与 ETH-USDT 逐单交错 1,000,000 单。p50 / p99 为 **ingress ack 延迟**
-> （请求 → 写入 ingress Disruptor 后回 ack），不是委托端到端延迟；端到端 TPS 按客户端
-> settlement 消费组排空计（首笔提交 → 最后一批 settlement offset 变化），总时间
-> 34.081~35.800 s。本次 e2e 为客户端探针（含最多约 3 s 的连续静默检测窗口），未用
-> QuestDB 时间戳交叉校验，数值偏保守。失败列 4xx/5xx/IO 为 0；8/8 次失败 ack
-> 补发（新 requestId）全部成功，正式轮 0 ack 超时、0 丢失；两轮应用日志 0 ERROR。
-> 深对账轮（#1）`ord_history` FILLED + 挂单 = 1,010,000（含预热 10k），
-> `funds_flow` = 3×成交 + 600 充值 + 挂单冻结；两轮快照时刻 BTC / ETH / USDT 的
-> total 与充值总额一致（† 余额差 0，快照守恒口径，非轮末 available/frozen 分布对比）。
-> 残余挂单仅 #1（10）做了逐用户查询。原 2026-11-19 单轮（backoff，
-> 30,067.4 / 26,916.2）见 `TEST-REPORT-WS-SBE-MIX-1M.md`；同日 backoff 4 轮对照为
-> 43,230.7 / 29,528.8，与 sleeping 差异不显著（Mann-Whitney p=0.11 / 0.89）。
+> （请求 → 写入 ingress ring 后回 ack），不是委托端到端延迟；端到端 TPS 按客户端
+> `me.seq-info` 水位排空计（首笔提交 → 最后一批 settlement 水位稳定），总时间
+> 27.196~30.100 s。失败列 4xx/5xx/IO 为 0；明确失败 ack 15 / 10 次（ring 满 /
+> back-pressure）均用新 requestId 补发成功，两轮 0 ack 超时、0 丢失，应用日志 0 ERROR。
+> 另跑 1 轮深对账（#3，sleeping）：受理 41,113.5 TPS、端到端 32,834.6 TPS；
+> `ord_history` 1,009,992 + 挂单 8 = 1,010,000（含预热 10k），`user_trade` 1,009,992，
+> `funds_flow` 3,030,584（= 3×成交 + 600 充值 + 挂单冻结），BTC / ETH / USDT total
+> 与充值总额差值均为 0。三轮灌入 41.1k~49.4k，均 0 ackTimeout、0 ERROR。
 
-表中 HTTP 行 TPS 与 p50 / p99 均取两轮算术平均；两轮主链路排空均低于 50ms 采样分辨率，
-端到端 TPS 与受理 TPS 相同（偏乐观最多约 1%）。
+表中 HTTP 行 TPS 与 p50 / p99 均取两轮算术平均；HTTP 四轮中 3 轮主链排空低于 50ms
+采样分辨率（显示 0.000 s），端到端 TPS 与受理 TPS 相同（偏乐观最多约 1%）。
 
-- off-path 排空：HTTP c16 2.064 / 3.297 s，HTTP c32 6.723 / 4.553 s（含 order-history → QuestDB 归档）；
+- off-path 排空：HTTP c16 0.745 / 0.000 s，HTTP c32 0.000 / 0.000 s（含 order-history → QuestDB 归档；HTTP 灌入期间归档已并行追平）；
 - HTTP 四轮 `ord_history` 主轮均归档 1,000,000 行（预热 10k 另计），无异步拒单；
 - HTTP 四轮结束后 `openOrders=0`，BTC / ETH / USDT 汇总余额变化均为 0；
 - HTTP 四轮应用日志均 0 ERROR；
-- WS 两轮 `ord_history` 深对账（#1）FILLED + 挂单 = 1,010,000（含预热 10k），
-  正式轮无异步拒单；两轮应用日志均 0 ERROR；
-- WS 两轮快照三币种 total 与充值总额一致，余额差（快照守恒口径）为 0；残余挂单仅
-  #1 做了逐用户查询（10）。
+- WS 深对账（#3）挂单 8、三币种 total 守恒差 0；三轮应用日志均 0 ERROR。
 
 ### 2.2 批量下单入口压测（1M 单）
 
 应用重启、消费组 offset reset 到 latest、重新充值后执行；测试前清空
-Kafka `me.*` topic 与 QuestDB 归档表。入口 `POST /api/v1/currency/orders/kafka-test-batch`，
-客户端 c8 keep-alive × 2000 单/请求，100w 单，预热 10k；JVM `-Xms2g -Xmx2g -XX:+UseG1GC`。
+Kafka `me.*` topic、`TRUNCATE` QuestDB 归档表、移走 `seq-receiver-wal`。入口
+`POST /api/v1/currency/orders/kafka-test-batch`，客户端 c8 keep-alive × 2000 单/请求，
+100w 单，预热 10k；JVM `-Xms2g -Xmx2g -XX:+UseG1GC`；bot / 自动快照关闭。
 
 | 指标 | 数值 |
 |---|---:|
 | 受理 / 拒绝 / 失败批次 | **1,000,000 / 0 / 0** |
-| 业务批次 / HTTP 请求 / 重试事件 | 500 / 591 / 182 |
-| 503（ring 满）/ IO 断连 | 91 / 91，全部续传成功 |
-| 灌入耗时 | **5.711 s** |
-| 受理 TPS | **175,090.8** |
-| 主链路端到端耗时 / TPS | **22.521 s / 44,403.3** |
-| 全链路（含归档）耗时 / TPS | **28.737 s / 34,798.6** |
-| HTTP 批次延迟 p50 / p99 | 21.74 ms / 543.87 ms |
-| 平均每请求受理 | 1,692.0 单 |
-| 预热 10k | 受理 10,000 / 0 拒；灌入 0.256 s（39,116 TPS） |
-| 应用 ERROR | 91 条，均为 ring 满 503；无其他异常 |
+| 业务批次 / HTTP 请求 / 重试事件 | 500 / 561 / 122 |
+| 503（ring 满）/ IO 断连 | 61 / 61，全部续传成功 |
+| 灌入耗时 | **7.766 s** |
+| 受理 TPS | **128,767.9** |
+| 主链路端到端耗时 / TPS | **17.128 s / 58,383.1** |
+| 全链路（含归档）耗时 / TPS | **20.496 s / 48,789.7** |
+| HTTP 批次延迟 p50 / p99 | 17.60 ms / 669.10 ms |
+| 平均每请求受理 | 1,782.5 单 |
+| 预热 10k | 受理 10,000 / 0 拒；灌入 0.238 s（42,096 TPS） |
+| 应用 ERROR | 61 条，均为 ring 满 503；无其他异常 |
 
-> 批量入口灌入约 **17.5 万单/s**；端到端吞吐由下游批量消费决定：主链路约
-> **4.44 万单/s**，含归档约 **3.48 万单/s**。
+> 批量入口灌入约 **12.9 万单/s**；端到端吞吐由下游批量消费决定：主链路约
+> **5.84 万单/s**，含归档约 **4.88 万单/s**。入口侧 61 次 ring 满重试（全部续传成功）
+> 是当前批量入口的主要损耗。
 
 ### 2.3 各 topic 堆积与排空
 
 口径：`produced` 为正式轮 latest offset 增量（record 数）；`peakLag` 为采样到的消费组
 最大 lag（record）；`consumed` 为消费完成 record 数（同 topic 多消费组时求和）；
-`records/s` = produced / 灌入耗时；`drain@submit` 从首笔提交计时，`drain@end` 从最后
+`records/s` = produced / 灌入耗时（双消费组 topic 如 `me.match-pair-batch` 按
+consumed / 灌入耗时）；`drain@submit` 从首笔提交计时，`drain@end` 从最后
 一批 HTTP 响应计时。批量 topic 一条 record 内含多条业务数据。
 
 | 排名 | topic | 消费组 | produced | peakLag | consumed | records/s | drain@submit s | drain@end s |
 |---:|---|---|---:|---:|---:|---:|---:|---:|
-| 1 | `me.funds-batch` | admin-funds-flow | 4,350 | **1,191** | 4,350 | 762 | **28.737** | 23.025 |
-| 2 | `me.order.history-batch` | admin-order-history | 602 | 242 | 602 | 105 | **28.091** | 22.379 |
-| 3 | `me.match-pair-batch` | marketdata-trade-consumer + admin-user-trade | 358 | 66 | 716 | 125 | 22.922 | 17.211 |
-| 4 | `me.account.settlements-batch` | account-trade-settlement-consumer | 889 | 72 | 889 | 156 | 22.521 | 16.810 |
-| 5 | `me.order.freeze-results-batch` | order-freeze-result-consumer | 595 | 103 | 595 | 104 | 22.047 | 16.336 |
-| 6 | `me.account.order-freeze-commands-batch` | account-order-freeze-consumer | 586 | 87 | 586 | 103 | 21.567 | 15.856 |
-| 7 | `me.order.commands-batch` | order-command-consumer | 560 | 469 | 560 | 98 | 20.076 | 14.365 |
-| — | `me.account.offset-seq-batch` | 无消费者（审计序列） | 513 | n/a | n/a | 90 | n/a | n/a |
-| — | `me.order.offset-seq-batch` | 无消费者（审计序列） | 257 | n/a | n/a | 45 | n/a | n/a |
+| 1 | `me.funds-batch` | admin-funds-flow | 1,142 | **572** | 1,142 | 147 | **20.496** | 12.730 |
+| 2 | `me.match-pair-batch` | marketdata-trade-consumer + admin-user-trade | 567 | 63 | 1,134 | 146 | 17.405 | 9.639 |
+| 3 | `me.order.history-batch` | admin-order-history | 591 | 223 | 591 | 76 | 17.165 | 9.399 |
+| 4 | `me.order.commands-batch` | order-command-consumer | 575 | 312 | 575 | 74 | 11.876 | 4.110 |
+| — | `me.seq-info` | 无消费者（清算水位） | 1,142 | n/a | n/a | 147 | n/a | n/a |
+| — | `me.order.offset-seq-batch` | 无消费者（审计序列） | 81 | n/a | n/a | 10 | n/a | n/a |
+| — | `me.account.offset-seq-batch` | 无消费者（审计序列） | 0 | n/a | n/a | 0 | n/a | n/a |
 | — | `me.account.commands` | account-command-consumer | 0 | 0 | 0 | 0 | 0.000 | 0.000 |
 | — | `me.order.cancels-batch` | order-cancel-consumer | 0 | 0 | 0 | 0 | 0.000 | 0.000 |
 
 要点：
 
-- 主链路最后排空的是 `me.account.settlements-batch`（22.521 s）；行情 / 资金流水 /
-  委托历史三个归档 topic 继续运行到 28.7 s，比主链路多约 6.2 s。
-- `me.funds-batch` 数据量最大（约 300 万行流水），produced 4,350 条 record、
-  peakLag 1,191 条，是耗时和堆积双第一。
-- 下单入口 5.711 s 收下 100 万单（17.5 万 TPS），`me.order.commands-batch` 峰值 lag
-  469 条 record，进一步确认瓶颈在下游批量消费与归档，不在 HTTP / 校验入口。
+- 主链最后排空由 `me.seq-info` 水位决定（BatchLoadTest 主链 17.128 s）；Kafka 入口侧
+  `me.order.commands-batch` 在 11.876 s 已消费完。
+- 行情 / 资金流水 / 委托历史三个归档 topic 继续运行到 20.496 s，比主链路多约 3.4 s。
+- `me.funds-batch` 数据量最大（约 300 万行流水），produced 1,142 条 record、
+  peakLag 572 条，是耗时和堆积双第一。
+- 下单入口 7.766 s 收下 100 万单（12.9 万 TPS），`me.order.commands-batch` 峰值 lag
+  312 条 record，入口侧 61 次 ring 满重试；瓶颈在下游批量消费与归档、以及入口 ring 满。
 
 ### 2.4 正确性校验
 
@@ -160,31 +159,48 @@ Kafka `me.*` topic 与 QuestDB 归档表。入口 `POST /api/v1/currency/orders/
 | QuestDB `ord_history` 正式轮增量 | **1,000,000** |
 | QuestDB `user_trade` 正式轮增量 | **1,000,000** |
 | QuestDB `funds_flow` 正式轮增量 | **3,000,000** |
-| QuestDB `md_trade` 正式轮增量 | 3,300（设计如此：每 poll 只归档最后 50 条成交） |
-| topic end offsets | `me.account.offset-seq-batch` +513、`me.order.offset-seq-batch` +257 |
+| QuestDB `md_trade` 正式轮增量 | 4,450（设计如此：每 poll 只归档最后 50 条成交） |
+| topic end offsets | `me.account.offset-seq-batch` +0、`me.order.offset-seq-batch` +81、`me.seq-info` +1,142 |
 
 ### 2.5 入口对比
 
-- **HTTP 单笔入口仍是吞吐瓶颈**：批量入口受理约 **17.5 万 TPS**、主链路端到端约
-  **4.44 万 TPS**，远高于 HTTP 的 1.1 万级；HTTP 侧应优先优化入口 / JSON / 校验，
+- **HTTP 单笔入口仍是吞吐瓶颈**：批量入口受理约 **12.9 万 TPS**、主链路端到端约
+  **5.84 万 TPS**，远高于 HTTP 的 1.16 万级；HTTP 侧应优先优化入口 / JSON / 校验，
   而不是继续加并发；或接口模块作集群部署。
-- **WebSocket 入口**（SBE + 批量 ack，sleeping idle，2 轮均值）：受理 **48,465 TPS**、
-  主链路端到端 **28,637 TPS**，约为 HTTP c16 / HTTP c32 均值的 4.3 / 4.2 倍（端到端
-  2.5 / 2.5 倍）。灌入约为旧隔离上限（108k/s）的 45%，端到端瓶颈仍在冻结 / 撮合 /
-  结算 / 归档；同日 backoff 对照（43,231 / 29,529）与 sleeping 差异不显著。
+- **WebSocket 入口**（SBE + 批量 ack，sleeping，2 轮均值）：受理 **46,500 TPS**、
+  主链路端到端 **34,996 TPS**，约为 HTTP c16 / HTTP c32 均值的 4.0 / 3.9 倍（端到端
+  3.0 / 2.9 倍）。灌入约为旧隔离上限（108k/s）的 43%，端到端瓶颈仍在冻结 / 撮合 /
+  结算 / 归档。
+
+### 2.6 匀速 50k/s × 5min（15M 单）
+
+独立口径（不并入统一 100w 规格）：入口 `POST /api/v1/currency/orders/kafka-test-batch`，
+客户端 8 条 keep-alive 连接、2,000 单/请求，服务端逐单生成 orderId 后写入同一下单
+Disruptor；匀速 50,000 单/s 持续 5 分钟，共 15,000,000 单。压测前 Kafka fresh format、
+QuestDB 7 表 TRUNCATE、seq WAL 清空，归档开启。
+
+| 项目 | 结果 |
+|---|---:|
+| 受理 / 拒 / 503 / 丢 slot | **15,000,000 / 0 / 0 / 0** |
+| 受理 TPS | **50,004** |
+| 主链 TPS（至 account committer） | **49,958.7** |
+| 全链 TPS（至 Kafka 消费组追平） | **49,776.8** |
+| 队列最深 / Kafka 峰值 lag | account-slot-ring-1 58.6% / < 1,000 条记录 |
+| 资源 | 2.88 核 / RSS 3.24GB / 0 Full GC / 磁盘 67→44G / 0 ERROR |
+
+主链与 Kafka 下游全程跟住 50k/s，无队列打满，无拒单 / 503 / 丢 slot；
+唯一尾部是 QuestDB 归档（QWP 128MB SF cap 回压），不反压主链。
 
 ## 3. 限制
 
 - 压测客户端与服务端、Kafka、QuestDB 同机竞争 4核8G，数据不能直接外推到多机生产环境；
 - Kafka 单节点 RF=1，`acks=all` 语义与多副本不同；
-- HTTP c16 两轮在 QuestDB 重启前完成；HTTP c32 两轮在 QuestDB 重启后完成（重启前两次
-  HTTP c32 因 QWP ack 30s 超时 fatal，未计入）。横向 HTTP c16 / HTTP c32 差异含少量
-  环境状态差异；
-- socket ws200 为 2 轮（sleeping idle，2G 堆）；灌入 48.5k/s 高于下游结算 28.6k/s，
-  末笔 ack 后仍有约 14.3s 尾巴。本表两轮预热均 0 ackTimeout；同日扩展轮曾复现 1 次
-  964 条冷启动 ackTimeout（该预热耗时 61.7s），正式轮 0 ack 超时、0 丢失，与 idle
-  策略无关。同规格 8 轮（sleeping + backoff）灌入 34.5~62.0k，轮间波动远大于两策略
-  差异（Mann-Whitney p=0.11 / 0.89）；
-- 批量入口本轮为单轮结果，同构建轮间存在波动，对比时需保留该不确定性；
+- HTTP 四轮在同一环境状态（每轮清场）下完成；c32 两轮均值略高于 c16，差异含约 ±5%
+  的轮间波动；
+- socket ws200 为 2 正式轮 + 1 对账轮（sleeping idle，2G 堆）；灌入 46.5k/s 高于下游
+  结算 35.0k/s，末笔 ack 后仍有约 7.1s 尾巴。3 轮均 0 ackTimeout；明确失败 ack
+  15 / 10 / 8 全部补发成功；同规格轮间灌入 41.1k~49.4k；
+- 批量入口本轮为单轮结果；61 次 ring 满 503 全部续传成功；Kafka 仅做 `DeleteRecords`
+  （未 fresh format），对比时需保留该不确定性；
 - 订单构造为同价同量全成交，匹配成本接近最小值，复杂订单簿形态下吞吐可能不同；
 - HTTP 每轮数值存在约 ±5% 的轮间波动。

@@ -3,8 +3,10 @@
 -- 库：db_exchange（MySQL 8.0.17，utf8mb4 / utf8mb4_0900_ai_ci）
 -- 说明：
 --   1. snapshot_backup 保存每次成功快照的文件路径、校验和、seq 水位与统计信息；
---   2. snapshot_backup_offset 保存恢复所需的六条状态机输入 topic 每个分区的
---      next offset（快照切点时的消费组 committed offset）；
+--   2. snapshot_backup_offset 保存恢复所需的委托三条状态机输入 topic 每个分区的
+--      next offset（快照切点时的消费组 committed offset）；账户冻结/清算已走 Aeron，
+--      不再记录账户 Kafka offset，账户链路水位（含资金流水号 flowId）在快照 payload
+--      的 accountLinkSeqs；
 --   3. 脚本幂等，可重复执行。
 -- =====================================================================
 

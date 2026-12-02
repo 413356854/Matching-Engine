@@ -23,8 +23,8 @@ import org.slf4j.LoggerFactory;
  *       ModuleCommitPipeline)} 收集 {@link ProducerRecord}；service impl 在模块锁内发布完
  *       输出后调用 {@link #enqueue()}，由这里直接构造 {@link SendPackage} 并路由到
  *       {@link ModuleCommitPipeline#enqueue}（内部 {@code queue.put}）。</li>
- *   <li>审计 / 投影 stage：{@link #direct(KafkaProducer)} 立即写入当前 runner 的事务
- *       producer，由 runner 的 {@code commitTransaction()} 统一提交。</li>
+ *   <li>审计 / 投影 stage：{@link #direct(KafkaProducer)} 立即写入当前 runner 的幂等
+ *       producer，由 runner {@code flush} 后诊断提交输入 offset。</li>
  * </ul>
  *
  * <p>一个实例只在一个批次、一个线程内使用，不需要同步。publisher 的代码可以直接看到
@@ -51,6 +51,7 @@ public final class BatchOutput {
     private final ModuleCommitPipeline pipeline;
     private final boolean discard;
     private boolean enqueued;
+    private DurabilityGate durabilityGate;
 
     private BatchOutput(KafkaProducer<String, Object> producer,
                         String source,
@@ -84,6 +85,19 @@ public final class BatchOutput {
                 false);
     }
 
+    /**
+     * Aeron 输入模式：没有 Kafka 输入 offset，只把输出收集到本对象；
+     * service 处理完后调用 {@link #enqueue()}，由模块 committer 发布。
+     */
+    public static BatchOutput captureAeron(String source, ModuleCommitPipeline pipeline) {
+        return new BatchOutput(null,
+                Objects.requireNonNull(source, "source"),
+                Map.of(),
+                null,
+                Objects.requireNonNull(pipeline, "pipeline"),
+                false);
+    }
+
     /** 直连模式：审计 stage 立即写入 runner 的事务 producer。 */
     public static BatchOutput direct(KafkaProducer<String, Object> producer) {
         return new BatchOutput(Objects.requireNonNull(producer, "producer"),
@@ -99,6 +113,17 @@ public final class BatchOutput {
     public static BatchOutput discard(String source) {
         return new BatchOutput(null, Objects.requireNonNull(source, "source"),
                 null, null, null, true);
+    }
+
+    /**
+     * 挂载出站前的持久化 gate。
+     *
+     * <p>业务线程在模块锁内只挂 gate，不在这里等待；模块 committer 真正 send 前
+     * 通过 {@link DurabilityGateService} 查询水位并自行比较 linkSeq，避免把
+     * 序列号模块的 fsync 等待放进模块锁。
+     */
+    public void durabilityGate(DurabilityGate gate) {
+        this.durabilityGate = gate;
     }
 
     /**
@@ -118,7 +143,8 @@ public final class BatchOutput {
         if (enqueued) {
             throw new IllegalStateException("batch already enqueued: " + source);
         }
-        SendPackage pkg = new SendPackage(source, records, offsets, groupMetadata);
+        SendPackage pkg = new SendPackage(source, records, offsets, groupMetadata,
+                durabilityGate);
         try {
             pipeline.enqueue(pkg);
         } catch (InterruptedException e) {
@@ -127,6 +153,11 @@ public final class BatchOutput {
                     "interrupted while enqueueing batch: " + source, e);
         }
         enqueued = true;
+    }
+
+    /** 发送单条 Kafka 记录（序列 manifest 等非批量消息）。 */
+    public void send(String topic, String key, Object value) {
+        emit(new ProducerRecord<>(topic, key, value));
     }
 
     /** 把一组元素封装成批量消息，使用固定 key {@link #BATCH_KEY}。 */
@@ -163,6 +194,11 @@ public final class BatchOutput {
     /** 产生本批的 runner 名称，用于 fatal 日志。 */
     public String source() {
         return source;
+    }
+
+    /** 回放模式：输出全部丢弃，service 不应发送任何 Aeron / Kafka 出站。 */
+    public boolean discard() {
+        return discard;
     }
 
     /** 捕获模式下本批已经封装的记录；直连模式返回空列表。 */

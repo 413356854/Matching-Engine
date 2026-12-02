@@ -5,6 +5,7 @@ import com.lmax.disruptor.ExceptionHandler;
 import com.lmax.disruptor.RingBuffer;
 import com.lmax.disruptor.dsl.Disruptor;
 import com.lmax.disruptor.dsl.ProducerType;
+import com.me.metrics.QueueBacklogStats;
 import com.me.shared.order.OrderCommand;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +43,7 @@ public final class OrderIngressRing implements OrderIngress, SmartLifecycle {
 
     private final OrderIngressProperties properties;
     private final OrderIngressHandler handler;
+    private final QueueBacklogStats queues;
     private final Disruptor<OrderIngressEvent> disruptor;
 
     private volatile RingBuffer<OrderIngressEvent> ringBuffer;
@@ -50,9 +52,10 @@ public final class OrderIngressRing implements OrderIngress, SmartLifecycle {
     private volatile boolean running;
 
     public OrderIngressRing(OrderIngressProperties properties, OrderBatchSender sender,
-                            OrderRejectionRecorder rejectionRecorder) {
+                            OrderRejectionRecorder rejectionRecorder, QueueBacklogStats queues) {
         this.properties = properties;
         this.handler = new OrderIngressHandler(properties, sender, rejectionRecorder);
+        this.queues = queues;
         this.disruptor = new Disruptor<>(
                 OrderIngressEvent::new,
                 properties.ringSize(),
@@ -76,6 +79,7 @@ public final class OrderIngressRing implements OrderIngress, SmartLifecycle {
             return;
         }
         ringBuffer = disruptor.start();
+        queues.registerRing(QueueBacklogStats.RING_ORDER_INGRESS, ringBuffer);
         running = true;
         ticker = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "order-ingress-tick");

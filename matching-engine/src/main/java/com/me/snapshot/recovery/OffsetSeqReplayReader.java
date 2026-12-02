@@ -39,7 +39,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * 从两个 offset-seq topic 读取快照切点之后已提交的「输入记录 → 全局 seq」映射。
+ * 从委托 {@code order-offset-seq} 读取快照切点之后已提交的「输入记录 → 全局 seq」映射。
  *
  * <p>起点来自快照的 {@code replayCheckpoints}，终点是 read_committed 的 LSO。只有与
  * 事务一起提交的映射可见，因此读到的每条映射都对应一个已提交的输入批次。消息按 seq
@@ -80,21 +80,14 @@ public class OffsetSeqReplayReader {
      */
     public ReplayMappings read(SnapshotPayload payload) {
         String orderTopic = topic("order-offset-seq");
-        String accountTopic = topic("account-offset-seq");
         Set<String> orderInputs = Set.of(
                 topic("order-commands"),
-                topic("order-freeze-results"),
                 topic("order-cancels"));
-        Set<String> accountInputs = Set.of(
-                topic("account-commands"),
-                topic("account-order-freeze-commands"),
-                topic("account-settlements"));
 
         List<ReplayBatch> order = readTopic(orderTopic, OrderOffsetSeqBatch.class,
                 orderInputs, payload.orderSeq(), payload.replayCheckpoints());
-        List<ReplayBatch> account = readTopic(accountTopic, AccountOffsetSeqBatch.class,
-                accountInputs, payload.accountSeq(), payload.replayCheckpoints());
-        return new ReplayMappings(order, account);
+        // 账户不再从 Kafka offset 恢复；冻结 / 清算由 accountLinkSeqs + 序列号模块接管。
+        return new ReplayMappings(order, List.of());
     }
 
     /**

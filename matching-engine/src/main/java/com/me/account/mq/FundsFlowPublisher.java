@@ -3,61 +3,44 @@ package com.me.account.mq;
 import com.me.kafka.BatchOutput;
 import com.me.shared.event.FundsFlowBatch;
 import com.me.shared.event.FundsFlowEvent;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import org.apache.kafka.common.utils.Utils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
- * 把资金流水按 userId 分区发送到 {@code me.funds-batch}。
+ * 把账户批次产生的资金流水封装成一条 {@link FundsFlowBatch} 发往 {@code me.funds-batch}。
  *
- * <p>同一批流水先按 userId 的 murmur2 哈希落到目标分区，每个分区聚合成一条
- * {@link FundsFlowBatch} 批量消息（≤ 分区数条），而不是每个用户一条。这样：
- * <ul>
- *   <li>同一用户的流水始终落在同一分区、保持顺序；</li>
- *   <li>不同用户分布到多个分区，funds-flow 消费组可以起多个 consumer 并行归档 QuestDB；</li>
- *   <li>一个账户/结算批次最多产生「分区数」条 funds 消息，避免消息数被用户数放大。</li>
- * </ul>
+ * <p>key 使用交易对 symbol（与下单/撮合批量消息一致），按 symbol 分区：同一 symbol 的
+ * 流水落在同一分区并保持批次顺序。账户命令（充值等）没有 symbol 时，使用本批第一条
+ * 流水的 currency 作为 key。
  *
- * <p>key 使用该分区内第一条流水的 userId；Kafka 默认分区器对 key 做 murmur2，落点与这里
- * 计算的分区一致。发送发生在当前消费 runner 绑定的 Kafka 事务 producer 上；失败由
- * {@code commitTransaction()} 统一暴露，整批回滚并重投。
+ * <p>整批只产生一条消息，不再按 userId 二次拆分；记录写入当前批次的 {@link BatchOutput}，
+ * 由模块 committer 统一发送，失败进入 fatal。
  */
 @Component
 public class FundsFlowPublisher {
 
     private final String topic;
-    private final int partitions;
 
-    public FundsFlowPublisher(
-            @Value("${app.kafka.topics.funds-flow}") String topic,
-            @Value("${app.kafka.topic.partitions:8}") int partitions) {
+    public FundsFlowPublisher(@Value("${app.kafka.topics.funds-flow}") String topic) {
         this.topic = topic;
-        this.partitions = Math.max(1, partitions);
     }
 
-    /** 按 userId 目标分区聚合，每个分区一条批量消息放入本批次输出。 */
-    public void publishBatch(BatchOutput output, List<FundsFlowEvent> events) {
+    /** 整批流水封装成一条 FundsFlowBatch；key=symbol，无 symbol 时用 currency。 */
+    public void bufferFlows(BatchOutput output, String symbol, List<FundsFlowEvent> events) {
         if (events == null || events.isEmpty()) {
             return;
         }
-        Map<Integer, PartitionBatch> byPartition = new LinkedHashMap<>();
-        for (FundsFlowEvent event : events) {
-            String userKey = String.valueOf(event.userId());
-            int partition = Utils.toPositive(
-                    Utils.murmur2(userKey.getBytes(StandardCharsets.UTF_8))) % partitions;
-            byPartition.computeIfAbsent(partition,
-                    ignored -> new PartitionBatch(userKey, new ArrayList<>()))
-                    .events().add(event);
+        String key = symbol;
+        if (key == null || key.isBlank()) {
+            key = events.get(0).currency();
         }
-        byPartition.values().forEach(batch ->
-                output.sendBatchMessage(topic, batch.key(), batch.events(), FundsFlowBatch::new));
+        output.send(topic, key == null || key.isBlank() ? BatchOutput.BATCH_KEY : key,
+                new FundsFlowBatch(events));
     }
 
-    private record PartitionBatch(String key, List<FundsFlowEvent> events) {
+    /** 账户命令等没有 symbol 的路径。 */
+    public void bufferFlows(BatchOutput output, List<FundsFlowEvent> events) {
+        bufferFlows(output, null, events);
     }
 }

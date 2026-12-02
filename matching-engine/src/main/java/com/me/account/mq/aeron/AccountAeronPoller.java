@@ -1,0 +1,218 @@
+package com.me.account.mq.aeron;
+
+import com.me.account.dto.AeronFreezeCommandsBatch;
+import com.me.account.dto.AeronSettlementBatch;
+import com.me.account.service.AccountOperationService;
+import com.me.aeron.AeronCodec;
+import com.me.aeron.AeronIdleStrategies;
+import com.me.aeron.AeronMediaDriver;
+import com.me.aeron.AeronProperties;
+import com.me.kafka.BatchOutput;
+import com.me.kafka.FatalState;
+import com.me.kafka.ModuleCommitPipeline;
+import com.me.metrics.QueueBacklogStats;
+import io.aeron.FragmentAssembler;
+import io.aeron.Subscription;
+import io.aeron.logbuffer.Header;
+import java.util.concurrent.TimeUnit;
+import org.agrona.CloseHelper;
+import org.agrona.DirectBuffer;
+import org.agrona.concurrent.IdleStrategy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.SmartLifecycle;
+import org.springframework.stereotype.Component;
+
+/**
+ * 账户模块的主链账单消费者：单线程同时订阅冻结（2002）与清算（2004）两条 stream。
+ *
+ * <p>冻结与清算最终都要在 {@code accountLock} 内串行执行；原先两个独立 poller 会在这把
+ * 公平锁上互相等待（一方持锁时另一方只能停在自己的 onFragment 里），队列等待时间长且
+ * 线程切换多。合并后由同一个线程轮流 poll 两条 stream：
+ * <ul>
+ *   <li>同一条 stream 内仍按到达顺序逐条处理，linkSeq 顺序不变；</li>
+ *   <li>跨 stream 不要求全局顺序：清算只会在对应冻结已应用并回 ack 后才产生，因果已经
+ *       由委托链路保证；</li>
+ *   <li>accountLock 仍保留（充值入口、快照等也会持有），但主链内部不再有第二个竞争者。</li>
+ * </ul>
+ *
+ * <p>每次循环先 poll 冻结再 poll 清算，避免先到的清算批次把上游冻结饿死；两边每次最多
+ * 取 {@code FRAGMENT_LIMIT} 个 fragment，空闲时统一走 idle 策略。
+ *
+ * <p>phase=60：晚于 media driver（55）和模块提交管线（50），早于 Kafka 消费者（100）。
+ */
+@Component
+@ConditionalOnProperty(name = "app.kafka.enabled", havingValue = "true", matchIfMissing = true)
+public final class AccountAeronPoller implements SmartLifecycle {
+
+    private static final Logger log = LoggerFactory.getLogger(AccountAeronPoller.class);
+
+    private static final int FRAGMENT_LIMIT = 8;
+    private static final long STOP_TIMEOUT_SECONDS = 5;
+
+    private final AeronMediaDriver mediaDriver;
+    private final AeronProperties properties;
+    private final AeronCodec codec;
+    private final AccountOperationService operationService;
+    private final ModuleCommitPipeline commitPipeline;
+    private final QueueBacklogStats queues;
+    private final FatalState fatalState;
+
+    private volatile Subscription freezeSubscription;
+    private volatile Subscription settleSubscription;
+    private volatile Thread pollerThread;
+    private volatile boolean running;
+
+    public AccountAeronPoller(
+            AeronMediaDriver mediaDriver,
+            AeronProperties properties,
+            AeronCodec codec,
+            AccountOperationService operationService,
+            @Qualifier("accountCommitPipeline") ModuleCommitPipeline commitPipeline,
+            QueueBacklogStats queues,
+            FatalState fatalState) {
+        this.mediaDriver = mediaDriver;
+        this.properties = properties;
+        this.codec = codec;
+        this.operationService = operationService;
+        this.commitPipeline = commitPipeline;
+        this.queues = queues;
+        this.fatalState = fatalState;
+    }
+
+    @Override
+    public void start() {
+        if (running) {
+            return;
+        }
+        Subscription freeze = mediaDriver.aeron().addSubscription(
+                properties.channel(), properties.freezeStreamId());
+        Subscription settle = mediaDriver.aeron().addSubscription(
+                properties.channel(), properties.settleStreamId());
+        freezeSubscription = freeze;
+        settleSubscription = settle;
+        queues.registerSubscription(QueueBacklogStats.AERON_FREEZE, freeze);
+        queues.registerSubscription(QueueBacklogStats.AERON_SETTLE, settle);
+        running = true;
+        Thread thread = new Thread(this::pollLoop, "aeron-account-poller");
+        thread.setDaemon(true);
+        pollerThread = thread;
+        thread.start();
+        log.debug("account aeron poller started: channel={}, freezeStreamId={}, settleStreamId={}",
+                properties.channel(), properties.freezeStreamId(),
+                properties.settleStreamId());
+    }
+
+    private void pollLoop() {
+        Subscription freeze = freezeSubscription;
+        Subscription settle = settleSubscription;
+        FragmentAssembler freezeAssembler = new FragmentAssembler(this::onFreezeFragment);
+        FragmentAssembler settleAssembler = new FragmentAssembler(this::onSettleFragment);
+        IdleStrategy idleStrategy = AeronIdleStrategies.create(properties);
+        while (running) {
+            try {
+                int work = freeze.poll(freezeAssembler, FRAGMENT_LIMIT);
+                if (!running) {
+                    break;
+                }
+                work += settle.poll(settleAssembler, FRAGMENT_LIMIT);
+                if (fatalState.isFatal()) {
+                    // 并行 apply 的 handler 已在 fatalState 标记失败；停止继续分发。
+                    running = false;
+                    break;
+                }
+                if (work > 0) {
+                    idleStrategy.reset();
+                } else {
+                    idleStrategy.idle();
+                }
+            } catch (RuntimeException e) {
+                if (running) {
+                    log.error("account aeron poll failed", e);
+                }
+                idleStrategy.idle();
+            }
+        }
+    }
+
+    private void onFreezeFragment(DirectBuffer buffer, int offset, int length, Header header) {
+        AeronFreezeCommandsBatch batch;
+        try {
+            batch = codec.decodeFreezeBatch(buffer, offset, length);
+        } catch (RuntimeException e) {
+            log.error("failed to decode aeron freeze batch: length={}", length, e);
+            return;
+        }
+        BatchOutput output = BatchOutput.captureAeron("account-aeron-freeze", commitPipeline);
+        try {
+            operationService.executeFreezeCommands(batch, output);
+        } catch (RuntimeException e) {
+            // service 已在账户全局锁内标记 fatal；停止本 poller，避免继续处理新账单。
+            log.error("aeron freeze batch failed: linkSeq={}", batch.linkSeq(), e);
+            running = false;
+        }
+    }
+
+    private void onSettleFragment(DirectBuffer buffer, int offset, int length, Header header) {
+        AeronSettlementBatch batch;
+        try {
+            batch = codec.decodeSettlementBatch(buffer, offset, length);
+        } catch (RuntimeException e) {
+            log.error("failed to decode aeron settlement batch: length={}", length, e);
+            return;
+        }
+        BatchOutput output = BatchOutput.captureAeron(
+                "account-aeron-settlement", commitPipeline);
+        try {
+            // 串行模式在 service 内记录端到端；并行模式在批次完成/发出后记录。
+            operationService.executeSettlements(batch, output);
+        } catch (RuntimeException e) {
+            // service 已在账户全局锁内标记 fatal；停止本 poller，避免继续处理新账单。
+            log.error("aeron settlement batch failed: linkSeq={}", batch.linkSeq(), e);
+            running = false;
+        }
+    }
+
+    @Override
+    public void stop() {
+        if (!running) {
+            return;
+        }
+        running = false;
+
+        Subscription freeze = freezeSubscription;
+        Subscription settle = settleSubscription;
+        freezeSubscription = null;
+        settleSubscription = null;
+        if (freeze != null) {
+            CloseHelper.quietClose(freeze);
+        }
+        if (settle != null) {
+            CloseHelper.quietClose(settle);
+        }
+
+        Thread thread = pollerThread;
+        pollerThread = null;
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(TimeUnit.SECONDS.toMillis(STOP_TIMEOUT_SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        log.debug("account aeron poller stopped");
+    }
+
+    @Override
+    public boolean isRunning() {
+        return running;
+    }
+
+    @Override
+    public int getPhase() {
+        return 60;
+    }
+}

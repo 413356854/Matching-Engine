@@ -1,11 +1,8 @@
 package com.me.snapshot.recovery;
 
 import com.me.account.dto.FundsCommand;
-import com.me.account.dto.OrderFreezeCommandsBatch;
-import com.me.account.dto.TradeSettlementBatch;
 import com.me.kafka.KafkaClientFactory;
 import com.me.kafka.KafkaClientProperties;
-import com.me.shared.event.OrderFreezeResultBatch;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCommandBatch;
 import com.me.snapshot.SnapshotRecoveryException;
@@ -320,20 +317,11 @@ public class ReplayInputFetcher implements AutoCloseable {
         if (topic.equals(topics.get("order-commands"))) {
             return OrderCommandBatch.class;
         }
-        if (topic.equals(topics.get("order-freeze-results"))) {
-            return OrderFreezeResultBatch.class;
-        }
         if (topic.equals(topics.get("order-cancels"))) {
             return OrderCancelBatch.class;
         }
         if (topic.equals(topics.get("account-commands"))) {
             return FundsCommand.class;
-        }
-        if (topic.equals(topics.get("account-order-freeze-commands"))) {
-            return OrderFreezeCommandsBatch.class;
-        }
-        if (topic.equals(topics.get("account-settlements"))) {
-            return TradeSettlementBatch.class;
         }
         throw new SnapshotRecoveryException("unsupported replay input topic: " + topic);
     }

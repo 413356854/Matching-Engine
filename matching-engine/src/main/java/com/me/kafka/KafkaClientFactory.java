@@ -25,14 +25,11 @@ import static org.apache.kafka.clients.producer.ProducerConfig.DELIVERY_TIMEOUT_
 import static org.apache.kafka.clients.producer.ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.LINGER_MS_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.MAX_BLOCK_MS_CONFIG;
-import static org.apache.kafka.clients.producer.ProducerConfig.TRANSACTIONAL_ID_CONFIG;
-import static org.apache.kafka.clients.producer.ProducerConfig.TRANSACTION_TIMEOUT_CONFIG;
 
 /**
  * 按应用配置创建裸 {@link KafkaConsumer} / {@link KafkaProducer}。
  *
- * <p>producer 的 {@code transactional.id} = 前缀 + role + instanceId + 序号，保证同一进程内
- * 每个事务 producer 唯一；多实例部署时必须为每个实例配置不同的 {@code app.kafka.instance-id}。
+ * <p>producer 全部为幂等、非事务 producer（{@code acks=all + enable.idempotence}）；
  * consumer 的 {@code allow.auto.create.topics=false}，避免 broker 以默认 1 分区自动建 topic。
  */
 @Component
@@ -45,24 +42,10 @@ public class KafkaClientFactory {
     }
 
     /**
-     * 创建并初始化一个事务型 producer；{@code initTransactions()} 会阻塞到事务协调器可用。
-     */
-    public KafkaProducer<String, Object> createProducer(String role, int index) {
-        Properties props = producerProperties(role, index);
-        props.put(TRANSACTIONAL_ID_CONFIG,
-                properties.transactionIdPrefix() + role + "-" + properties.instanceId() + "-" + index);
-        props.put(TRANSACTION_TIMEOUT_CONFIG, properties.producer().transactionTimeoutMs());
-        KafkaProducer<String, Object> producer = new KafkaProducer<>(props,
-                new StringSerializer(), new KafkaForySerializer(KafkaFory.newFory()));
-        producer.initTransactions();
-        return producer;
-    }
-
-    /**
-     * 创建幂等、非事务 producer（REST 下单/充值使用）。
+     * 创建幂等、非事务 producer（committer / 审计 stage / REST 下单统一使用）。
      *
-     * <p>没有 {@code transactional.id}，不做 {@code initTransactions}；依靠
-     * {@code enable.idempotence=true} + {@code acks=all} 保证单 producer 会话内的重试幂等。
+     * <p>没有 {@code transactional.id}，不做 {@code initTransactions} / {@code beginTransaction}；
+     * 依靠 {@code enable.idempotence=true} + {@code acks=all} 保证单 producer 会话内的重试幂等。
      */
     public KafkaProducer<String, Object> createIdempotentProducer(String role, int index) {
         return createIdempotentProducer(role, index,
@@ -70,7 +53,7 @@ public class KafkaClientFactory {
     }
 
     /**
-     * 幂等、非事务 producer，并覆盖 linger / batch.size（REST 下单路径使用）。
+     * 幂等、非事务 producer，并覆盖 linger / batch.size（REST 下单入口与模块 committer 使用）。
      */
     public KafkaProducer<String, Object> createIdempotentProducer(
             String role, int index, long lingerMs, int batchSizeBytes) {
@@ -79,6 +62,18 @@ public class KafkaClientFactory {
         props.put(BATCH_SIZE_CONFIG, batchSizeBytes);
         return new KafkaProducer<>(props,
                 new StringSerializer(), new KafkaForySerializer(KafkaFory.newFory()));
+    }
+
+    /**
+     * 下单入口同款配置：{@code app.kafka.rest-producer-linger-ms} /
+     * {@code rest-producer-batch-size-bytes} 覆盖全局 linger / batch.size。
+     *
+     * <p>REST 下单与模块 committer 共用，由客户端按 linger 攒批；committer 不再显式
+     * {@code flush}、不等待 broker ack，异步失败只在回调里记录。
+     */
+    public KafkaProducer<String, Object> createOrderIngressProducer(String role, int index) {
+        return createIdempotentProducer(role, index,
+                properties.restProducerLingerMs(), properties.restProducerBatchSizeBytes());
     }
 
     private Properties producerProperties(String role, int index) {

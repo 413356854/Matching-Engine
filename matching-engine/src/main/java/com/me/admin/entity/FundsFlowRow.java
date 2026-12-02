@@ -8,7 +8,7 @@ import java.time.Instant;
  * QuestDB {@code funds_flow} 表的查询结果行。
  */
 public record FundsFlowRow(
-        String eventId,
+        long eventId,
         String requestId,
         long userId,
         String currency,

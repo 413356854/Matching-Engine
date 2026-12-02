@@ -4,8 +4,8 @@ import com.me.shared.event.FundsLogType;
 import java.util.List;
 
 /**
- * 双边成交结算命令，作为 {@link TradeSettlementBatch#getMsgList()} 的元素发往
- * Kafka topic {@code me.account.settlements-batch}。
+ * 双边成交/撤单解冻结算命令，作为 {@link AeronSettlementBatch#msgList()} 的元素
+ * 经 Aeron 发往账户模块。
  *
  * <p>一个成交对（taker / maker）拆成买方、卖方<b>两条命令</b>，每条只携带一个用户的资金腿：
  * <ul>

@@ -1,5 +1,7 @@
 package com.me.aeron;
 
+import io.aeron.ChannelUri;
+import io.aeron.CommonContext;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
@@ -10,14 +12,22 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * {@code aeron:ipc}。后续 WS 独立部署时，把 {@code embedded-driver} 改为 false 并在
  * 两个进程间共享 {@code dir}，或把 {@code channel} 换成 {@code aeron:udp?...}。
  *
- * @param enabled         是否启用 Aeron；false 时不启动 media driver，也不注册 /ws/trade
  * @param dir             media driver 目录；相对路径按进程工作目录解析
  * @param channel         Aeron channel；同机 IPC 为 {@code aeron:ipc}
  * @param requestStreamId WS → 币币的请求 stream
  * @param ackStreamId     币币 → WS 的 ack stream
+ * @param seqStreamId     委托模块 → 序列号模块的 WAL append stream（ORDER/FREEZE、SETTLE）
+ * @param seqAccountStreamId 账户模块 → 序列号模块的 WAL append stream（ACCOUNT/FREEZE_ACK）
+ * @param freezeStreamId  委托 → 账户的冻结账单 stream
+ * @param freezeAckStreamId 账户 → 委托的冻结回执 stream
+ * @param settleStreamId  委托 → 账户的清算账单 stream
+ * @param seqQueryStreamId 模块 → 序列号模块的水位查询 stream
+ * @param seqQueryResponseStreamId 序列号模块 → 模块的水位查询响应 stream
  * @param embeddedDriver  是否由本进程启动 media driver；false 表示连接已有 driver
  * @param dirDeleteOnStart 启动内嵌 driver 时是否清空目录；共享 driver 时必须为 false
  * @param termBufferLength term buffer 长度，必须是 2 的幂
+ * @param seqTermBufferLength 序列号 append 流（2001/2007）的 term buffer 长度；
+ *                           必须是 2 的幂，流控窗口 = term/2
  * @param maxMessageBytes 单条消息上限
  * @param idleStrategy    poll 线程空转策略：{@code sleeping}（默认）/ {@code backoff} / {@code busy}，
  *                        见 {@link AeronIdleStrategies}
@@ -26,14 +36,21 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  */
 @ConfigurationProperties(prefix = "app.aeron")
 public record AeronProperties(
-        @DefaultValue("true") boolean enabled,
         @DefaultValue("./target/aeron") String dir,
         @DefaultValue("aeron:ipc") String channel,
         @DefaultValue("1001") int requestStreamId,
         @DefaultValue("1002") int ackStreamId,
+        @DefaultValue("2001") int seqStreamId,
+        @DefaultValue("2007") int seqAccountStreamId,
+        @DefaultValue("2002") int freezeStreamId,
+        @DefaultValue("2003") int freezeAckStreamId,
+        @DefaultValue("2004") int settleStreamId,
+        @DefaultValue("2005") int seqQueryStreamId,
+        @DefaultValue("2006") int seqQueryResponseStreamId,
         @DefaultValue("true") boolean embeddedDriver,
         @DefaultValue("true") boolean dirDeleteOnStart,
         @DefaultValue("16777216") int termBufferLength,
+        @DefaultValue("67108864") int seqTermBufferLength,
         @DefaultValue("16384") int maxMessageBytes,
         @DefaultValue("sleeping") String idleStrategy,
         @DefaultValue("50000") long idleSleepNanos) {
@@ -48,20 +65,44 @@ public record AeronProperties(
         if (channel == null || channel.isBlank()) {
             throw new IllegalArgumentException("app.aeron.channel must not be blank");
         }
-        if (requestStreamId <= 0 || ackStreamId <= 0) {
+        if (requestStreamId <= 0 || ackStreamId <= 0
+                || seqStreamId <= 0 || seqAccountStreamId <= 0
+                || freezeStreamId <= 0 || freezeAckStreamId <= 0 || settleStreamId <= 0
+                || seqQueryStreamId <= 0 || seqQueryResponseStreamId <= 0) {
             throw new IllegalArgumentException(
-                    "app.aeron request/ack stream ids must be positive: request="
-                            + requestStreamId + ", ack=" + ackStreamId);
+                    "app.aeron stream ids must be positive: request=" + requestStreamId
+                            + ", ack=" + ackStreamId + ", seq=" + seqStreamId
+                            + ", seqAccount=" + seqAccountStreamId
+                            + ", freeze=" + freezeStreamId
+                            + ", freezeAck=" + freezeAckStreamId
+                            + ", settle=" + settleStreamId
+                            + ", seqQuery=" + seqQueryStreamId
+                            + ", seqQueryResponse=" + seqQueryResponseStreamId);
         }
-        if (requestStreamId == ackStreamId) {
+        if (java.util.Set.of(requestStreamId, ackStreamId, seqStreamId, seqAccountStreamId,
+                freezeStreamId, freezeAckStreamId, settleStreamId, seqQueryStreamId,
+                seqQueryResponseStreamId).size() != 9) {
             throw new IllegalArgumentException(
-                    "app.aeron request and ack stream ids must differ: " + requestStreamId);
+                    "app.aeron stream ids must differ: request=" + requestStreamId
+                            + ", ack=" + ackStreamId + ", seq=" + seqStreamId
+                            + ", seqAccount=" + seqAccountStreamId
+                            + ", freeze=" + freezeStreamId
+                            + ", freezeAck=" + freezeAckStreamId
+                            + ", settle=" + settleStreamId
+                            + ", seqQuery=" + seqQueryStreamId
+                            + ", seqQueryResponse=" + seqQueryResponseStreamId);
         }
         if (termBufferLength < MIN_TERM_BUFFER_LENGTH
                 || Integer.bitCount(termBufferLength) != 1) {
             throw new IllegalArgumentException(
                     "app.aeron.term-buffer-length must be a power of two >= "
                             + MIN_TERM_BUFFER_LENGTH + ": " + termBufferLength);
+        }
+        if (seqTermBufferLength < MIN_TERM_BUFFER_LENGTH
+                || Integer.bitCount(seqTermBufferLength) != 1) {
+            throw new IllegalArgumentException(
+                    "app.aeron.seq-term-buffer-length must be a power of two >= "
+                            + MIN_TERM_BUFFER_LENGTH + ": " + seqTermBufferLength);
         }
         if (maxMessageBytes < MIN_MAX_MESSAGE_BYTES || maxMessageBytes > termBufferLength) {
             throw new IllegalArgumentException(
@@ -72,5 +113,18 @@ public record AeronProperties(
         // 启动即失败优于 poll 线程起来后才抛：策略名写错时不应等到 /ws/trade 有流量才暴露。
         // 注意：紧凑构造器体内实例字段尚未赋值，必须用参数而不是 this。
         AeronIdleStrategies.create(idleStrategy, idleSleepNanos);
+    }
+
+    /**
+     * 序列号 append 流（order=2001 / account=2007）的 publication channel。
+     *
+     * <p>为两条流显式指定 {@code term-length}（取 {@code app.aeron.seq-term-buffer-length}，
+     * 默认 32MiB），不依赖 driver 的全局 IPC 默认值；Aeron 的可用流控窗口 = term/2，
+     * 即每条流 16MiB。subscription 用基础 {@code channel} 即可匹配。
+     */
+    public String seqAppendChannel() {
+        ChannelUri uri = ChannelUri.parse(channel);
+        uri.put(CommonContext.TERM_LENGTH_PARAM_NAME, Integer.toString(seqTermBufferLength));
+        return uri.toString();
     }
 }

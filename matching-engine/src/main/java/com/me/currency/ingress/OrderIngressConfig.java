@@ -1,5 +1,6 @@
 package com.me.currency.ingress;
 
+import com.me.metrics.QueueBacklogStats;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -17,7 +18,8 @@ public class OrderIngressConfig {
     @Bean
     public OrderIngressRing orderIngressRing(OrderIngressProperties properties,
                                              OrderBatchSender sender,
-                                             OrderRejectionRecorder rejectionRecorder) {
-        return new OrderIngressRing(properties, sender, rejectionRecorder);
+                                             OrderRejectionRecorder rejectionRecorder,
+                                             QueueBacklogStats queues) {
+        return new OrderIngressRing(properties, sender, rejectionRecorder, queues);
     }
 }

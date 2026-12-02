@@ -1,21 +1,15 @@
 package com.me.kafka;
 
 import com.me.account.dto.FundsCommand;
-import com.me.account.dto.OrderFreezeCommandsBatch;
-import com.me.account.dto.TradeSettlementBatch;
 import com.me.account.mq.AccountCommandListener;
-import com.me.account.mq.AccountFreezeCommandListener;
-import com.me.account.mq.AccountSettlementListener;
 import com.me.admin.mq.FundsFlowConsumer;
 import com.me.admin.mq.OrderHistoryConsumer;
 import com.me.admin.mq.UserTradeConsumer;
 import com.me.marketdata.mq.MarketDataListener;
 import com.me.order.mq.OrderCancelListener;
 import com.me.order.mq.OrderCommandListener;
-import com.me.order.mq.OrderFreezeResultListener;
 import com.me.shared.event.FundsFlowBatch;
 import com.me.shared.event.MatchPairBatch;
-import com.me.shared.event.OrderFreezeResultBatch;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCommandBatch;
 import com.me.shared.order.OrderHistoryBatch;
@@ -32,7 +26,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * 十条消费链路的 runner 装配：topic / group / 目标类型 / 处理函数。
+ * 七条消费链路的 runner 装配：topic / group / 目标类型 / 处理函数。
  *
  * <p>topic 与 group 名称必须与 {@code app.kafka.topics} / {@code app.kafka.groups} 保持一致
  * （loadtest 和已有消费组 offset 都依赖它们）。
@@ -40,9 +34,8 @@ import org.springframework.context.annotation.Configuration;
  * <p><b>并发</b>：{@code app.kafka.consumer.concurrency.<stage>} 决定该 stage 起几个
  * consumer（默认 1）。多个 consumer 属于同一 group，Kafka 按分区分配，因此并发上限是
  * topic 的分区数；同一 key 始终由同一个 consumer 处理，key 内的顺序不变。
- * {@code order-command}、{@code order-cancel}、{@code account-order-freeze}、
- * {@code order-freeze-result} 都按 symbol 分区，可以按分区并行；同一 symbol 仍在单分区内
- * 按序处理。
+ * {@code order-command}、{@code order-cancel} 都按 symbol 分区，可以按分区并行；
+ * 同一 symbol 仍在单分区内按序处理。
  *
  * <p><b>poll 条数</b>：逐条 topic（{@code me.account.commands}）使用全局
  * {@code max-poll-records}；批量 topic（含 {@code me.order.commands-batch}）的一条 record
@@ -51,7 +44,7 @@ import org.springframework.context.annotation.Configuration;
  *
  * <p><b>诊断</b>：{@code app.kafka.disabled-consumers} 是逗号分隔的 stage 列表，
  * 命中的 stage 不创建 runner，用于逐段压测定位吞吐拐点。stage 名称与 bean 中的
- * {@code order-command} / {@code account-order-freeze} 等一致。
+ * {@code order-command} / {@code order-cancel} 等一致。
  *
  * <p><b>失败策略</b>：{@code app.kafka.fatal-exempt-stages} 是逗号分隔的 stage 列表，
  * 默认 {@code funds-flow,order-history,user-trade}。这些 QuestDB 归档投影失败时只 abort
@@ -59,12 +52,11 @@ import org.springframework.context.annotation.Configuration;
  * 只停本 stage 的 runner。其余 stage（含 marketdata）失败仍按全局 fatal 处理。
  * 有状态 stage 不允许出现在豁免列表里，配置错误会在 runner 构造时 fail-fast。
  *
- * <p>账户的三条输入链路（account-command / account-order-freeze / account-settlement）
- * 在模块锁内完成业务并分配 seq，输出消息收集成 {@link SendPackage} 后交给
- * {@code account-committer}，由唯一 committer 线程按 FIFO 顺序统一发送并提交 offset。
- * 委托的三条输入链路（order-command / order-freeze-result / order-cancel）同理，使用
- * {@code order-committer}；批内保留各链路线程池并发。队列满时 runner 阻塞在入队，
- * 形成背压。
+ * <p>账户的 Kafka 输入（account-command）在模块锁内完成业务并分配 seq，输出消息收集成
+ * {@link SendPackage} 后交给 {@code account-committer}，由唯一 committer 线程按 FIFO
+ * 顺序统一发送；冻结 / 清算账单走 Aeron，不经过 Kafka。委托的 Kafka 输入
+ * （order-command / order-cancel）使用 {@code order-committer}。队列满时 runner 阻塞
+ * 在入队，形成背压。
  */
 @Configuration
 @ConditionalOnProperty(name = "app.kafka.enabled", havingValue = "true", matchIfMissing = true)
@@ -74,6 +66,8 @@ public class KafkaConsumerConfiguration {
     private final Set<String> fatalExemptStages;
     private final int fundsFlowMaxPollRecords;
     private final int fundsFlowFetchMaxWaitMs;
+    private final int fundsFlowCombineTargetRecords;
+    private final int fundsFlowCombineMaxWaitMs;
     private final FatalState fatalState;
     private final ModuleCommitPipeline orderCommitPipeline;
     private final ModuleCommitPipeline accountCommitPipeline;
@@ -87,6 +81,10 @@ public class KafkaConsumerConfiguration {
             int fundsFlowMaxPollRecords,
             @Value("${app.kafka.consumer.funds-flow.fetch-max-wait-ms:200}")
             int fundsFlowFetchMaxWaitMs,
+            @Value("${app.kafka.consumer.funds-flow.combine-target-records:24}")
+            int fundsFlowCombineTargetRecords,
+            @Value("${app.kafka.consumer.funds-flow.combine-max-wait-ms:1000}")
+            int fundsFlowCombineMaxWaitMs,
             FatalState fatalState,
             @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline,
             @Qualifier("accountCommitPipeline") ModuleCommitPipeline accountCommitPipeline) {
@@ -100,6 +98,8 @@ public class KafkaConsumerConfiguration {
                 .collect(Collectors.toUnmodifiableSet());
         this.fundsFlowMaxPollRecords = Math.max(1, fundsFlowMaxPollRecords);
         this.fundsFlowFetchMaxWaitMs = Math.max(0, fundsFlowFetchMaxWaitMs);
+        this.fundsFlowCombineTargetRecords = Math.max(0, fundsFlowCombineTargetRecords);
+        this.fundsFlowCombineMaxWaitMs = Math.max(0, fundsFlowCombineMaxWaitMs);
         this.fatalState = fatalState;
         this.orderCommitPipeline = orderCommitPipeline;
         this.accountCommitPipeline = accountCommitPipeline;
@@ -110,10 +110,7 @@ public class KafkaConsumerConfiguration {
             KafkaClientProperties properties,
             KafkaClientFactory clientFactory,
             AccountCommandListener accountCommandListener,
-            AccountFreezeCommandListener accountFreezeCommandListener,
-            AccountSettlementListener accountSettlementListener,
             OrderCommandListener orderCommandListener,
-            OrderFreezeResultListener orderFreezeResultListener,
             OrderCancelListener orderCancelListener,
             MarketDataListener marketDataListener,
             FundsFlowConsumer fundsFlowConsumer,
@@ -125,18 +122,6 @@ public class KafkaConsumerConfiguration {
                 "account-command", "account-commands", "account",
                 FundsCommand.class, false, accountCommandListener::onCommand));
 
-        // ORDER_FREEZE 独立链路：每个 symbol 一条批量消息，key=symbol，按分区消费；
-        // 同一 symbol 仍由单 consumer 串行。这里固定走直连 listener，不接入 account
-        // ingress ring；批次业务统一由 AccountOperationService 的全局锁串行执行。
-        all.addAll(createRunners(properties, clientFactory,
-                "account-order-freeze", "account-order-freeze-commands", "account-order-freeze",
-                OrderFreezeCommandsBatch.class, true,
-                accountFreezeCommandListener::onFreezeCommandBatch));
-
-        all.addAll(createRunners(properties, clientFactory,
-                "account-settlement", "account-settlements", "account-settlement",
-                TradeSettlementBatch.class, true, accountSettlementListener::onSettlement));
-
         // 下单入口已改为批量消息：每条 record 是一个 OrderCommandBatch（≤2000 条命令），
         // 使用 batch-max-poll-records，避免一个事务处理过多元素。批次业务由
         // OrderOperationService 全局锁串行，批内顺序执行（线程池并发收益为负，
@@ -144,12 +129,6 @@ public class KafkaConsumerConfiguration {
         all.addAll(createRunners(properties, clientFactory,
                 "order-command", "order-commands", "order",
                 OrderCommandBatch.class, true, orderCommandListener::onCommand));
-
-        // 冻结回执批次业务同样由 OrderOperationService 全局锁串行；批内顺序更新委托，
-        // 再在引擎对象锁内聚合撮合、顺序清算。
-        all.addAll(createRunners(properties, clientFactory,
-                "order-freeze-result", "order-freeze-results", "order-freeze-result",
-                OrderFreezeResultBatch.class, true, orderFreezeResultListener::onFreezeResult));
 
         // 撤单链路与下单链路一致：批量消息按 symbol 分区，同一 symbol 的撤单由单 consumer
         // 按序处理；批内撤单交给线程池并发查询 / 更新委托，批次业务同样在全局锁内串行。
@@ -194,7 +173,7 @@ public class KafkaConsumerConfiguration {
         }
         int concurrency = properties.consumer().concurrencyFor(stage);
         // funds-flow 写 QuestDB 的固定开销按批发生：拉大 poll 批次、延长 fetch 等待，
-        // 让一次 poll 带更多 record，配合归档端的 20k 分块摊薄 QWP ack 与 commit。
+        // 让一次 poll 带更多 record，配合归档端的分块摊薄 QWP ack 与 commit。
         boolean fundsFlow = "funds-flow".equals(stage);
         int maxPollRecords = fundsFlow
                 ? fundsFlowMaxPollRecords
@@ -202,6 +181,10 @@ public class KafkaConsumerConfiguration {
         int fetchMaxWaitMs = fundsFlow
                 ? fundsFlowFetchMaxWaitMs
                 : properties.consumer().fetchMaxWaitMs();
+        // funds-flow 把多个 poll 合成一个处理批次（约 13 万行）：凑出多个 12k 行分块，
+        // 在同一 QWP Sender 上多帧在途（不等服务端 ack），整批写完只 commitSync 一次。
+        int combineTargetRecords = fundsFlow ? fundsFlowCombineTargetRecords : 0;
+        int combineMaxWaitMs = fundsFlow ? fundsFlowCombineMaxWaitMs : 0;
         // QuestDB 归档等非交易投影失败不能停掉撮合链路：这些 stage 只在本地退避重试，
         // 预算耗尽后停本 stage。有状态 stage 的 commitPipeline 非空，runner 构造时会
         // 拒绝 LOCAL_RETRY，配置错误启动即失败。
@@ -210,14 +193,14 @@ public class KafkaConsumerConfiguration {
                 : KafkaConsumerRunner.FailurePolicy.GLOBAL_FATAL;
         List<KafkaConsumerRunner<T>> runners = new ArrayList<>(concurrency);
         for (int index = 0; index < concurrency; index++) {
-            // name 必须唯一：它同时进入 client.id 和 transactional.id，同名的两个事务
-            // producer 会互相 fence，导致 initTransactions / commit 失败。
+            // name 必须唯一：它进入 client.id，同 stage 的多个 runner 不能重名。
             String name = concurrency == 1 ? stage : stage + "-" + index;
             runners.add(new KafkaConsumerRunner<>(name,
                     properties.topics().get(topicKey),
                     properties.groups().get(groupKey),
                     type, processor, properties, clientFactory, fatalState,
-                    commitPipelineFor(stage), maxPollRecords, fetchMaxWaitMs, failurePolicy));
+                    commitPipelineFor(stage), maxPollRecords, fetchMaxWaitMs, failurePolicy,
+                    stage, combineTargetRecords, combineMaxWaitMs));
         }
         return runners;
     }
@@ -230,10 +213,8 @@ public class KafkaConsumerConfiguration {
      */
     private ModuleCommitPipeline commitPipelineFor(String stage) {
         return switch (stage) {
-            case "order-command", "order-freeze-result", "order-cancel" ->
-                    orderCommitPipeline;
-            case "account-command", "account-order-freeze", "account-settlement" ->
-                    accountCommitPipeline;
+            case "order-command", "order-cancel" -> orderCommitPipeline;
+            case "account-command" -> accountCommitPipeline;
             default -> null;
         };
     }

@@ -9,6 +9,8 @@ import com.me.order.dto.OrderStateSnapshot;
 import com.me.shared.order.OrderSide;
 import com.me.shared.order.OrderStatus;
 import com.me.shared.order.OrderType;
+import com.me.snapshot.dto.AccountLinkSeqSnapshot;
+import com.me.snapshot.dto.OrderLinkSeqSnapshot;
 import com.me.snapshot.dto.ReplayCheckpoint;
 import com.me.snapshot.dto.SnapshotFile;
 import com.me.snapshot.dto.SnapshotPayload;
@@ -75,6 +77,7 @@ public class SnapshotLoader {
             throw fail(path, "seq watermark is negative: accountSeq=" + payload.accountSeq()
                     + ", orderSeq=" + payload.orderSeq());
         }
+        validateLinkSeqs(payload.orderLinkSeqs(), payload.accountLinkSeqs(), path);
         if (payload.orderState() == null) {
             throw fail(path, "orderState is missing");
         }
@@ -110,6 +113,27 @@ public class SnapshotLoader {
             SnapshotInvariantValidator.validate(payload.accounts(), payload.orderState());
         } catch (IllegalStateException e) {
             throw fail(path, e.getMessage());
+        }
+    }
+
+    /** 链路序号必须齐全且非负；恢复时直接写回运行时计数器。 */
+    private static void validateLinkSeqs(OrderLinkSeqSnapshot order,
+                                         AccountLinkSeqSnapshot account, Path path) {
+        if (order == null) {
+            throw fail(path, "orderLinkSeqs is missing");
+        }
+        if (account == null) {
+            throw fail(path, "accountLinkSeqs is missing");
+        }
+        if (order.sendFreezeSeq() < 0 || order.recvFreezeAckSeq() < 0
+                || order.sendSettleSeq() < 0 || order.recvSettleAckSeq() < 0) {
+            throw fail(path, "order link seq is negative: " + order);
+        }
+        if (account.flowId() < 0 || account.recvDepositSeq() < 0
+                || account.sendDepositResultSeq() < 0
+                || account.recvFreezeSeq() < 0 || account.sendFreezeAckSeq() < 0
+                || account.recvSettleSeq() < 0 || account.sendSettleAckSeq() < 0) {
+            throw fail(path, "account link seq is negative: " + account);
         }
     }
 

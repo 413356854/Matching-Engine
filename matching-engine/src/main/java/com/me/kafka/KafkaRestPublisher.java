@@ -19,7 +19,6 @@ import org.apache.kafka.common.errors.OutOfOrderSequenceException;
 import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
@@ -40,8 +39,6 @@ public class KafkaRestPublisher {
 
     private final KafkaClientFactory clientFactory;
     private final KafkaClientProperties properties;
-    private final long restLingerMs;
-    private final int restBatchSizeBytes;
     private final BlockingQueue<KafkaProducer<String, Object>> available = new LinkedBlockingQueue<>();
     private final List<KafkaProducer<String, Object>> allProducers =
             Collections.synchronizedList(new ArrayList<>());
@@ -50,14 +47,9 @@ public class KafkaRestPublisher {
     private volatile boolean closed;
 
     public KafkaRestPublisher(KafkaClientFactory clientFactory,
-                              KafkaClientProperties properties,
-                              @Value("${app.kafka.rest-producer-linger-ms:2}") long restLingerMs,
-                              @Value("${app.kafka.rest-producer-batch-size-bytes:32768}")
-                              int restBatchSizeBytes) {
+                              KafkaClientProperties properties) {
         this.clientFactory = clientFactory;
         this.properties = properties;
-        this.restLingerMs = restLingerMs;
-        this.restBatchSizeBytes = restBatchSizeBytes;
     }
 
     /**
@@ -139,8 +131,7 @@ public class KafkaRestPublisher {
         if (liveProducers.incrementAndGet() <= poolSize) {
             int index = nextIndex.getAndIncrement();
             try {
-                producer = clientFactory.createIdempotentProducer(
-                        "rest", index, restLingerMs, restBatchSizeBytes);
+                producer = clientFactory.createOrderIngressProducer("rest", index);
             } catch (RuntimeException e) {
                 liveProducers.decrementAndGet();
                 throw e;

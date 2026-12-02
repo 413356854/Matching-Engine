@@ -10,7 +10,7 @@ import java.time.Instant;
  * {@code op} 是它对应的原子余额操作；{@code logDesc} 是中文描述。
  */
 public record FundsFlowView(
-        String eventId,
+        long eventId,
         String requestId,
         long userId,
         String currency,

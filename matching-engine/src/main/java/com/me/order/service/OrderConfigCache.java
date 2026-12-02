@@ -8,6 +8,7 @@ import jakarta.annotation.PostConstruct;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 
 /**
@@ -28,6 +29,7 @@ public class OrderConfigCache {
     private final CurrencyService currencyService;
 
     private volatile Map<String, TradingPairView> pairsBySymbol = Map.of();
+    private volatile Map<String, ParsedSymbol> parsedSymbols = Map.of();
     private volatile Map<String, CurrencyView> currenciesByCode = Map.of();
 
     public OrderConfigCache(PairService pairService, CurrencyService currencyService) {
@@ -38,9 +40,15 @@ public class OrderConfigCache {
     @PostConstruct
     public synchronized void load() {
         Map<String, TradingPairView> pairs = new HashMap<>();
+        Map<String, ParsedSymbol> parsed = new HashMap<>();
         for (TradingPairView pair : pairService.listOnlinePairs()) {
             if (pair != null && pair.symbol() != null) {
-                pairs.put(normalize(pair.symbol()), pair);
+                String symbol = normalize(pair.symbol());
+                pairs.put(symbol, pair);
+                ParsedSymbol view = ParsedSymbol.parse(symbol);
+                if (view != null) {
+                    parsed.put(symbol, view);
+                }
             }
         }
         Map<String, CurrencyView> currencies = new HashMap<>();
@@ -70,7 +78,22 @@ public class OrderConfigCache {
         }
 
         pairsBySymbol = Map.copyOf(pairs);
+        parsedSymbols = Map.copyOf(parsed);
         currenciesByCode = Map.copyOf(currencies);
+    }
+
+    /** 当前上线交易对 symbol 集合（已归一化）。 */
+    public Set<String> symbols() {
+        return pairsBySymbol.keySet();
+    }
+
+    /** 按 symbol 取启动时解析好的 base/quote；未知交易对返回 {@code null}。 */
+    public ParsedSymbol parsedSymbol(String symbol) {
+        if (symbol == null) {
+            return null;
+        }
+        ParsedSymbol parsed = parsedSymbols.get(symbol);
+        return parsed != null ? parsed : parsedSymbols.get(normalize(symbol));
     }
 
     /** 按 symbol 查询上线交易对；不存在返回 {@code null}。 */

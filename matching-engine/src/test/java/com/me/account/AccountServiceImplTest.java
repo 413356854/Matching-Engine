@@ -9,6 +9,7 @@ import com.me.account.dto.FundsCommand;
 import com.me.account.dto.TradeSettleResult;
 import com.me.account.dto.TradeSettlementCommand;
 import com.me.account.dto.TradeSettlementCommand.SettlementLeg;
+import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.impl.AccountServiceImpl;
 import com.me.shared.event.FundsLogType;
 import java.util.List;
@@ -25,7 +26,8 @@ class AccountServiceImplTest {
     private static final String USDT = "USDT";
     private static final String SYMBOL = "BTC-USDT";
 
-    private final AccountServiceImpl accounts = new AccountServiceImpl();
+    private final AccountServiceImpl accounts =
+            new AccountServiceImpl(new AccountSeqWatermarks());
 
     @Test
     void freezeThenSettleMovesFrozenQuoteToBase() {
@@ -81,6 +83,65 @@ class AccountServiceImplTest {
 
         assertTrue(result.success());
         assertBalance(USER, USDT, 100L, 0L);
+    }
+
+    @Test
+    void multiLegSettlementAccumulatesPreCheckAcrossSameAccountLegs() {
+        deposit(USER, USDT, 100L);
+
+        // 第二条腿必须看到第一条腿在 pre 上的 +50；如果每腿都从真实余额重新开始，
+        // 第二条腿会按 100-120=-20 拒绝。
+        TradeSettleResult result = accounts.settle(settlement("s1",
+                leg(USER, USDT, FundsLogType.TRADE_SETTLE_IN, 50L),
+                leg(USER, USDT, FundsLogType.FEE, 120L)));
+
+        assertTrue(result.success());
+        assertBalance(USER, USDT, 30L, 0L);
+    }
+
+    @Test
+    void rejectedMultiLegDoesNotAffectLaterSettlement() {
+        deposit(USER, USDT, 100L);
+        TradeSettleResult rejected = accounts.settle(settlement("s1",
+                leg(USER, USDT, FundsLogType.TRADE_SETTLE_IN, 10L),
+                leg(USER, USDT, FundsLogType.FEE, 200L)));
+        assertFalse(rejected.success());
+        assertBalance(USER, USDT, 100L, 0L);
+
+        // 上一条命令在 pre 上留下了 110；下一条命令必须先 resetPre 再预校验。
+        TradeSettleResult ok = accounts.settle(settlement("s2",
+                leg(USER, USDT, FundsLogType.TRADE_SETTLE_IN, 10L),
+                leg(USER, USDT, FundsLogType.FEE, 50L)));
+        assertTrue(ok.success());
+        assertBalance(USER, USDT, 60L, 0L);
+    }
+
+    @Test
+    void rejectedMultiLegDoesNotCreateAccounts() {
+        TradeSettleResult rejected = accounts.settle(settlement("s1",
+                leg(USER, USDT, FundsLogType.TRADE_SETTLE_IN, 10L),
+                leg(USER, BTC, FundsLogType.TRADE_SETTLE_OUT, 1L)));
+
+        assertFalse(rejected.success());
+        assertTrue(accounts.listBalances(USER).isEmpty());
+    }
+
+    @Test
+    void flowEventsTakeGlobalIncreasingIds() {
+        AccountApplyResult deposit = accounts.apply(new FundsCommand(
+                "dep-1", USER, USDT, FundsLogType.DEPOSIT, 100L, 0L));
+        assertTrue(deposit.success());
+        assertTrue(accounts.apply(freeze("f1", USER, USDT, 100L)).success());
+
+        TradeSettleResult settled = accounts.settle(settlement("s1",
+                leg(USER, USDT, FundsLogType.TRADE_SETTLE_OUT, 100L),
+                leg(USER, BTC, FundsLogType.TRADE_SETTLE_IN, 2L)));
+
+        assertTrue(settled.success());
+        // 充值、冻结、两条结算腿依次从同一个全局流水号序列取号。
+        assertEquals(1L, deposit.flowEvent().eventId());
+        assertEquals(3L, settled.flowEvents().get(0).eventId());
+        assertEquals(4L, settled.flowEvents().get(1).eventId());
     }
 
     @Test

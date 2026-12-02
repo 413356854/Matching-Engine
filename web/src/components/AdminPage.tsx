@@ -5,11 +5,13 @@ import { FundsFlowAdmin } from './FundsFlowAdmin';
 import { KlineAdmin } from './KlineAdmin';
 import { OrderHistoryAdmin } from './OrderHistoryAdmin';
 import { PairAdmin } from './PairAdmin';
+import { RealtimeMonitorAdmin } from './RealtimeMonitorAdmin';
 import { SnapshotAdmin } from './SnapshotAdmin';
 import { UserTradeAdmin } from './UserTradeAdmin';
 import {
   CandleIcon,
   FlowIcon,
+  MonitorIcon,
   OrderIcon,
   PairIcon,
   SnapshotIcon,
@@ -18,6 +20,7 @@ import {
 import type { ToastKind } from './ToastStack';
 
 export type AdminSection =
+  | 'monitor'
   | 'pairs'
   | 'flows'
   | 'orders'
@@ -37,6 +40,7 @@ interface AdminPageProps {
 }
 
 const SECTIONS = [
+  { id: 'monitor' as const, label: '实时监控', hint: 'queue_live', Icon: MonitorIcon },
   { id: 'pairs' as const, label: '交易对', hint: 'pair_symbol', Icon: PairIcon },
   { id: 'flows' as const, label: '流水', hint: 'funds_flow', Icon: FlowIcon },
   { id: 'orders' as const, label: '委托历史', hint: 'ord_history', Icon: OrderIcon },
@@ -87,7 +91,9 @@ export function AdminPage({
       </aside>
 
       <main className="admin-content">
-        {section === 'pairs' ? (
+        {section === 'monitor' ? (
+          <RealtimeMonitorAdmin />
+        ) : section === 'pairs' ? (
           <PairAdmin
             currencies={currencies}
             notify={notify}

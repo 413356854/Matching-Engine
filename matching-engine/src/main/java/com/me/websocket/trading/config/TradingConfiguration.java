@@ -18,7 +18,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * /ws/trade 交易端点装配；Aeron 或交易端点任一关闭时整组不创建。
+ * /ws/trade 交易端点装配；交易端点关闭时整组不创建。
  *
  * <p>WS 模块不依赖 {@code com.me.currency} / {@code com.me.order}：订单只通过 Aeron
  * 交给币币模块，ack 通过 Aeron 返回。后续拆分 WS 进程时，这一组 bean 和
@@ -26,7 +26,7 @@ import org.springframework.context.annotation.Configuration;
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(
-        name = {"app.aeron.enabled", "app.websocket.trading.enabled"},
+        name = "app.websocket.trading.enabled",
         havingValue = "true",
         matchIfMissing = true)
 public class TradingConfiguration {

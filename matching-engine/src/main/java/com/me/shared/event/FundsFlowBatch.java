@@ -6,7 +6,7 @@ import java.util.List;
  * 资金流水批量消息：账户模块处理完一个消费批次后，把该批产生的全部
  * {@link FundsFlowEvent} 封装成一条 Kafka 消息，发往 {@code me.funds-batch}。
  *
- * <p>批内顺序即账户操作顺序；admin 模块按列表顺序归档，并按 eventId 去重。
+ * <p>批内顺序即账户操作顺序；admin 模块按列表顺序归档。
  */
 public class FundsFlowBatch {
 

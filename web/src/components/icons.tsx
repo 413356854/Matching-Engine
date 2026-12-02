@@ -137,6 +137,21 @@ export function PairIcon() {
   );
 }
 
+export function MonitorIcon() {
+  return (
+    <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+      <path
+        d="M2.5 10.5h3.2l1.8-4.8 3.2 8.6 2.1-5.4 1.2 1.6h3.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function CandleIcon() {
   return (
     <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">

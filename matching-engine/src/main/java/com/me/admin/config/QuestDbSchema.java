@@ -10,7 +10,7 @@ public final class QuestDbSchema {
 
     public static final String CREATE_FUNDS_FLOW_TABLE = """
             CREATE TABLE IF NOT EXISTS funds_flow (
-                event_id STRING,
+                event_id LONG,
                 request_id STRING,
                 user_id SYMBOL INDEX CAPACITY 65536,
                 currency SYMBOL INDEX CAPACITY 1024,

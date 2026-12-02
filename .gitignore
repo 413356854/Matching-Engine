@@ -27,6 +27,15 @@ loadtest/TEST-REPORT*.md
 # 备份快照输出（app.snapshot.directory 默认 ./snapshots）
 snapshots/
 
+# 序列号服务本地运行产物
+seq/seq-server/cp.txt
+seq-data/
+seq-receiver-wal*/
+outbox-wal*/
+
+# M1 压测 CPU 采样
+loadtest/cpu-*.csv
+
 # 本地配置与密钥
 .env
 .env.*

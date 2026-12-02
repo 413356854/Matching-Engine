@@ -25,8 +25,11 @@ public class MatchPairEventPublisher {
         this.topic = topic;
     }
 
-    /** 按 symbol 分组，把撮合对批量消息直接封装进本批次的输出。 */
-    public void publishBatch(BatchOutput output, Map<String, List<MatchPairEvent>> eventsBySymbol) {
+    /**
+     * 把本批撮合成交对（行情 K 线 / 用户成交归档的输入）按 symbol 分组，追加到
+     * {@link BatchOutput}；不直接发 Kafka，由 order committer 统一发送。
+     */
+    public void bufferMatches(BatchOutput output, Map<String, List<MatchPairEvent>> eventsBySymbol) {
         eventsBySymbol.forEach((symbol, events) ->
                 output.sendBatchMessage(topic, symbol, events, MatchPairBatch::new));
     }

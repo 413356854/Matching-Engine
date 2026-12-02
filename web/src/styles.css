@@ -2836,6 +2836,958 @@ button:disabled {
 }
 
 /* ------------------------------------------------------------------ */
+/* Realtime queue monitor                                              */
+/* ------------------------------------------------------------------ */
+
+.monitor-panel {
+  overflow: hidden;
+}
+
+.monitor-summary {
+  gap: 14px;
+}
+
+.monitor-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--green);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.monitor-live-dot.paused {
+  background: var(--muted-2);
+  animation: none;
+}
+
+.monitor-live-dot.error {
+  background: var(--red);
+  animation: none;
+}
+
+.monitor-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.monitor-table-block {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  overflow: hidden;
+}
+
+.monitor-table-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.monitor-table-head h3 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.monitor-table-head span {
+  color: var(--muted-2);
+  font-size: 9.5px;
+}
+
+.monitor-flow-button {
+  margin-left: auto;
+  align-self: center;
+  height: 27px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+.monitor-flow-button svg {
+  flex: 0 0 auto;
+}
+
+/* 队列明细弹窗：订单撮合流程图 */
+
+.monitor-flow-card {
+  width: min(1280px, 100%);
+  max-height: calc(100vh - 40px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.monitor-flow-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  gap: 9px;
+}
+
+.monitor-flow-legend {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--muted-2);
+  font-size: 10px;
+}
+
+.monitor-flow-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.monitor-flow-legend-note {
+  margin-left: auto;
+}
+
+.monitor-flow-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--muted-2);
+}
+
+.monitor-flow-dot.empty {
+  background: var(--muted-2);
+}
+
+.monitor-flow-dot.active {
+  background: var(--green);
+}
+
+.monitor-flow-dot.busy {
+  background: var(--amber);
+}
+
+.monitor-flow-dot.full {
+  background: var(--red);
+}
+
+.monitor-flow-dot.offline {
+  background: #ff9aa8;
+}
+
+/* 流程图：模块化布局（委托 / 撮合 · 账户 · 序列号） */
+
+.monitor-flow-board {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.monitor-flow-board-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 208px minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+}
+
+.monitor-flow-module {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--muted-2);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.012);
+}
+
+.monitor-flow-module.tone-order {
+  border-top-color: var(--amber);
+}
+
+.monitor-flow-module.tone-account {
+  border-top-color: var(--green);
+}
+
+.monitor-flow-module.tone-seq {
+  border-top-color: var(--blue);
+}
+
+.monitor-flow-module-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  padding: 8px 10px 7px;
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 8px 8px 0 0;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.monitor-flow-module-badge {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted-2);
+  font-size: 8px;
+  line-height: 1.6;
+}
+
+.monitor-flow-module-head h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-module-head em {
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 8px;
+  font-style: normal;
+}
+
+.monitor-flow-module-head p {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--muted-2);
+  font-size: 8.5px;
+  line-height: 1.4;
+}
+
+.monitor-flow-module-body {
+  display: grid;
+  gap: 8px;
+  padding: 8px 9px 9px;
+}
+
+.monitor-flow-module-body.cols-1 {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* 顶部两个业务模块等高：单列模块把三段流程铺满，与另一侧的阶段对齐。 */
+.monitor-flow-board-top .monitor-flow-module-body {
+  flex: 1;
+}
+
+.monitor-flow-board-top .monitor-flow-module-body.cols-1 .monitor-flow-module-column {
+  justify-content: space-between;
+}
+
+.monitor-flow-module-body.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.monitor-flow-module-body.is-horizontal {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.monitor-flow-module-body.is-horizontal .monitor-flow-module-column {
+  flex: 1 1 0;
+}
+
+.monitor-flow-module-column {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.monitor-flow-column-title {
+  margin: 0;
+  padding: 0 1px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+
+.monitor-flow-column-arrow {
+  flex: 0 0 auto;
+  align-self: center;
+  color: var(--blue);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.monitor-flow-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 7px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: rgba(8, 11, 15, 0.5);
+}
+
+.monitor-flow-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.monitor-flow-section-head h5 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-section-head span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-2);
+  font-size: 7.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.monitor-flow-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.monitor-flow-step-arrow {
+  align-self: center;
+  padding: 1px 0;
+  color: var(--muted-2);
+  font-size: 8px;
+  line-height: 1;
+  user-select: none;
+}
+
+.monitor-flow-step-row {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+
+.monitor-flow-step-row > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.monitor-flow-stage-chip {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-raised);
+}
+
+.monitor-flow-stage-chip b {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-stage-chip em {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 7.5px;
+  font-style: normal;
+  white-space: nowrap;
+}
+
+.monitor-flow-port {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.monitor-flow-port.tone-order {
+  border-color: rgba(240, 185, 11, 0.4);
+}
+
+.monitor-flow-port.tone-account {
+  border-color: rgba(14, 203, 129, 0.4);
+}
+
+.monitor-flow-port.tone-seq {
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+.monitor-flow-port-arrow {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.monitor-flow-port b {
+  flex: 0 0 auto;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-port em {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-2);
+  font-size: 7.5px;
+  font-style: normal;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.monitor-flow-io {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.monitor-flow-io-dot {
+  width: 5px;
+  height: 5px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--blue);
+}
+
+.monitor-flow-io.dir-out .monitor-flow-io-dot {
+  background: var(--muted);
+}
+
+.monitor-flow-io b {
+  flex: 0 0 auto;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-io em {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 7.5px;
+  font-style: normal;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.monitor-flow-channels {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.monitor-flow-channels-title {
+  color: var(--muted-2);
+  font-size: 8px;
+  letter-spacing: 0.4px;
+  text-align: center;
+}
+
+.monitor-flow-channel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 7px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.monitor-flow-channel-route {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--muted-2);
+  font-size: 7.5px;
+  white-space: nowrap;
+}
+
+.monitor-flow-channel-route b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.monitor-flow-channel-route i {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-style: normal;
+  line-height: 1;
+}
+
+.monitor-flow-channel.to-account .monitor-flow-channel-route i {
+  color: var(--amber);
+}
+
+.monitor-flow-channel.to-order .monitor-flow-channel-route i {
+  color: var(--green);
+}
+
+.monitor-flow-board-legs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 208px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.monitor-flow-leg {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 10px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 7px;
+  background: rgba(59, 130, 246, 0.045);
+}
+
+.monitor-flow-leg.tone-order {
+  grid-column: 1;
+}
+
+.monitor-flow-leg.tone-account {
+  grid-column: 3;
+}
+
+.monitor-flow-leg-route {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 8.5px;
+}
+
+.monitor-flow-leg-route b {
+  font-weight: 600;
+}
+
+.monitor-flow-leg-route i {
+  color: var(--blue);
+  font-size: 9px;
+  font-style: normal;
+}
+
+.monitor-flow-leg-detail {
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 7.5px;
+}
+
+.monitor-flow-extra {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+
+.monitor-flow-extra-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.monitor-flow-extra-head b {
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+.monitor-flow-extra-head span {
+  color: var(--muted-2);
+  font-size: 8px;
+}
+
+.monitor-flow-extra-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 5px;
+}
+
+@media (max-width: 1024px) {
+  .monitor-flow-board-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .monitor-flow-module-body.cols-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .monitor-flow-board-legs {
+    display: none;
+  }
+
+  .monitor-flow-module-body.is-horizontal {
+    flex-direction: column;
+  }
+
+  .monitor-flow-column-arrow {
+    display: none;
+  }
+
+  .monitor-flow-channels {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    align-items: start;
+  }
+
+  .monitor-flow-channels-title {
+    grid-column: 1 / -1;
+    text-align: left;
+  }
+}
+
+.monitor-flow-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 5px 7px 6px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--muted);
+  border-radius: 7px;
+  background: var(--panel-soft);
+}
+
+.monitor-flow-queue.is-channel {
+  background: var(--panel-raised);
+}
+
+.monitor-flow-queue.state-empty,
+.monitor-flow-queue-group.state-empty {
+  border-left-color: var(--muted-2);
+}
+
+.monitor-flow-queue.state-active,
+.monitor-flow-queue-group.state-active {
+  border-left-color: var(--green);
+}
+
+.monitor-flow-queue.state-busy,
+.monitor-flow-queue-group.state-busy {
+  border-left-color: var(--amber);
+}
+
+.monitor-flow-queue.state-full,
+.monitor-flow-queue-group.state-full {
+  border-left-color: var(--red);
+  background: rgba(246, 70, 93, 0.07);
+}
+
+.monitor-flow-queue.state-offline,
+.monitor-flow-queue-group.state-offline {
+  border-left: 2px dashed var(--red);
+  background: rgba(246, 70, 93, 0.04);
+}
+
+.monitor-flow-queue.state-missing,
+.monitor-flow-queue-group.state-missing {
+  border-left: 2px dashed var(--border);
+  opacity: 0.55;
+}
+
+.monitor-flow-queue-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.monitor-flow-queue-head b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-queue-depth {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.monitor-flow-queue-depth strong {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+}
+
+.monitor-flow-queue.state-active .monitor-flow-queue-depth strong {
+  color: var(--green);
+}
+
+.monitor-flow-queue.state-busy .monitor-flow-queue-depth strong {
+  color: var(--amber);
+}
+
+.monitor-flow-queue.state-full .monitor-flow-queue-depth strong {
+  color: var(--red);
+}
+
+.monitor-flow-queue.state-offline .monitor-flow-queue-depth strong {
+  color: #ff9aa8;
+  font-size: 9.5px;
+}
+
+.monitor-flow-queue-depth span {
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 7.5px;
+}
+
+.monitor-flow-bar {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.monitor-flow-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--green);
+  transition: width 240ms ease;
+}
+
+.monitor-flow-queue.state-busy .monitor-flow-bar i,
+.monitor-flow-queue-group.state-busy .monitor-flow-bar i {
+  background: var(--amber);
+}
+
+.monitor-flow-queue.state-full .monitor-flow-bar i,
+.monitor-flow-queue-group.state-full .monitor-flow-bar i {
+  background: var(--red);
+}
+
+.monitor-flow-queue.state-empty .monitor-flow-bar i,
+.monitor-flow-queue.state-offline .monitor-flow-bar i,
+.monitor-flow-queue.state-missing .monitor-flow-bar i,
+.monitor-flow-queue-group.state-empty .monitor-flow-bar i,
+.monitor-flow-queue-group.state-offline .monitor-flow-bar i,
+.monitor-flow-queue-group.state-missing .monitor-flow-bar i {
+  background: var(--muted-2);
+}
+
+.monitor-flow-queue-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 8px;
+  white-space: nowrap;
+}
+
+.monitor-flow-queue-foot .mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.monitor-flow-queue-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 7px 6px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--muted);
+  border-radius: 7px;
+  background: var(--panel-soft);
+}
+
+.monitor-flow-queue-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.monitor-flow-queue-group-head b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.monitor-flow-queue-group-total {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.monitor-flow-queue-group-total em {
+  color: var(--muted-2);
+  font-size: 7.5px;
+  font-style: normal;
+}
+
+.monitor-flow-queue-group-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 7px;
+  white-space: nowrap;
+}
+
+.monitor-flow-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 1px;
+}
+
+.monitor-flow-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 8px;
+}
+
+.monitor-flow-queue-row .mono {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.monitor-flow-queue-row-depth {
+  flex: 0 0 auto;
+  color: var(--muted-2);
+  font-family: var(--mono);
+}
+
+/* 队列明细不单独限高滚动：表格随内容展开，由监控页整体滚动。 */
+.monitor-table-wrap {
+  max-height: none;
+  overflow: auto;
+}
+
+.monitor-table {
+  min-width: 920px;
+}
+
+/* 队列明细第一列：中文描述为主，后端注册名以小字展示。 */
+.monitor-queue-name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.35;
+}
+
+.monitor-queue-name b {
+  font-weight: 500;
+}
+
+.monitor-queue-name em {
+  color: var(--muted-2);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-style: normal;
+  letter-spacing: 0.2px;
+}
+
+.monitor-state {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted-2);
+  font-size: 9.5px;
+  line-height: 1.55;
+}
+
+.monitor-state.active {
+  border-color: var(--green-line);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.monitor-state.busy {
+  border-color: rgba(240, 185, 11, 0.3);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.monitor-state.full {
+  border-color: var(--red-line);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.monitor-state.offline {
+  border-color: var(--red-line);
+  color: #ff9aa8;
+}
+
+/* ------------------------------------------------------------------ */
 /* Animations                                                          */
 /* ------------------------------------------------------------------ */
 

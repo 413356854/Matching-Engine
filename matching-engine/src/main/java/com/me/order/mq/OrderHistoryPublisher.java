@@ -15,8 +15,8 @@ import org.springframework.stereotype.Component;
  * 每个 symbol 一条 {@link OrderHistoryBatch} 批量消息，key=symbol
  * （超过 2000 条时由 {@link BatchOutput} 拆成多条）。
  *
- * <p>发送发生在消费 runner 的 Kafka 事务内：撤单历史与撤单 offset 同事务提交/回滚；
- * 撮合产生的历史与冻结回执 offset、撮合对、结算命令同事务提交/回滚。
+ * <p>记录写入当前批次的 {@link BatchOutput}，由模块 committer 按 FIFO 统一发送；
+ * 撤单历史与撮合产生的历史都走同一条 committer 队列。
  */
 @Component
 public class OrderHistoryPublisher {
@@ -28,8 +28,11 @@ public class OrderHistoryPublisher {
         this.topic = topic;
     }
 
-    /** 按 symbol 分组，把委托历史批量消息直接封装进本批次的输出。 */
-    public void publishBatch(BatchOutput output, List<OrderHistoryEvent> events) {
+    /**
+     * 把本批进入终态的委托（撤单 / 撮合完成）按 symbol 分组，追加到
+     * {@link BatchOutput}；不直接发 Kafka，由 order committer 统一发送。
+     */
+    public void bufferHistory(BatchOutput output, List<OrderHistoryEvent> events) {
         if (events == null || events.isEmpty()) {
             return;
         }

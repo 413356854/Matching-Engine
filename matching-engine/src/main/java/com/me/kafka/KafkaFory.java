@@ -3,8 +3,6 @@ package com.me.kafka;
 import com.me.account.dto.AccountOffsetSeq;
 import com.me.account.dto.AccountOffsetSeqBatch;
 import com.me.account.dto.FundsCommand;
-import com.me.account.dto.OrderFreezeCommandsBatch;
-import com.me.account.dto.TradeSettlementBatch;
 import com.me.account.dto.TradeSettlementCommand;
 import com.me.shared.event.FundsFlowBatch;
 import com.me.shared.event.FundsFlowEvent;
@@ -12,8 +10,8 @@ import com.me.shared.event.FundsLogType;
 import com.me.shared.event.FundsOp;
 import com.me.shared.event.MatchPairBatch;
 import com.me.shared.event.MatchPairEvent;
-import com.me.shared.event.OrderFreezeResultBatch;
 import com.me.shared.event.OrderFreezeResultEvent;
+import com.me.shared.event.SeqInfoManifest;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCancelCommand;
 import com.me.shared.order.OrderCommand;
@@ -70,14 +68,11 @@ public final class KafkaFory {
         fory.register(FundsCommand.class, 110);
         fory.register(FundsLogType.class, 111);
         fory.register(FundsOp.class, 112);
-        fory.register(OrderFreezeCommandsBatch.class, 113);
 
         fory.register(OrderFreezeResultEvent.class, 120);
-        fory.register(OrderFreezeResultBatch.class, 121);
 
         fory.register(TradeSettlementCommand.class, 130);
         fory.register(TradeSettlementCommand.SettlementLeg.class, 131);
-        fory.register(TradeSettlementBatch.class, 132);
 
         fory.register(MatchPairEvent.class, 140);
         fory.register(MatchPairBatch.class, 141);
@@ -90,6 +85,8 @@ public final class KafkaFory {
 
         fory.register(OrderOffsetSeq.class, 170);
         fory.register(OrderOffsetSeqBatch.class, 171);
+
+        fory.register(SeqInfoManifest.class, 180);
         return fory;
     }
 }

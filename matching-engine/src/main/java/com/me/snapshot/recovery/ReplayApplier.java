@@ -3,15 +3,12 @@ package com.me.snapshot.recovery;
 import com.me.account.dto.AccountOffsetSeq;
 import com.me.account.dto.AccountOperationResult;
 import com.me.account.dto.FundsCommand;
-import com.me.account.dto.OrderFreezeCommandsBatch;
-import com.me.account.dto.TradeSettlementBatch;
 import com.me.account.service.AccountOperationService;
 import com.me.kafka.BatchOutput;
 import com.me.kafka.KafkaClientProperties;
 import com.me.order.dto.OrderOffsetSeq;
 import com.me.order.dto.OrderOperationResult;
 import com.me.order.service.OrderOperationService;
-import com.me.shared.event.OrderFreezeResultBatch;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCommandBatch;
 import com.me.snapshot.SnapshotRecoveryException;
@@ -88,7 +85,6 @@ public class ReplayApplier {
         }
         long records = 0;
         String commands = topic("order-commands");
-        String freezeResults = topic("order-freeze-results");
         String cancels = topic("order-cancels");
         for (ReplayBatch batch : batches) {
             long current = orderOperationService.currentSeq();
@@ -103,9 +99,6 @@ public class ReplayApplier {
             OrderOperationResult result;
             if (batch.topic().equals(commands)) {
                 result = orderOperationService.executeCommands(
-                        cast(fetched), discard);
-            } else if (batch.topic().equals(freezeResults)) {
-                result = orderOperationService.executeFreezeResults(
                         cast(fetched), discard);
             } else if (batch.topic().equals(cancels)) {
                 result = orderOperationService.executeCancels(
@@ -130,8 +123,6 @@ public class ReplayApplier {
         }
         long records = 0;
         String commands = topic("account-commands");
-        String freezeCommands = topic("account-order-freeze-commands");
-        String settlements = topic("account-settlements");
         for (ReplayBatch batch : batches) {
             long current = accountOperationService.currentSeq();
             if (batch.firstSeq() <= current) {
@@ -145,12 +136,6 @@ public class ReplayApplier {
             AccountOperationResult result;
             if (batch.topic().equals(commands)) {
                 result = accountOperationService.executeCommands(
-                        cast(fetched), discard);
-            } else if (batch.topic().equals(freezeCommands)) {
-                result = accountOperationService.executeFreezeCommands(
-                        cast(fetched), discard);
-            } else if (batch.topic().equals(settlements)) {
-                result = accountOperationService.executeSettlements(
                         cast(fetched), discard);
             } else {
                 throw new SnapshotRecoveryException(

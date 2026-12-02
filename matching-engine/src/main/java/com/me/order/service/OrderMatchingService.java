@@ -13,11 +13,11 @@ import java.util.List;
  * 同一个撮合引擎，收集被撤销的挂单。
  *
  * <p><b>冻结回执两段式</b>：{@link #matchBatch} 聚合整批已支付委托调用撮合引擎并返回
- * 成交对，{@link #clear} 对每笔委托生成撮合对与结算命令。调用方（{@code OrderFreezeResultListener}）
+ * 成交对，{@link #clear} 对每笔委托生成撮合对与结算命令。调用方（Aeron 冻结回执 poller）
  * 在引擎对象锁内完成两段，再把 {@code clear} 分发到订单更新线程池并发执行，
  * 既保证撮合输入顺序，又允许成交清算并行。
  *
- * <p><b>调用约束</b>：下单由 {@code OrderFreezeResultListener} 调用；撤单由
+ * <p><b>调用约束</b>：下单由 Aeron 冻结回执 poller 调用；撤单由
  * {@code OrderCancelListener} 调用。两个入口可能并发（不同 topic、不同 consumer），
  * 因此撮合引擎的 {@code place} / {@code cancel} 都使用引擎对象锁串行化。
  *
@@ -39,6 +39,13 @@ public interface OrderMatchingService {
      * 可在订单更新线程池中并发调用；与撤单的互斥由调用方持有的引擎对象锁临界区保证。
      */
     OrderMatchResult clear(OrderPlacedEvent order, MatchResult result);
+
+    /**
+     * 成交清算（流式）：把输出直接追加到批级收集器，避免每单新建列表和二次拷贝。
+     *
+     * @return {@code true} 表示输出了撮合结果；{@code false} 表示重复 / 撤单中，已忽略
+     */
+    boolean clearInto(OrderPlacedEvent order, MatchResult result, OrderOutputCollector collector);
 
     /**
      * 批量撤单：按批次聚合撤消单后调用撮合引擎，返回每笔撤单的移除结果与撤单标记结果。

@@ -8,8 +8,8 @@ import java.time.LocalDateTime;
 /**
  * 备份快照恢复 offset 表 {@code snapshot_backup_offset}。
  *
- * <p>每个快照记录六条状态机输入 topic 的每个分区一行，{@code next_offset} 是
- * 快照切点时的消费组 committed offset。
+ * <p>每个快照记录委托三条状态机输入 topic 的每个分区一行，{@code next_offset} 是
+ * 快照切点时的消费组 committed offset。账户不再记录 Kafka offset。
  */
 @TableName("snapshot_backup_offset")
 public class SnapshotBackupOffset {

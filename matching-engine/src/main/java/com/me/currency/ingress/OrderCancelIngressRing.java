@@ -5,6 +5,7 @@ import com.lmax.disruptor.ExceptionHandler;
 import com.lmax.disruptor.RingBuffer;
 import com.lmax.disruptor.dsl.Disruptor;
 import com.lmax.disruptor.dsl.ProducerType;
+import com.me.metrics.QueueBacklogStats;
 import com.me.shared.order.OrderCancelCommand;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +43,7 @@ public final class OrderCancelIngressRing implements OrderCancelIngress, SmartLi
 
     private final OrderCancelIngressProperties properties;
     private final OrderCancelIngressHandler handler;
+    private final QueueBacklogStats queues;
     private final Disruptor<OrderCancelIngressEvent> disruptor;
 
     private volatile RingBuffer<OrderCancelIngressEvent> ringBuffer;
@@ -50,9 +52,10 @@ public final class OrderCancelIngressRing implements OrderCancelIngress, SmartLi
     private volatile boolean running;
 
     public OrderCancelIngressRing(OrderCancelIngressProperties properties,
-                                  OrderCancelBatchSender sender) {
+                                  OrderCancelBatchSender sender, QueueBacklogStats queues) {
         this.properties = properties;
         this.handler = new OrderCancelIngressHandler(properties, sender);
+        this.queues = queues;
         this.disruptor = new Disruptor<>(
                 OrderCancelIngressEvent::new,
                 properties.ringSize(),
@@ -76,6 +79,7 @@ public final class OrderCancelIngressRing implements OrderCancelIngress, SmartLi
             return;
         }
         ringBuffer = disruptor.start();
+        queues.registerRing(QueueBacklogStats.RING_ORDER_CANCEL_INGRESS, ringBuffer);
         running = true;
         ticker = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "order-cancel-ingress-tick");

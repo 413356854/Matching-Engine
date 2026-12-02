@@ -1,8 +1,10 @@
 package com.me.snapshot;
 
+import com.me.account.apply.AccountApplyPipeline;
 import com.me.account.service.AccountBatchLock;
 import com.me.account.service.AccountEntryLock;
 import com.me.account.service.AccountOperationService;
+import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.AccountService;
 import com.me.account.vo.AccountView;
 import com.me.kafka.FatalState;
@@ -10,11 +12,15 @@ import com.me.kafka.KafkaClientProperties;
 import com.me.kafka.ModuleCommitPipeline;
 import com.me.matching.service.MatchingEngine;
 import com.me.matching.vo.OrderBookSnapshot;
+import com.me.metrics.QueueBacklogStats;
 import com.me.order.dto.OrderStateSnapshot;
-import com.me.order.service.OrderBatchLock;
+import com.me.order.service.OrderSymbolLocks;
 import com.me.order.service.OrderEntryLocks;
 import com.me.order.service.OrderOperationService;
+import com.me.order.service.OrderSeqWatermarks;
 import com.me.order.service.OrderService;
+import com.me.snapshot.dto.AccountLinkSeqSnapshot;
+import com.me.snapshot.dto.OrderLinkSeqSnapshot;
 import com.me.snapshot.dto.ReplayCheckpoint;
 import com.me.snapshot.dto.SnapshotBackupDetail;
 import com.me.snapshot.dto.SnapshotBackupRecord;
@@ -25,19 +31,14 @@ import com.me.snapshot.dto.TopicPartitionOffset;
 import com.me.snapshot.entity.SnapshotBackup;
 import com.me.snapshot.entity.SnapshotBackupOffset;
 import com.me.snapshot.recovery.RecoveryState;
-import jakarta.annotation.PreDestroy;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -48,10 +49,6 @@ import org.apache.kafka.clients.admin.ListOffsetsOptions;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.admin.TopicDescription;
-import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.ConsumerRecords;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.KafkaFuture;
@@ -65,7 +62,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 /**
- * 备份快照：入口锁 + committer flush + 内部 topic 排空 + 模块锁内复制 + 原子写文件。
+ * 备份快照：入口锁 + committer flush + Aeron 链路水位排空 + 模块锁内复制 + 原子写文件。
  *
  * <p><b>为什么需要入口锁</b>：快照要的是一个「不再有新外部输入、内部级联已排空」的
  * 静止点。下单 / 撤单 / 充值三个入口 consumer 在进入模块批次锁之前先拿入口锁；
@@ -76,25 +73,22 @@ import org.springframework.stereotype.Service;
  * 输出包可能还在队列里。快照必须调用 {@link ModuleCommitPipeline#flush(long)} 等到
  * 已入队的包全部提交，否则会把「内存已改、Kafka 未提交」的状态写进快照。
  *
- * <p><b>排空判据</b>：三个内部 topic
- * ({@code me.account.order-freeze-commands-batch}、{@code me.order.freeze-results-batch}、
- * {@code me.account.settlements-batch}) 的所有分区都满足
- * {@code 消费组 committed offset >= read_committed end offset}。内部 topic 会互相
- * 级联产出，所以必须循环检查到同时满足；最后在账户 / 委托模块锁内再 flush + 复检
- * 一次，得到真正静止的切点。
+ * <p><b>排空判据</b>：冻结 / 清算 / 冻结回执全部走 Aeron，快照等到三组链路水位
+ * 全部追平（发送 ≤ 对端接收）才取切点。委托侧快照<b>只冻结 insert 锁</b>挡住新委托，
+ * update 路径（freeze-ack / 撤单）不冻结：改为监控同一链路两端序号相等
+ * （{@code order.sendFreezeSeq == account.recvFreezeSeq}、
+ * {@code account.sendFreezeAckSeq == order.recvFreezeAckSeq}）且下游队列
+ * （8 个 ack ring、order-committer、settle-sender）为空，此时 update 也已静止。
+ * 最后在账户锁 + insert 锁内再 flush + 复检一次，得到真正静止的切点。
  *
- * <p><b>事务 marker</b>：内部 topic 由事务型 producer 写入，数据记录后面跟着 commit
- * marker。read_committed 消费者会跳过 marker，所以 committed offset 可能比 LSO 少 1。
- * 排空检查在 {@code committed < end} 时用探针 consumer 从 committed 位置读一次，确认
- * gap 里只有 marker / aborted 记录、没有未消费的数据记录，才判定排空。
+ * <p><b>复制</b>：在 accountLock、全部 symbol insert 锁（以及引擎对象锁）内复制账户、
+ * 委托、订单簿和 seq 水位。复制结果全部是不可变副本，释放锁后再做校验、序列化和落盘，
+ * 避免长时间阻塞消费。
  *
- * <p><b>复制</b>：在 accountLock、orderLock（以及引擎对象锁）内复制账户、委托、订单簿
- * 和 seq 水位。复制结果全部是不可变副本，释放锁后再做校验、序列化和落盘，避免长时间
- * 阻塞消费。
- *
- * <p><b>恢复不在本阶段实现</b>：快照文件已经记录六条状态机输入 topic 的 next offset、
- * 两个 offset-seq topic 在切点的端位点、accountSeq / orderSeq 水位、
- * tradeSettlementIdGenerator 和各订单簿 nextTradeId，供后续加载 / 重放使用。
+ * <p><b>恢复不在本阶段实现</b>：快照文件已经记录委托两条 Kafka 状态机输入 topic 的
+ * next offset、order-offset-seq 在切点的端位点、accountSeq / orderSeq 与全部链路序号
+ * 水位、tradeSettlementIdGenerator 和各订单簿 nextTradeId，供后续加载 / 重放使用。
+ * 账户不再记录 Kafka offset，恢复依赖 accountLinkSeqs 与序列号模块。
  *
  * <p><b>单实例前提</b>：入口锁、模块锁、账户 / 委托 / 订单簿状态都是 JVM 内的；只有
  * 单个实例拥有全部输入分区时，快照才是全局一致的状态。多实例部署需要另行设计分区
@@ -114,12 +108,17 @@ public class SnapshotService {
     private final OrderEntryLocks orderEntryLocks;
     private final AccountEntryLock accountEntryLock;
     private final AccountBatchLock accountBatchLock;
-    private final OrderBatchLock orderBatchLock;
+    private final AccountApplyPipeline accountApplyPipeline;
+    private final OrderSymbolLocks orderSymbolLocks;
+    /** 下游队列深度：快照用 ack ring / order-committer / settle-sender 判定 update 静止。 */
+    private final QueueBacklogStats queueBacklog;
     private final AccountService accountService;
     private final OrderService orderService;
     private final MatchingEngine matchingEngine;
     private final AccountOperationService accountOperationService;
     private final OrderOperationService orderOperationService;
+    private final OrderSeqWatermarks orderSeqWatermarks;
+    private final AccountSeqWatermarks accountSeqWatermarks;
     private final FatalState fatalState;
     private final SnapshotProperties properties;
     private final SnapshotWriter writer;
@@ -129,10 +128,7 @@ public class SnapshotService {
     /** 同一进程内只允许一个快照；不同快照共享静态状态，并发执行没有意义。 */
     private final ReentrantLock snapshotLock = new ReentrantLock(true);
 
-    /** 内部级联 topic；快照必须等它们全部分区排空。 */
-    private final List<Target> internalTargets;
-
-    /** 状态机全部输入 topic；快照为每个分区记录恢复起点。 */
+    /** 状态机全部 Kafka 输入 topic；快照为每个分区记录恢复起点。 */
     private final List<Target> inputTargets;
 
     /**
@@ -144,12 +140,6 @@ public class SnapshotService {
     /** topic → 分区号列表；topic 分区数在运行期不变，首次查询后缓存。 */
     private final Map<String, List<Integer>> partitionCache = new ConcurrentHashMap<>();
 
-    /**
-     * 排空探针：只在 {@code committed < end} 时使用，从 committed 位置读一次，
-     * 区分「只剩事务 marker」和「还有未消费的数据记录」。懒创建、单快照线程使用。
-     */
-    private volatile KafkaConsumer<byte[], byte[]> drainProbe;
-
     public SnapshotService(
             KafkaClientProperties kafkaProperties,
             AdminClient adminClient,
@@ -158,12 +148,16 @@ public class SnapshotService {
             OrderEntryLocks orderEntryLocks,
             AccountEntryLock accountEntryLock,
             AccountBatchLock accountBatchLock,
-            OrderBatchLock orderBatchLock,
+            AccountApplyPipeline accountApplyPipeline,
+            OrderSymbolLocks orderSymbolLocks,
+            QueueBacklogStats queueBacklog,
             AccountService accountService,
             OrderService orderService,
             MatchingEngine matchingEngine,
             AccountOperationService accountOperationService,
             OrderOperationService orderOperationService,
+            OrderSeqWatermarks orderSeqWatermarks,
+            AccountSeqWatermarks accountSeqWatermarks,
             FatalState fatalState,
             SnapshotProperties properties,
             SnapshotWriter writer,
@@ -176,32 +170,27 @@ public class SnapshotService {
         this.orderEntryLocks = orderEntryLocks;
         this.accountEntryLock = accountEntryLock;
         this.accountBatchLock = accountBatchLock;
-        this.orderBatchLock = orderBatchLock;
+        this.accountApplyPipeline = accountApplyPipeline;
+        this.orderSymbolLocks = orderSymbolLocks;
+        this.queueBacklog = queueBacklog;
         this.accountService = accountService;
         this.orderService = orderService;
         this.matchingEngine = matchingEngine;
         this.accountOperationService = accountOperationService;
         this.orderOperationService = orderOperationService;
+        this.orderSeqWatermarks = orderSeqWatermarks;
+        this.accountSeqWatermarks = accountSeqWatermarks;
         this.fatalState = fatalState;
         this.properties = properties;
         this.writer = writer;
         this.backupStore = backupStore;
         this.recoveryState = recoveryState;
 
-        this.internalTargets = List.of(
-                target("account-order-freeze-commands", "account-order-freeze"),
-                target("order-freeze-results", "order-freeze-result"),
-                target("account-settlements", "account-settlement"));
+        // 冻结 / 清算 / 冻结回执全部走 Aeron，Kafka 只剩下单、撤单两条委托入口。
         this.inputTargets = List.of(
                 target("order-commands", "order"),
-                target("order-cancels", "order-cancel"),
-                target("order-freeze-results", "order-freeze-result"),
-                target("account-commands", "account"),
-                target("account-order-freeze-commands", "account-order-freeze"),
-                target("account-settlements", "account-settlement"));
-        this.replayCheckpointTopics = List.of(
-                topic("account-offset-seq"),
-                topic("order-offset-seq"));
+                target("order-cancels", "order-cancel"));
+        this.replayCheckpointTopics = List.of(topic("order-offset-seq"));
     }
 
     /**
@@ -229,10 +218,11 @@ public class SnapshotService {
             }
 
             long startNanos = System.nanoTime();
-            List<ReentrantLock> entryLocks = List.of(
-                    orderEntryLocks.placementLock(),
-                    orderEntryLocks.cancelLock(),
-                    accountEntryLock.reentrantLock());
+            // 快照必须冻结全部下单分区：按 0..N-1 依次取分区入口锁，
+            // 再取撤单 / 账户入口锁；顺序与下单 consumer 的分区升序一致。
+            List<ReentrantLock> entryLocks = new ArrayList<>(orderEntryLocks.placementLocks());
+            entryLocks.add(orderEntryLocks.cancelLock());
+            entryLocks.add(accountEntryLock.reentrantLock());
             acquireEntryLocks(entryLocks);
 
             SnapshotPayload payload;
@@ -345,31 +335,49 @@ public class SnapshotService {
             }
 
             flushPipelines(deadline);
-            if (internalTopicsDrained(deadline)) {
+            if (linksDrained() && orderUpdateDrained()) {
                 ReentrantLock accountLock = accountBatchLock.reentrantLock();
-                ReentrantLock orderLock = orderBatchLock.reentrantLock();
+                // 只冻结 insert 维度：新委托被挡住；update 由 orderUpdateDrained() 监控。
+                List<ReentrantLock> orderLocks = orderSymbolLocks.insertLocks();
                 boolean accountAcquired = false;
-                boolean orderAcquired = false;
+                List<ReentrantLock> orderAcquired = new ArrayList<>(orderLocks.size());
                 try {
                     long moduleTimeout = Math.min(properties.moduleLockTimeoutMs(),
                             remainingMillis(deadline));
                     accountAcquired = tryLock(accountLock, moduleTimeout, "account module");
                     if (accountAcquired) {
-                        moduleTimeout = Math.min(properties.moduleLockTimeoutMs(),
-                                remainingMillis(deadline));
-                        orderAcquired = tryLock(orderLock, moduleTimeout, "order module");
-                        if (orderAcquired) {
+                        // 并行 apply：accountLock 只挡住新的分发/充值；已分发的批次还要等
+                        // 8 个 slot handler 完成（含聚合/发出）。必须在取 order symbol 锁
+                        // 之前等待：否则 ack 链无法消费会造成 2003 背压，in-flight 永远不空。
+                        boolean pipelineDrained = accountApplyPipeline == null
+                                || !accountApplyPipeline.enabled()
+                                || accountApplyPipeline.awaitInFlightEmpty(
+                                        remainingMillis(deadline));
+                        // 按 symbol 升序冻结全部 insert 锁；update 路径不冻结，靠
+                        // orderUpdateDrained() 的下游队列 + 链路序号判据保证静止。
+                        boolean allOrderLocks = pipelineDrained;
+                        for (ReentrantLock orderLock : orderLocks) {
+                            if (!allOrderLocks) {
+                                break;
+                            }
+                            moduleTimeout = Math.min(properties.moduleLockTimeoutMs(),
+                                    remainingMillis(deadline));
+                            if (!tryLock(orderLock, moduleTimeout, "order symbol")) {
+                                allOrderLocks = false;
+                                break;
+                            }
+                            orderAcquired.add(orderLock);
+                        }
+                        if (allOrderLocks) {
                             // 两个模块都停下来后再 flush 一次：合并事务期间可能还有包在途。
                             flushPipelines(deadline);
-                            if (internalTopicsDrained(deadline)) {
+                            if (linksDrained() && orderUpdateDrained()) {
                                 return capture(deadline);
                             }
                         }
                     }
                 } finally {
-                    if (orderAcquired) {
-                        orderLock.unlock();
-                    }
+                    releaseLocks(orderAcquired);
                     if (accountAcquired) {
                         accountLock.unlock();
                     }
@@ -399,116 +407,56 @@ public class SnapshotService {
         }
     }
 
-    private boolean internalTopicsDrained(long deadline) {
-        Map<TopicPartition, Long> ends = endOffsets(deadline);
-        Map<TopicPartition, Long> lagging = new LinkedHashMap<>();
-        for (Target target : internalTargets) {
-            Map<TopicPartition, OffsetAndMetadata> committed =
-                    committedOffsets(target.group(), deadline);
-            for (int partition : partitionsOf(target.topic(), deadline)) {
-                TopicPartition topicPartition = new TopicPartition(target.topic(), partition);
-                long end = ends.getOrDefault(topicPartition, 0L);
-                long next = committedOffset(committed, topicPartition);
-                if (next < end) {
-                    lagging.put(topicPartition, next);
-                }
-            }
-        }
-        if (lagging.isEmpty()) {
-            return true;
-        }
-        return noDataRecordsInGap(lagging, ends, deadline);
+    /**
+     * Aeron 链路静止判据：每条链路的发送水位必须已被对端接收水位覆盖。
+     *
+     * <p>冻结：order.sendFreezeSeq ≤ account.recvFreezeSeq；
+     * 回执：account.sendFreezeAckSeq ≤ order.recvFreezeAckSeq；
+     * 清算：order.sendSettleSeq ≤ account.recvSettleSeq。
+     * 任一不满足说明还有账单在 Aeron 在途或未被对端应用，快照继续等待。
+     */
+    private boolean linksDrained() {
+        return orderSeqWatermarks.sendFreezeSeq() <= accountSeqWatermarks.recvFreezeSeq()
+                && accountSeqWatermarks.sendFreezeAckSeq()
+                        <= orderSeqWatermarks.recvFreezeAckSeq()
+                && orderSeqWatermarks.sendSettleSeq() <= accountSeqWatermarks.recvSettleSeq();
     }
 
     /**
-     * 用 read_committed 探针从 committed offset 开始读：如果只读到事务 marker
-     * （consumer 会跳过，poll 返回空且 position 推进到 LSO），说明 gap 里没有数据记录；
-     * 如果读到任何数据记录，说明还没排空。
+     * 委托侧 update 路径静止判据（快照不冻结 update 锁，改为监控）：
+     * <ol>
+     *   <li><b>两个 linkSeq 相等</b>：同一链路的两端计数相等——
+     *       {@code order.sendFreezeSeq == account.recvFreezeSeq}（冻结命令全部送达账户）且
+     *       {@code account.sendFreezeAckSeq == order.recvFreezeAckSeq}（回执全部收到并应用）。
+     *       注意 sendFreezeSeq 与 recvFreezeAckSeq 是不同序列，不能互相比较；</li>
+     *   <li><b>下游队列为空</b>：8 个 {@code order-ack-ring-*}、{@code order-committer}
+     *       与 {@code settle-sender} 深度都为 0，没有已派发未处理或待发送的输出。</li>
+     * </ol>
+     *
+     * <p>此时下单已被入口锁 + insert 锁挡住、撤单被撤单入口锁挡住，freeze-ack 也已
+     * 全部应用，委托状态（orders / 订单簿 / tradeSettlementIdGenerator）不再变化。
+     *
+     * <p>队列监控依赖 {@code app.metrics.queues.enabled}；关闭指标时只保留
+     * linkSeq 判据。
      */
-    private boolean noDataRecordsInGap(Map<TopicPartition, Long> lagging,
-                                       Map<TopicPartition, Long> ends,
-                                       long deadline) {
-        KafkaConsumer<byte[], byte[]> probe = drainProbe();
-        probe.assign(lagging.keySet());
-        for (Map.Entry<TopicPartition, Long> entry : lagging.entrySet()) {
-            probe.seek(entry.getKey(), entry.getValue());
+    private boolean orderUpdateDrained() {
+        if (orderSeqWatermarks.sendFreezeSeq() != accountSeqWatermarks.recvFreezeSeq()
+                || accountSeqWatermarks.sendFreezeAckSeq()
+                        != orderSeqWatermarks.recvFreezeAckSeq()) {
+            return false;
         }
-
-        long probeDeadline = System.nanoTime()
-                + TimeUnit.MILLISECONDS.toNanos(Math.min(500L, remainingMillis(deadline)));
-        while (true) {
-            long remainingPollNanos = probeDeadline - System.nanoTime();
-            if (remainingPollNanos <= 0) {
-                // 探针窗口内没确认读完：按未排空处理，让外层循环重试。
+        for (QueueBacklogStats.QueueBacklogView queue : queueBacklog.view()) {
+            if (queue.depth() > 0L && isOrderUpdateQueue(queue.name())) {
                 return false;
             }
-            long pollMillis = Math.max(1L,
-                    Math.min(100L, TimeUnit.NANOSECONDS.toMillis(remainingPollNanos)));
-            ConsumerRecords<byte[], byte[]> records = probe.poll(Duration.ofMillis(pollMillis));
-            if (!records.isEmpty()) {
-                ConsumerRecord<byte[], byte[]> first = records.iterator().next();
-                log.debug("snapshot drain found unconsumed data record: "
-                                + "topic={}, partition={}, offset={}",
-                        first.topic(), first.partition(), first.offset());
-                return false;
-            }
-            boolean allAdvanced = true;
-            for (TopicPartition topicPartition : lagging.keySet()) {
-                if (probe.position(topicPartition)
-                        < ends.getOrDefault(topicPartition, 0L)) {
-                    allAdvanced = false;
-                    break;
-                }
-            }
-            if (allAdvanced) {
-                return true;
-            }
         }
+        return true;
     }
 
-    private KafkaConsumer<byte[], byte[]> drainProbe() {
-        KafkaConsumer<byte[], byte[]> probe = drainProbe;
-        if (probe != null) {
-            return probe;
-        }
-        synchronized (this) {
-            if (drainProbe == null) {
-                drainProbe = createDrainProbe();
-            }
-            return drainProbe;
-        }
-    }
-
-    private KafkaConsumer<byte[], byte[]> createDrainProbe() {
-        Properties props = new Properties();
-        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaProperties.bootstrapServers());
-        props.put(ConsumerConfig.CLIENT_ID_CONFIG,
-                "snapshot-drain-probe-" + kafkaProperties.instanceId());
-        props.put(ConsumerConfig.GROUP_ID_CONFIG,
-                "snapshot-drain-probe-" + UUID.randomUUID());
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
-        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG,
-                kafkaProperties.consumer().isolationLevel());
-        props.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
-        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, 10);
-        props.put(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, 50);
-        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
-        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
-        return new KafkaConsumer<>(props);
-    }
-
-    @PreDestroy
-    public void closeDrainProbe() {
-        KafkaConsumer<byte[], byte[]> probe = drainProbe;
-        drainProbe = null;
-        if (probe != null) {
-            try {
-                probe.close(Duration.ofSeconds(5));
-            } catch (RuntimeException e) {
-                log.warn("failed to close snapshot drain probe", e);
-            }
-        }
+    private static boolean isOrderUpdateQueue(String name) {
+        return name.startsWith(QueueBacklogStats.RING_ORDER_ACK_PREFIX)
+                || QueueBacklogStats.FIFO_ORDER_COMMIT.equals(name)
+                || QueueBacklogStats.FIFO_SETTLE_SENDER.equals(name);
     }
 
     // ------------------------------------------------------------------
@@ -521,6 +469,19 @@ public class SnapshotService {
         List<OrderBookSnapshot> books = matchingEngine.snapshot();
         long accountSeq = accountOperationService.currentSeq();
         long orderSeq = orderOperationService.currentSeq();
+        OrderLinkSeqSnapshot orderLinkSeqs = new OrderLinkSeqSnapshot(
+                orderSeqWatermarks.sendFreezeSeq(),
+                orderSeqWatermarks.recvFreezeAckSeq(),
+                orderSeqWatermarks.sendSettleSeq(),
+                orderSeqWatermarks.recvSettleAckSeq());
+        AccountLinkSeqSnapshot accountLinkSeqs = new AccountLinkSeqSnapshot(
+                accountSeqWatermarks.flowId(),
+                accountSeqWatermarks.recvDepositSeq(),
+                accountSeqWatermarks.sendDepositResultSeq(),
+                accountSeqWatermarks.recvFreezeSeq(),
+                accountSeqWatermarks.sendFreezeAckSeq(),
+                accountSeqWatermarks.recvSettleSeq(),
+                accountSeqWatermarks.sendSettleAckSeq());
         List<TopicPartitionOffset> inputOffsets = readInputOffsets(deadline);
         List<ReplayCheckpoint> replayCheckpoints = readReplayCheckpoints(deadline);
         return new SnapshotPayload(
@@ -531,6 +492,8 @@ public class SnapshotService {
                 orderState,
                 accounts,
                 books,
+                orderLinkSeqs,
+                accountLinkSeqs,
                 inputOffsets,
                 replayCheckpoints);
     }
@@ -554,7 +517,7 @@ public class SnapshotService {
     }
 
     /**
-     * 读取两个 offset-seq topic 在快照切点的 end offset。
+     * 读取 order-offset-seq 在快照切点的 end offset。
      *
      * <p>调用方已经 flush 两个 committer 并持有账户 / 委托模块锁，不会再有新的
      * offset-seq 记录提交；使用 {@code read_committed} 的 latest 位点，排除尚未提交的
@@ -593,10 +556,6 @@ public class SnapshotService {
     // ------------------------------------------------------------------
     // Kafka 元数据
     // ------------------------------------------------------------------
-
-    private Map<TopicPartition, Long> endOffsets(long deadline) {
-        return endOffsets(internalTargets.stream().map(Target::topic).toList(), deadline);
-    }
 
     private Map<TopicPartition, Long> endOffsets(List<String> topics, long deadline) {
         Map<TopicPartition, OffsetSpec> request = new HashMap<>();

@@ -4,6 +4,7 @@ import com.me.admin.repository.OrderHistoryRepository;
 import com.me.admin.service.OrderHistoryArchiveService;
 import com.me.shared.order.OrderHistoryEvent;
 import java.util.List;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
@@ -13,14 +14,18 @@ import org.springframework.stereotype.Service;
 public class OrderHistoryArchiveServiceImpl implements OrderHistoryArchiveService {
 
     private final OrderHistoryRepository repository;
+    /** 压测隔离：false 时只消费、不写 QuestDB。 */
+    private final boolean archiveEnabled;
 
-    public OrderHistoryArchiveServiceImpl(OrderHistoryRepository repository) {
+    public OrderHistoryArchiveServiceImpl(OrderHistoryRepository repository,
+            @Value("${app.questdb.archive.enabled:true}") boolean archiveEnabled) {
         this.repository = repository;
+        this.archiveEnabled = archiveEnabled;
     }
 
     @Override
     public void archiveBatch(List<OrderHistoryEvent> events) {
-        if (events.isEmpty()) {
+        if (!archiveEnabled || events.isEmpty()) {
             return;
         }
         repository.insertBatch(events);

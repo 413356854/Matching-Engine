@@ -8,7 +8,7 @@ import java.time.Instant;
  * <p>账户模块把「消费 offset + 资金流水 + 本回执」放在同一个 Kafka 事务里提交，
  * 委托模块成功时把委托从 {@code ACCEPTED} 推进到 {@code PAID}，失败时直接从内存移除委托。
  *
- * <p>{@code requestId} 是冻结命令的幂等键（固定为 {@code order-freeze:<orderId>}），
+ * <p>{@code requestId} 固定为 {@code orderId} 的十进制字符串（{@code Long.toString(orderId)}），
  * {@code orderId} 来自命令的 {@code refId}，两者一起用于把回执关联回委托。
  */
 public record OrderFreezeResultEvent(

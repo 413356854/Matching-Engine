@@ -7,13 +7,11 @@ import java.util.List;
  * 与自己的 {@code accountSeq} 的对应关系封装成一条 Kafka 消息，发往
  * {@code me.account.offset-seq-batch}。
  *
- * <p>与资金流水、冻结回执、消费 offset 在同一个 Kafka 事务内提交，因此
- * 「输入 offset → accountSeq」的映射不会出现写一半的情况。备份快照恢复后按
- * {@code accountSeq} 顺序回溯/重放这些输入消息。
+ * <p>与资金流水由同一个模块 committer 按 FIFO 发送；输入 offset 只做诊断水位。
+ * 备份快照恢复后按 {@code accountSeq} 顺序回溯/重放这些输入消息。
  *
- * <p>三条账户链路使用各自的事务 producer，topic 内的到达顺序不一定等于
- * {@code accountSeq} 顺序；回溯时应按 {@code accountSeq} 排序（并忽略重复提交的
- * 同一输入记录）后再重放。
+ * <p>Kafka 输入（充值 / 扣账）与 Aeron 冻结 / 清算链路都用同一个 accountSeq 计数；
+ * 回溯时应按 {@code accountSeq} 排序（并忽略重复提交的同一输入记录）后再重放。
  */
 public class AccountOffsetSeqBatch {
 

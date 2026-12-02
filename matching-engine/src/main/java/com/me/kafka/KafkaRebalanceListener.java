@@ -14,8 +14,8 @@ import org.slf4j.LoggerFactory;
  * 分区分配时显式从已提交 offset 继续；没有提交记录时由 {@code auto.offset.reset}
  * （生产默认 {@code earliest}）决定起始位置。
  *
- * <p>替代原 Spring Kafka 的 {@code KafkaOffsetRebalanceListener}。offset 只通过
- * {@code sendOffsetsToTransaction} 随事务提交，因此查到的位置天然只包含已提交事务的进度。
+ * <p>替代原 Spring Kafka 的 {@code KafkaOffsetRebalanceListener}。输入 offset 由 runner
+ * 在批次处理完成后诊断性 {@code commitSync} 提交；恢复权威仍是序列号模块 WAL + 快照。
  */
 public final class KafkaRebalanceListener implements ConsumerRebalanceListener {
 

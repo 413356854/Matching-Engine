@@ -7,12 +7,10 @@ import java.util.List;
  * 与自己的 {@code orderSeq} 的对应关系封装成一条 Kafka 消息，发往
  * {@code me.order.offset-seq-batch}。
  *
- * <p>与撮合输出（撮合对 / 结算命令 / 委托历史）及输入消费 offset 在同一个 Kafka
- * 事务内提交，因此「输入 offset → orderSeq」的映射不会出现写一半的情况。
+ * <p>与撮合对 / 委托历史由同一个模块 committer 按 FIFO 发送；输入 offset 只做诊断水位。
  *
- * <p>三条委托输入链路使用各自的事务 producer，topic 内的到达顺序不一定等于
- * {@code orderSeq} 顺序；回溯时应按 {@code orderSeq} 排序（并忽略重复提交的
- * 同一输入记录）后再重放。
+ * <p>Kafka 输入与 Aeron 冻结回执 / 清算链路共用 orderSeq 计数；回溯时应按
+ * {@code orderSeq} 排序（并忽略重复提交的同一输入记录）后再重放。
  */
 public class OrderOffsetSeqBatch {
 

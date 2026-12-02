@@ -10,7 +10,7 @@ import java.util.List;
  *
  * <p>{@code handled=true} 表示本次调用完成了状态推进（或委托没有冻结资金可退），
  * {@code refundAmount} 是退回可用余额的金额（按 {@code frozenCurrency} 的最小单位）；
- * {@code settlementCommands} 是待投递到 {@code me.account.settlements-batch} 的单用户命令，
+ * {@code settlementCommands} 是待经 Aeron 投递到账户模块的解冻清算命令，
  * 一次撤单最多一条 {@code ORDER_UNFREEZE} 腿。
  *
  * <p>{@code historyEvent} 是本次推进产生的委托历史快照（{@code CANCELED} 或

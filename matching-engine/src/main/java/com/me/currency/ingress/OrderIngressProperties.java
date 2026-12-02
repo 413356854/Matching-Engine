@@ -16,7 +16,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  */
 @ConfigurationProperties("app.currency.ingress")
 public record OrderIngressProperties(
-        @DefaultValue("65536") int ringSize,
+        @DefaultValue("131072") int ringSize,
         @DefaultValue("2000") int batchSize,
         @DefaultValue("50") long flushIntervalMs,
         @DefaultValue("true") boolean publishEnabled,

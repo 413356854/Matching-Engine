@@ -1,15 +1,19 @@
 package com.me.snapshot.recovery;
 
 import com.me.account.service.AccountOperationService;
+import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.AccountService;
 import com.me.kafka.KafkaClientProperties;
 import com.me.matching.service.MatchingEngine;
 import com.me.order.service.OrderOperationService;
+import com.me.order.service.OrderSeqWatermarks;
 import com.me.order.service.OrderService;
 import com.me.snapshot.SnapshotBackupStore;
 import com.me.snapshot.SnapshotLoader;
 import com.me.snapshot.SnapshotRecoveryException;
 import com.me.snapshot.SnapshotRecoveryProperties;
+import com.me.snapshot.dto.AccountLinkSeqSnapshot;
+import com.me.snapshot.dto.OrderLinkSeqSnapshot;
 import com.me.snapshot.dto.ReplayCheckpoint;
 import com.me.snapshot.dto.SnapshotBackupDetail;
 import com.me.snapshot.dto.SnapshotBackupRecord;
@@ -64,8 +68,8 @@ import org.springframework.stereotype.Service;
  *   <li><b>读文件并校验</b>：格式版本、SHA-256、账户/委托/订单簿引用关系、冻结不变量；</li>
  *   <li><b>校验拓扑</b>：快照记录的 topic 分区数、消费组必须与当前配置一致；</li>
  *   <li><b>恢复内存</b>：账户、委托、订单簿、accountSeq/orderSeq 水位、结算 ID 生成器；</li>
- *   <li><b>读重放映射</b>：从两个 offset-seq topic 的 checkpoint 之后读出
- *       「输入记录 → 全局 seq」；</li>
+ *   <li><b>读重放映射</b>：从 {@code order-offset-seq} 的 checkpoint 之后读出
+ *       「输入记录 → 全局 seq」；账户不再从 Kafka offset 恢复；</li>
  *   <li><b>推导 offset 计划</b>：对比快照 offset S 和 broker committed offset C，确定
  *       重放窗口 [S, C) 以及哪些组需要写回快照位点；</li>
  *   <li><b>严格校验</b>：扫描 [S, C) 的可见输入记录，要求与 offset-seq 映射一一对应；</li>
@@ -103,6 +107,8 @@ public class SnapshotRecoveryService implements SmartLifecycle {
     private final MatchingEngine matchingEngine;
     private final AccountOperationService accountOperationService;
     private final OrderOperationService orderOperationService;
+    private final OrderSeqWatermarks orderSeqWatermarks;
+    private final AccountSeqWatermarks accountSeqWatermarks;
     private final OffsetSeqReplayReader replayReader;
     private final ReplayInputFetcher inputFetcher;
     private final ReplayApplier replayApplier;
@@ -121,6 +127,8 @@ public class SnapshotRecoveryService implements SmartLifecycle {
             MatchingEngine matchingEngine,
             AccountOperationService accountOperationService,
             OrderOperationService orderOperationService,
+            OrderSeqWatermarks orderSeqWatermarks,
+            AccountSeqWatermarks accountSeqWatermarks,
             OffsetSeqReplayReader replayReader,
             ReplayInputFetcher inputFetcher,
             ReplayApplier replayApplier,
@@ -135,6 +143,8 @@ public class SnapshotRecoveryService implements SmartLifecycle {
         this.matchingEngine = matchingEngine;
         this.accountOperationService = accountOperationService;
         this.orderOperationService = orderOperationService;
+        this.orderSeqWatermarks = orderSeqWatermarks;
+        this.accountSeqWatermarks = accountSeqWatermarks;
         this.replayReader = replayReader;
         this.inputFetcher = inputFetcher;
         this.replayApplier = replayApplier;
@@ -211,6 +221,7 @@ public class SnapshotRecoveryService implements SmartLifecycle {
         matchingEngine.restore(payload.books());
         accountOperationService.restoreSeq(payload.accountSeq());
         orderOperationService.restoreSeq(payload.orderSeq());
+        restoreLinkSeqs(payload);
 
         try {
             // 4) 读出快照切点之后已提交的「输入记录 → seq」映射，保留原始批次边界。
@@ -409,19 +420,37 @@ public class SnapshotRecoveryService implements SmartLifecycle {
         Set<String> expectedTopics = new HashSet<>();
         expected.forEach(target -> expectedTopics.add(target.topic()));
         String orderOffsetSeq = topic("order-offset-seq");
-        String accountOffsetSeq = topic("account-offset-seq");
         expectedTopics.add(orderOffsetSeq);
-        expectedTopics.add(accountOffsetSeq);
 
         Map<String, Integer> partitionCounts = describePartitionCounts(expectedTopics);
         validateInputOffsets(payload.inputOffsets(), expected, partitionCounts);
         validateReplayCheckpoints(payload.replayCheckpoints(),
-                Map.of(orderOffsetSeq, partitionCounts.get(orderOffsetSeq),
-                        accountOffsetSeq, partitionCounts.get(accountOffsetSeq)));
+                Map.of(orderOffsetSeq, partitionCounts.get(orderOffsetSeq)));
+    }
+
+    /** 把快照里的链路序号写回运行时计数器；必须在 consumer 启动前执行。 */
+    private void restoreLinkSeqs(SnapshotPayload payload) {
+        OrderLinkSeqSnapshot order = payload.orderLinkSeqs();
+        orderSeqWatermarks.restoreSendFreezeSeq(order.sendFreezeSeq());
+        orderSeqWatermarks.restoreRecvFreezeAckSeq(order.recvFreezeAckSeq());
+        orderSeqWatermarks.restoreSendSettleSeq(order.sendSettleSeq());
+        orderSeqWatermarks.restoreRecvSettleAckSeq(order.recvSettleAckSeq());
+
+        AccountLinkSeqSnapshot account = payload.accountLinkSeqs();
+        accountSeqWatermarks.restoreFlowId(account.flowId());
+        accountSeqWatermarks.restoreRecvDepositSeq(account.recvDepositSeq());
+        accountSeqWatermarks.restoreSendDepositResultSeq(account.sendDepositResultSeq());
+        accountSeqWatermarks.restoreRecvFreezeSeq(account.recvFreezeSeq());
+        accountSeqWatermarks.restoreSendFreezeAckSeq(account.sendFreezeAckSeq());
+        accountSeqWatermarks.restoreRecvSettleSeq(account.recvSettleSeq());
+        accountSeqWatermarks.restoreSendSettleAckSeq(account.sendSettleAckSeq());
     }
 
     /**
-     * 状态机的六条输入链路，以及它们与消费组的固定绑定。
+     * 委托模块的两条 Kafka 输入链路，以及它们与消费组的固定绑定。
+     *
+     * <p>账户的冻结 / 清算、委托的冻结回执都已走 Aeron，快照不再记录这些 Kafka offset；
+     * 状态恢复依赖 {@code accountSeq / orderSeq} 与各自的链路水位。
      *
      * <p>顺序与 {@code SnapshotService.inputTargets} 保持一致；消费组名称来自
      * {@code app.kafka.groups}，必须与快照记录、Kafka 实际提交 offset 的组一致。
@@ -429,12 +458,7 @@ public class SnapshotRecoveryService implements SmartLifecycle {
     private List<ExpectedTarget> expectedInputTargets() {
         return List.of(
                 new ExpectedTarget(topic("order-commands"), group("order")),
-                new ExpectedTarget(topic("order-cancels"), group("order-cancel")),
-                new ExpectedTarget(topic("order-freeze-results"), group("order-freeze-result")),
-                new ExpectedTarget(topic("account-commands"), group("account")),
-                new ExpectedTarget(topic("account-order-freeze-commands"),
-                        group("account-order-freeze")),
-                new ExpectedTarget(topic("account-settlements"), group("account-settlement")));
+                new ExpectedTarget(topic("order-cancels"), group("order-cancel")));
     }
 
     /**
@@ -477,7 +501,7 @@ public class SnapshotRecoveryService implements SmartLifecycle {
     }
 
     /**
-     * 校验六条输入 topic 的每个分区都有恢复 offset，且没有多余 / 未知记录。
+     * 校验委托三条输入 topic 的每个分区都有恢复 offset，且没有多余 / 未知记录。
      *
      * <p>快照写入了每个分区的 committed offset S。恢复时：
      * <ul>
@@ -537,7 +561,7 @@ public class SnapshotRecoveryService implements SmartLifecycle {
     }
 
     /**
-     * 校验两个 offset-seq topic 的 checkpoint 覆盖当前全部分区。
+     * 校验 order-offset-seq 的 checkpoint 覆盖当前全部分区。
      *
      * <p>checkpoint 是读取重放映射的起点。缺少某个分区会让该分区在快照之后的映射
      * 被静默漏掉，导致重放状态少于已提交状态，因此要求完整覆盖。
@@ -610,7 +634,7 @@ public class SnapshotRecoveryService implements SmartLifecycle {
     }
 
     /**
-     * 读取六条输入链路当前在 broker 上的 committed offset C。
+     * 读取委托三条输入链路当前在 broker 上的 committed offset C。
      *
      * <p>C 表示「该消费组最后确认处理到的下一条记录」。恢复用它确定重放窗口的右边界：
      * C > S 的部分是快照之后已提交的输入，需要重放；C == S 表示没有尾部；C 缺失表示
