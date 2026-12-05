@@ -88,6 +88,10 @@ app:
     seq-stream-id: "${AERON_SEQ_STREAM_ID:2001}"
     # 账户模块 → 序列号模块：WAL append（ACCOUNT/FREEZE_ACK）
     seq-account-stream-id: "${AERON_SEQ_ACCOUNT_STREAM_ID:2007}"
+    # admin → 序列号模块：WAL append（ADMIN/DEPOSIT，充值 / 提现输入）
+    seq-admin-stream-id: "${AERON_SEQ_ADMIN_STREAM_ID:2008}"
+    # admin → 账户模块：充值 / 提现命令
+    deposit-stream-id: "${AERON_DEPOSIT_STREAM_ID:2009}"
     # 委托 → 账户模块：冻结账单
     freeze-stream-id: "${AERON_FREEZE_STREAM_ID:2002}"
     # 账户 → 委托模块：冻结回执
@@ -107,7 +111,7 @@ app:
     embedded-driver: true
     dir-delete-on-start: true
     term-buffer-length: 16777216
-    # 序列号模块两条 append 流（2001 order / 2007 account）的 term buffer；
+    # 序列号模块三条 append 流（2001 order / 2007 account / 2008 admin）的 term buffer；
     # Aeron 流控窗口 = term/2，64MiB term 对应每条流 32MiB 可积压窗口。
     seq-term-buffer-length: "${AERON_SEQ_TERM_BUFFER_LENGTH:67108864}"
     # 单条 Aeron 消息上限；下单/撤单请求远小于该值
@@ -121,7 +125,7 @@ app:
 
   # 序列号模块：演示版内嵌在同一 jar 启动（SeqReceiverLifecycle），
   # 生产由 SeqReceiverMain 独立部署；两种形态下业务侧都只通过 Aeron
-  # 2001(order)/2007(account)/2005/2006 通信。
+  # 2001(order)/2007(account)/2008(admin)/2005/2006 通信。
   seq-receiver:
     enabled: "${SEQ_RECEIVER_ENABLED:true}"
     dir: "${SEQ_RECEIVER_WAL_DIR:./seq-receiver-wal}"
@@ -154,11 +158,11 @@ app:
     poll-timeout-ms: 1000
     # 整批失败后的重试间隔（也是审计投影 stage 首次重试的退避起点）
     retry-backoff-ms: 1000
-    # 消费失败不进入全局 fatal 的 stage（逗号分隔）。默认三个 QuestDB 归档投影：
-    # 失败时只指数退避重试，重试预算耗尽后只停本 stage 的 consumer；
-    # 交易 / 账户 consumer 继续运行。marketdata 的 QuestDB 写入在后台线程，不在此列；
-    # 有状态 stage 不允许配置到这里（runner 构造时 fail-fast）。
-    fatal-exempt-stages: funds-flow,order-history,user-trade
+    # 消费失败不进入全局 fatal 的 stage（逗号分隔）。默认三个 QuestDB 归档投影和
+    # 两个 MySQL offset-seq 水位归档：失败时只指数退避重试，重试预算耗尽后只停本
+    # stage 的 consumer；交易 consumer 继续运行。marketdata 的 QuestDB 写入在
+    # 后台线程，不在此列；有状态 stage 不允许配置到这里（runner 构造时 fail-fast）。
+    fatal-exempt-stages: funds-flow,order-history,user-trade,order-offset-seq,account-offset-seq
     # REST 下单/充值使用幂等、非事务 producer；池大小、借出超时、同步 ack 超时
     rest-producer-pool-size: 32
     rest-borrow-timeout-ms: 3000
@@ -175,11 +179,11 @@ app:
       auto-offset-reset: earliest
       # 禁止 broker 自动创建 topic（避免默认 1 分区）
       allow-auto-create-topics: false
-      # 批量消费：逐条 topic（me.account.commands）单次 poll 最多 2000 条；
-      # broker 凑够约 1MB 或等待 50ms 即返回
+      # 逐条 topic 单次 poll 最多 2000 条（当前 Kafka 输入均为批量消息，
+      # 保留该配置以兼容未来逐条 topic）；broker 凑够约 1MB 或等待 50ms 即返回
       max-poll-records: 2000
-      # 八个被消费的 -batch topic（下单入口 + 七个下游）的一条 record 内含 msgList，
-      # 限制每次 poll 的 record 数，避免一次 poll 处理过多元素
+      # 被消费的 -batch topic（下单入口 + 下游输出 + offset-seq 水位）的一条 record
+      # 内含 msgList，限制每次 poll 的 record 数，避免一次 poll 处理过多元素
       # （10 条 × 每条最多 2000 元素）。
       batch-max-poll-records: 10
       fetch-max-wait-ms: 50
@@ -194,6 +198,13 @@ app:
         fetch-max-wait-ms: 200
         combine-target-records: 24
         combine-max-wait-ms: 1000
+      # offset-seq 水位归档：一个 poll 批次最多 1000 条 record、fetch 最多等 1000ms；
+      # consumer 只把该批最后一条记录写入 MySQL tb_offset_seq（按 module 覆盖），
+      # 同时归档该模块 AccountSeqWatermarks / OrderSeqWatermarks 的全部 seq 水位，
+      # 其余记录仅推进消费 offset。
+      offset-seq:
+        max-poll-records: 1000
+        fetch-max-wait-ms: 1000
       fetch-min-size-bytes: 1048576
       # 逐条 topic 处理 2000 条会阻塞 poll；给足余量，避免批次处理期间触发 rebalance
       max-poll-interval-ms: 600000
@@ -202,7 +213,6 @@ app:
       # order-command 的消息体是 OrderCommandBatch，key=symbol，同一 symbol 只落一个分区、
       # 由同一个 consumer 处理，因此按分区并行消费不破坏 symbol 内的价格-时间优先；
       # 8 个 consumer 对应 8 个分区。
-      # account-command 仍为单 consumer，保序语义不变。
       concurrency:
         order-command: 8
         # 撤单 topic 按 symbol 分区：8 个 consumer 对应 8 分区，不同 symbol 的撤单并行处理，
@@ -239,9 +249,7 @@ app:
       auto-create: true
       fail-fast: false
     topics:
-      # 下单入口与下游输出 topic 均为批量消息（一条 record 内含 msgList）；
-      # 只有充值等非冻结资金命令 me.account.commands 仍是逐条消息。
-      account-commands: me.account.commands
+      # 下单入口与下游输出 topic 均为批量消息（一条 record 内含 msgList）。
       order-commands: me.order.commands-batch
       # 撤单批量消息：独立 Disruptor 按「单 symbol 1000 条或 20ms」聚合，key=symbol
       order-cancels: me.order.cancels-batch
@@ -251,8 +259,8 @@ app:
       funds-flow: me.funds-batch
       # 委托历史：撤单 / 撮合完成的委托按 symbol 分组，key=symbol，admin 消费并归档 QuestDB
       order-history: me.order.history-batch
-      # 账户操作全局序列：每条输入消费记录(topic/partition/offset)与批次 accountSeq 的映射，
-      # 与资金流水一起由模块 committer 发送，供快照恢复后按序回溯 Kafka 消息
+      # 账户操作全局序列：Aeron 输入（冻结 / 清算 / 充提）与 accountSeq 的映射，
+      # Kafka 位置留白、记录 linkSeq；与资金流水一起由模块 committer 发送
       account-offset-seq: me.account.offset-seq-batch
       # 委托操作全局序列：每条输入消费记录与批次 orderSeq 的映射，
       # 与撮合输出/委托历史一起由模块 committer 发送
@@ -260,13 +268,15 @@ app:
       # 序列 manifest：每条 opSeq 的业务输出完成后发一条，供下游完整性校验/对账
       seq-info: me.seq-info
     groups:
-      account: account-command-consumer
       order: order-command-consumer
       order-cancel: order-cancel-consumer
       marketdata: marketdata-trade-consumer
       user-trade: admin-user-trade
       admin: admin-funds-flow
       order-history: admin-order-history
+      # offset-seq 审计水位：单 consumer 顺序消费固定 key=batch 的分区
+      order-offset-seq: admin-order-offset-seq
+      account-offset-seq: admin-account-offset-seq
     topic:
       partitions: 8
       replication-factor: 1
@@ -300,20 +310,17 @@ app:
       interval: "${SNAPSHOT_SCHEDULE_INTERVAL:8h}"
       # 启动后首次自动备份的延迟；恢复 / consumer 启动完成后开始计时
       initial-delay: "${SNAPSHOT_SCHEDULE_INITIAL_DELAY:1m}"
-    # 启动恢复：加载快照 → 恢复内存 → 重放快照切点之后已提交的输入 → 对齐消费 offset。
+    # 启动恢复：加载快照 → 恢复内存 → 对齐消费 offset；快照之后的输入由
+    # seq-receiver WAL 回放（phase 70）从 accountSeq+1 / orderSeq+1 开始补齐。
     # 默认关闭；开启后恢复失败会阻止 consumer 启动。
     recovery:
       enabled: "${SNAPSHOT_RECOVERY_ENABLED:false}"
-      # >0 指定 backup id；0 表示取最新一条
+      # >0 指定 backup id；0 表示按 tb_offset_seq 水位选择最新可用快照
       backup-id: "${SNAPSHOT_RECOVERY_BACKUP_ID:0}"
       # 非空时直接读文件，优先于 backup-id（MySQL 元数据丢失的灾备场景）
       file: "${SNAPSHOT_RECOVERY_FILE:}"
       # 开启恢复但找不到可用快照时是否阻止启动
       fail-if-missing: true
-      # 严格校验 [快照 offset, broker committed offset) 内可见记录与 offset-seq 映射完全一致
-      strict-validation: true
-      # 一次恢复最多允许的 offset-seq 映射条数，超出要求重新做快照
-      max-mappings: 5000000
       fetch-timeout-ms: 60000
       offset-timeout-ms: 60000
       admin-timeout-ms: 30000

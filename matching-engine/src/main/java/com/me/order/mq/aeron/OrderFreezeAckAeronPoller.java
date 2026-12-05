@@ -48,6 +48,7 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
     private final AeronProperties properties;
     private final AeronCodec codec;
     private final QueueBacklogStats queues;
+    private final OrderQueueGate queueGate;
     private final OrderFreezeAckDispatcher dispatcher;
 
     private volatile Subscription subscription;
@@ -61,12 +62,14 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
             OrderOperationService operationService,
             @Qualifier("orderCommitPipeline") ModuleCommitPipeline commitPipeline,
             QueueBacklogStats queues,
+            OrderQueueGate queueGate,
             OrderSeqWatermarks seqWatermarks,
             FatalState fatalState) {
         this.mediaDriver = mediaDriver;
         this.properties = properties;
         this.codec = codec;
         this.queues = queues;
+        this.queueGate = queueGate;
         this.dispatcher = new OrderFreezeAckDispatcher(
                 operationService, commitPipeline, queues, seqWatermarks, fatalState);
     }
@@ -79,6 +82,7 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
         dispatcher.start();
         subscription = mediaDriver.aeron().addSubscription(
                 properties.channel(), properties.freezeAckStreamId());
+        queueGate.bindFreezeAck(subscription);
         queues.registerSubscription(QueueBacklogStats.AERON_FREEZE_ACK, subscription);
         running = true;
         Thread thread = new Thread(this::pollLoop, "aeron-order-freeze-ack-poller");
@@ -90,12 +94,12 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
     }
 
     private void pollLoop() {
-        Subscription current = subscription;
         FragmentAssembler assembler = new FragmentAssembler(this::onFragment);
         IdleStrategy idleStrategy = AeronIdleStrategies.create(properties);
         while (running) {
             try {
-                int fragments = current.poll(assembler, FRAGMENT_LIMIT);
+                // 队列开关关闭时直接返回 0，不消费任何存量回执；回放完成后由序列号模块打开。
+                int fragments = queueGate.pollFreezeAck(assembler, FRAGMENT_LIMIT);
                 if (fragments > 0) {
                     idleStrategy.reset();
                 } else {
@@ -140,6 +144,7 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
         }
         running = false;
 
+        queueGate.unbind();
         Subscription current = subscription;
         subscription = null;
         if (current != null) {

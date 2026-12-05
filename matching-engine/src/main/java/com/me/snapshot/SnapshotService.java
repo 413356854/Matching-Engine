@@ -2,7 +2,6 @@ package com.me.snapshot;
 
 import com.me.account.apply.AccountApplyPipeline;
 import com.me.account.service.AccountBatchLock;
-import com.me.account.service.AccountEntryLock;
 import com.me.account.service.AccountOperationService;
 import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.AccountService;
@@ -65,9 +64,10 @@ import org.springframework.stereotype.Service;
  * 备份快照：入口锁 + committer flush + Aeron 链路水位排空 + 模块锁内复制 + 原子写文件。
  *
  * <p><b>为什么需要入口锁</b>：快照要的是一个「不再有新外部输入、内部级联已排空」的
- * 静止点。下单 / 撤单 / 充值三个入口 consumer 在进入模块批次锁之前先拿入口锁；
- * 快照按固定顺序拿全三把入口锁后，新入口批次不会再驱动状态机。冻结、结算等内部
- * 链路不拿入口锁，因此可以继续排空。
+ * 静止点。下单 / 撤单两个 Kafka 入口 consumer 在进入模块批次锁之前先拿入口锁；
+ * 快照按固定顺序拿全这些入口锁后，新入口批次不会再驱动状态机。冻结、结算、充提等
+ * 内部 Aeron 链路不拿入口锁，因此可以继续排空；账户输入由 accountBatchLock 在
+ * capture 阶段串行化。
  *
  * <p><b>为什么不能只看入口锁</b>：committer 是异步 FIFO 队列，入口批次释放模块锁时
  * 输出包可能还在队列里。快照必须调用 {@link ModuleCommitPipeline#flush(long)} 等到
@@ -106,7 +106,6 @@ public class SnapshotService {
     private final ModuleCommitPipeline orderCommitPipeline;
     private final ModuleCommitPipeline accountCommitPipeline;
     private final OrderEntryLocks orderEntryLocks;
-    private final AccountEntryLock accountEntryLock;
     private final AccountBatchLock accountBatchLock;
     private final AccountApplyPipeline accountApplyPipeline;
     private final OrderSymbolLocks orderSymbolLocks;
@@ -146,7 +145,6 @@ public class SnapshotService {
             @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline,
             @Qualifier("accountCommitPipeline") ModuleCommitPipeline accountCommitPipeline,
             OrderEntryLocks orderEntryLocks,
-            AccountEntryLock accountEntryLock,
             AccountBatchLock accountBatchLock,
             AccountApplyPipeline accountApplyPipeline,
             OrderSymbolLocks orderSymbolLocks,
@@ -168,7 +166,6 @@ public class SnapshotService {
         this.orderCommitPipeline = orderCommitPipeline;
         this.accountCommitPipeline = accountCommitPipeline;
         this.orderEntryLocks = orderEntryLocks;
-        this.accountEntryLock = accountEntryLock;
         this.accountBatchLock = accountBatchLock;
         this.accountApplyPipeline = accountApplyPipeline;
         this.orderSymbolLocks = orderSymbolLocks;
@@ -218,11 +215,11 @@ public class SnapshotService {
             }
 
             long startNanos = System.nanoTime();
-            // 快照必须冻结全部下单分区：按 0..N-1 依次取分区入口锁，
-            // 再取撤单 / 账户入口锁；顺序与下单 consumer 的分区升序一致。
+            // 快照必须冻结全部下单分区：按 0..N-1 依次取分区入口锁，再取撤单入口锁；
+            // 顺序与下单 consumer 的分区升序一致。账户输入全部走 Aeron，由
+            // accountBatchLock 在 capture 阶段串行化，不再有 Kafka 入口锁。
             List<ReentrantLock> entryLocks = new ArrayList<>(orderEntryLocks.placementLocks());
             entryLocks.add(orderEntryLocks.cancelLock());
-            entryLocks.add(accountEntryLock.reentrantLock());
             acquireEntryLocks(entryLocks);
 
             SnapshotPayload payload;

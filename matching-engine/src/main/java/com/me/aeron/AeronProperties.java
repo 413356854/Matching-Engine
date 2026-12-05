@@ -18,6 +18,8 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param ackStreamId     币币 → WS 的 ack stream
  * @param seqStreamId     委托模块 → 序列号模块的 WAL append stream（ORDER/FREEZE、SETTLE）
  * @param seqAccountStreamId 账户模块 → 序列号模块的 WAL append stream（ACCOUNT/FREEZE_ACK）
+ * @param depositStreamId admin → 账户模块的充值 / 提现命令 stream
+ * @param seqAdminStreamId admin → 序列号模块的 WAL append stream（ADMIN/DEPOSIT）
  * @param freezeStreamId  委托 → 账户的冻结账单 stream
  * @param freezeAckStreamId 账户 → 委托的冻结回执 stream
  * @param settleStreamId  委托 → 账户的清算账单 stream
@@ -42,6 +44,8 @@ public record AeronProperties(
         @DefaultValue("1002") int ackStreamId,
         @DefaultValue("2001") int seqStreamId,
         @DefaultValue("2007") int seqAccountStreamId,
+        @DefaultValue("2009") int depositStreamId,
+        @DefaultValue("2008") int seqAdminStreamId,
         @DefaultValue("2002") int freezeStreamId,
         @DefaultValue("2003") int freezeAckStreamId,
         @DefaultValue("2004") int settleStreamId,
@@ -67,12 +71,15 @@ public record AeronProperties(
         }
         if (requestStreamId <= 0 || ackStreamId <= 0
                 || seqStreamId <= 0 || seqAccountStreamId <= 0
+                || depositStreamId <= 0 || seqAdminStreamId <= 0
                 || freezeStreamId <= 0 || freezeAckStreamId <= 0 || settleStreamId <= 0
                 || seqQueryStreamId <= 0 || seqQueryResponseStreamId <= 0) {
             throw new IllegalArgumentException(
                     "app.aeron stream ids must be positive: request=" + requestStreamId
                             + ", ack=" + ackStreamId + ", seq=" + seqStreamId
                             + ", seqAccount=" + seqAccountStreamId
+                            + ", deposit=" + depositStreamId
+                            + ", seqAdmin=" + seqAdminStreamId
                             + ", freeze=" + freezeStreamId
                             + ", freezeAck=" + freezeAckStreamId
                             + ", settle=" + settleStreamId
@@ -80,12 +87,15 @@ public record AeronProperties(
                             + ", seqQueryResponse=" + seqQueryResponseStreamId);
         }
         if (java.util.Set.of(requestStreamId, ackStreamId, seqStreamId, seqAccountStreamId,
+                depositStreamId, seqAdminStreamId,
                 freezeStreamId, freezeAckStreamId, settleStreamId, seqQueryStreamId,
-                seqQueryResponseStreamId).size() != 9) {
+                seqQueryResponseStreamId).size() != 11) {
             throw new IllegalArgumentException(
                     "app.aeron stream ids must differ: request=" + requestStreamId
                             + ", ack=" + ackStreamId + ", seq=" + seqStreamId
                             + ", seqAccount=" + seqAccountStreamId
+                            + ", deposit=" + depositStreamId
+                            + ", seqAdmin=" + seqAdminStreamId
                             + ", freeze=" + freezeStreamId
                             + ", freezeAck=" + freezeAckStreamId
                             + ", settle=" + settleStreamId

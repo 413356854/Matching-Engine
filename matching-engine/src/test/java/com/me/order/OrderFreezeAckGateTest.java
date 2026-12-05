@@ -79,7 +79,6 @@ class OrderFreezeAckGateTest {
 
     private static AeronFreezeResultBatch batch(long linkSeq) {
         return new AeronFreezeResultBatch(linkSeq, "BTC-USDT", 123, 2, 456L,
-                List.of(new OrderFreezeResultEvent("freeze:1", 99L, 42L, "USDT", 1_000L,
-                        true, null, Instant.parse("2026-11-25T00:00:00Z"))));
+                List.of(new OrderFreezeResultEvent("freeze:1", 99L, true, null)));
     }
 }

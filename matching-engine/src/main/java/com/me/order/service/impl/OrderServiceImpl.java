@@ -311,19 +311,9 @@ public class OrderServiceImpl implements OrderService {
         long buyerSettlementId = tradeSettlementIdGenerator.getAndIncrement();
         long sellerSettlementId = tradeSettlementIdGenerator.getAndIncrement();
         TradeSettlementCommand buyerCommand = new TradeSettlementCommand(
-                Long.toString(buyerSettlementId),
-                trade.tradeId(),
-                trade.symbol(),
-                trade.takerOrderId(),
-                trade.makerOrderId(),
-                buyerLegs);
+                Long.toString(buyerSettlementId), buyerLegs);
         TradeSettlementCommand sellerCommand = new TradeSettlementCommand(
-                Long.toString(sellerSettlementId),
-                trade.tradeId(),
-                trade.symbol(),
-                trade.takerOrderId(),
-                trade.makerOrderId(),
-                sellerLegs);
+                Long.toString(sellerSettlementId), sellerLegs);
 
         return OrderTradeApplyResult.of(
                 List.of(buyerCommand, sellerCommand), historyEvents);
@@ -387,10 +377,6 @@ public class OrderServiceImpl implements OrderService {
             long settlementId = tradeSettlementIdGenerator.getAndIncrement();
             TradeSettlementCommand refundCommand = new TradeSettlementCommand(
                     Long.toString(settlementId),
-                    0L,
-                    order.symbol(),
-                    order.orderId(),
-                    0L,
                     List.of(new TradeSettlementCommand.SettlementLeg(
                             order.userId(), order.frozenCurrency(),
                             FundsLogType.ORDER_UNFREEZE, refund)));
@@ -533,10 +519,6 @@ public class OrderServiceImpl implements OrderService {
             long settlementId = tradeSettlementIdGenerator.getAndIncrement();
             TradeSettlementCommand command = new TradeSettlementCommand(
                     Long.toString(settlementId),
-                    0L,
-                    order.symbol(),
-                    order.orderId(),
-                    0L,
                     List.of(new TradeSettlementCommand.SettlementLeg(
                             order.userId(), order.frozenCurrency(),
                             FundsLogType.ORDER_UNFREEZE, refund)));
@@ -693,8 +675,7 @@ public class OrderServiceImpl implements OrderService {
                 order.frozenCurrency(),
                 FundsLogType.ORDER_FREEZE,
                 order.frozenAmount(),
-                order.orderId(),
-                order.symbol());
+                order.orderId());
     }
 
     /** 冻结命令 requestId 直接用 orderId；账户模块不做 requestId 去重。 */

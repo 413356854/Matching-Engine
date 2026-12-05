@@ -43,6 +43,18 @@ class OrderSeqWatermarksTest {
     }
 
     @Test
+    void sendSeqFollowsWalRecordsWithoutRegression() {
+        seq.observeSendFreezeSeq(5);
+        seq.observeSendFreezeSeq(3);
+        seq.observeSendFreezeSeq(5);
+        assertEquals(5, seq.sendFreezeSeq());
+
+        seq.observeSendSettleSeq(2);
+        seq.observeSendSettleSeq(1);
+        assertEquals(2, seq.sendSettleSeq());
+    }
+
+    @Test
     void opSeqAllocatesAndRestoresForwardOnly() {
         assertEquals(1, seq.nextOpSeq());
         assertEquals(2, seq.nextOpSeq());

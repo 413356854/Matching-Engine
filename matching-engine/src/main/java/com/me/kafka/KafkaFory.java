@@ -80,6 +80,7 @@ public final class KafkaFory {
         fory.register(FundsFlowEvent.class, 150);
         fory.register(FundsFlowBatch.class, 151);
 
+        // 账户输入走 Aeron，映射里的 Kafka 位置留白，记录 accountSeq + linkSeq。
         fory.register(AccountOffsetSeq.class, 160);
         fory.register(AccountOffsetSeqBatch.class, 161);
 

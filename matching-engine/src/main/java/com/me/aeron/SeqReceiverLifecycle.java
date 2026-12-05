@@ -1,11 +1,9 @@
 package com.me.aeron;
 
 import com.me.metrics.QueueBacklogStats;
-import com.me.seq.protocol.ModuleId;
 import com.me.seq.receiver.SeqReceiver;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
@@ -15,7 +13,8 @@ import org.springframework.context.SmartLifecycle;
  * {@link SeqReceiver}。
  *
  * <p>只是部署形态：业务侧不读进程内对象，仍通过 Aeron 与序列号模块通信
- * （2001 order append、2007 account append、2005 查询 / 2006 响应）。生产上同一份
+ * （2001 order append、2007 account append、2008 admin append、2005 查询 /
+ * 2006 响应）。生产上同一份
  * {@link SeqReceiver} 代码由
  * {@code SeqReceiverMain} 独立部署，通信方式不变。
  *
@@ -49,9 +48,9 @@ public final class SeqReceiverLifecycle implements SmartLifecycle {
         try {
             receiver = new SeqReceiver(mediaDriver.aeron(), walDir, properties.channel(),
                     properties.seqStreamId(), properties.seqAccountStreamId(),
+                    properties.seqAdminStreamId(),
                     properties.seqQueryStreamId(),
-                    properties.seqQueryResponseStreamId(),
-                    Set.of(ModuleId.ORDER, ModuleId.ACCOUNT));
+                    properties.seqQueryResponseStreamId());
             receiver.start();
             queues.registerSubscription(QueueBacklogStats.AERON_SEQ_FREEZE,
                     receiver.orderAppendSubscription());
@@ -59,6 +58,8 @@ public final class SeqReceiverLifecycle implements SmartLifecycle {
                     receiver.orderAppendSubscription());
             queues.registerSubscription(QueueBacklogStats.AERON_SEQ_ACK,
                     receiver.accountAppendSubscription());
+            queues.registerSubscription(QueueBacklogStats.AERON_SEQ_ADMIN,
+                    receiver.adminAppendSubscription());
             queues.registerSubscription(QueueBacklogStats.AERON_SEQ_QUERY,
                     receiver.querySubscription());
             queues.registerPublication(QueueBacklogStats.AERON_SEQ_QUERY_RESP,

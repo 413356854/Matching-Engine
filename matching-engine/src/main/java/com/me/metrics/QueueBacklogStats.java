@@ -46,6 +46,10 @@ public final class QueueBacklogStats {
     public static final String AERON_FREEZE_ACK = "freeze-ack-2003";
     /** 委托 → 账户清算账单（Aeron 2004）。 */
     public static final String AERON_SETTLE = "settle-2004";
+    /** admin → 账户充值 / 提现命令（Aeron 2009）。 */
+    public static final String AERON_DEPOSIT = "deposit-2009";
+    /** admin → 序列号模块的 WAL append（Aeron 2008）。 */
+    public static final String AERON_SEQ_ADMIN = "seq-admin-2008";
     /** 冻结发送器 → 序列号模块的 WAL append（Aeron 2001）。 */
     public static final String AERON_SEQ_FREEZE = "seq-freeze-2001";
     /** 清算发送器 → 序列号模块的 WAL append（Aeron 2001，与冻结共用 stream）。 */

@@ -127,9 +127,7 @@ class AccountApplyPipelineTest {
 
     @Test
     void multiUserSettlementIsRejectedForParallelPath() {
-        TradeSettlementCommand command = new TradeSettlementCommand(
-                "s:1", 1L, "BTC-USDT", 10L, 20L,
-                List.of(new TradeSettlementCommand.SettlementLeg(
+        TradeSettlementCommand command = new TradeSettlementCommand("s:1", List.of(new TradeSettlementCommand.SettlementLeg(
                                 1L, "USDT", FundsLogType.TRADE_SETTLE_OUT, 100L),
                         new TradeSettlementCommand.SettlementLeg(
                                 2L, "BTC", FundsLogType.TRADE_SETTLE_IN, 50L)));
@@ -151,9 +149,7 @@ class AccountApplyPipelineTest {
 
         List<TradeSettlementCommand> commands = new ArrayList<>();
         for (int index = 0; index < 8; index++) {
-            commands.add(new TradeSettlementCommand(
-                    "s:" + index, 1L, "BTC-USDT", 10L + index, 20L,
-                    List.of(new TradeSettlementCommand.SettlementLeg(
+            commands.add(new TradeSettlementCommand("s:" + index, List.of(new TradeSettlementCommand.SettlementLeg(
                             index + 1L, "USDT", FundsLogType.TRADE_SETTLE_OUT, 100L))));
         }
         pipeline.dispatchSettle(1L,
@@ -182,8 +178,7 @@ class AccountApplyPipelineTest {
     }
 
     private static FundsCommand command(long userId, int index) {
-        return new FundsCommand("req:" + index, userId, "USDT",
-                FundsLogType.ORDER_FREEZE, 1_000L, (long) index, "BTC-USDT");
+        return new FundsCommand("req:" + index, userId, "USDT", FundsLogType.ORDER_FREEZE, 1_000L, (long) index);
     }
 
     private static FundsFlowEvent flow(long userId) {

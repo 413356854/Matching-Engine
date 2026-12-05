@@ -10,17 +10,22 @@ import java.util.Set;
  *
  * <p>约束：至多一个 AERON 输出链路；有 AERON 输出时头里的 linkType/linkSeq 必须与之
  * 一致；没有时 linkType/linkSeq 均为 0。
+ *
+ * <p>例外：{@link RecordType#APPLY_ORDER} 是账户模块的“输入应用顺序”journal，没有出站
+ * 消息，但必须携带 linkType/linkSeq（linkSeq 复用 account opSeq，作为该 journal 的单调
+ * 序号）。重放时用它恢复 FREEZE / SETTLE 跨链路的原始执行顺序。
+ *
+ * <p>{@code logSeq} 是序列号模块按接收方目录（account / order）分配的日志序号：
+ * 发送方构造记录时填 0，序列号模块写盘时填入；重启回放读出的记录带该值。
  */
 public record WalRecord(
         int module,
         int recordType,
         int linkType,
-        int flags,
         long opSeq,
         long linkSeq,
-        long writerEpoch,
+        long logSeq,
         InputRef inputRef,
-        int inputHash,
         List<WalOutput> outputs) {
 
     public WalRecord {
@@ -35,8 +40,8 @@ public record WalRecord(
         if (linkSeq < 0) {
             throw new IllegalArgumentException("linkSeq must be >= 0: " + linkSeq);
         }
-        if (writerEpoch < 0) {
-            throw new IllegalArgumentException("writerEpoch must be >= 0: " + writerEpoch);
+        if (logSeq < 0) {
+            throw new IllegalArgumentException("logSeq must be >= 0: " + logSeq);
         }
         Objects.requireNonNull(inputRef, "inputRef");
         outputs = outputs == null ? List.of() : List.copyOf(outputs);
@@ -66,12 +71,22 @@ public record WalRecord(
                 }
             }
         }
+        boolean applyOrder = recordType == RecordType.APPLY_ORDER.id();
         if (aeronLinkType == -1) {
-            if (linkType != 0 || linkSeq != 0) {
+            if (applyOrder) {
+                if (linkType == 0 || linkSeq < 1) {
+                    throw new IllegalArgumentException(
+                            "apply-order record requires linkType/linkSeq");
+                }
+            } else if (linkType != 0 || linkSeq != 0) {
                 throw new IllegalArgumentException(
                         "linkType/linkSeq must be 0 when there is no aeron output");
             }
         } else {
+            if (applyOrder) {
+                throw new IllegalArgumentException(
+                        "apply-order record must not carry an aeron output");
+            }
             if (linkType == 0) {
                 throw new IllegalArgumentException("linkType must be set when there is an aeron output");
             }

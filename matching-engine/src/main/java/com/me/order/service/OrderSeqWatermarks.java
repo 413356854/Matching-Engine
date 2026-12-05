@@ -53,6 +53,17 @@ public final class OrderSeqWatermarks {
         return sendFreezeSeq.incrementAndGet();
     }
 
+    /**
+     * WAL 回放：按记录头里的 linkSeq 推进发送水位（只增不减）。
+     *
+     * <p>回放的发送计数器不重新分配序号，而是跟随 WAL 中的原始 linkSeq。委托 WAL 按
+     * opSeq 读取，而同一 opSeq 区间的 freeze linkSeq 可能因多 symbol 并发分配而乱序，
+     * 所以推进取 max，不会回退。
+     */
+    public long observeSendFreezeSeq(long value) {
+        return sendFreezeSeq.accumulateAndGet(value, Math::max);
+    }
+
     public void restoreSendFreezeSeq(long value) {
         restore(sendFreezeSeq, "sendFreezeSeq", value);
     }
@@ -76,6 +87,11 @@ public final class OrderSeqWatermarks {
 
     public long nextSendSettleSeq() {
         return sendSettleSeq.incrementAndGet();
+    }
+
+    /** WAL 回放：按 SETTLE 记录头里的 linkSeq 推进发送水位（只增不减）。 */
+    public long observeSendSettleSeq(long value) {
+        return sendSettleSeq.accumulateAndGet(value, Math::max);
     }
 
     public void restoreSendSettleSeq(long value) {

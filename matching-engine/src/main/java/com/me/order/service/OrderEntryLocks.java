@@ -20,9 +20,8 @@ import org.springframework.stereotype.Component;
  * </ul>
  *
  * <p>获取顺序固定为「入口锁 → symbol 批次锁（升序）」。下单 consumer 按分区升序取
- * 本批入口锁；快照按 {@code placementLocks[0..N-1] → cancelLock → accountEntryLock →
- * accountLock → 全部 symbol insert 锁 → 全部 symbol update 锁} 的顺序获取，两者顺序一致，
- * 避免锁环。
+ * 本批入口锁；快照按 {@code placementLocks[0..N-1] → cancelLock → accountLock →
+ * 全部 symbol insert 锁} 的顺序获取，两者顺序一致，避免锁环。
  *
  * <p>锁数量由 {@code app.kafka.topic.partitions}（下单 topic 分区数）初始化；
  * 实际分区号超出配置时按取模兜底，保证不会数组越界。

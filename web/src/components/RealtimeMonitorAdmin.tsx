@@ -46,8 +46,10 @@ const QUEUE_DESCRIPTIONS: Record<string, string> = {
   'seq-freeze-2001': '冻结 WAL 追加',
   'seq-settle-2001': '清算 WAL 追加',
   'seq-ack-2007': '回执 WAL 追加',
+  'seq-admin-2008': '充提 WAL 追加',
   'seq-query-2005': '序列号水位查询',
   'seq-query-resp-2006': '序列号水位响应',
+  'deposit-2009': '充提命令 Aeron 通道',
 };
 
 /** 按前缀展开的并行队列：主描述后追加分片序号（#0..#7）。 */
@@ -87,11 +89,13 @@ const QUEUE_ORDER = [
   'account-freeze-inflight',
   'account-settle-inflight',
   'seq-ack-2007',
+  'seq-admin-2008',
   'freeze-ack-2003',
   'order-ack-ring-',
   'settle-sender',
   'seq-settle-2001',
   'settle-2004',
+  'deposit-2009',
   'account-committer',
   'order-committer',
   'seq-query-2005',
@@ -290,7 +294,7 @@ interface FlowChannelSpec {
  *
  * <p>队列卡片放在实际位置：模块内的是进程内队列（ring / FIFO / gauge），
  * 两个业务模块之间的是 Aeron 通道（2002 / 2003 / 2004），序列号模块内的是
- * WAL 追加与水位查询通道（2001 / 2007 / 2005 / 2006）。渲染时从当前队列
+ * WAL 追加与水位查询通道（2001 / 2007 / 2008 / 2005 / 2006）。渲染时从当前队列
  * 数据中取实际存在的分片和实时值；未映射的队列汇总到最后的「其他队列」。
  */
 const ORDER_MODULE: FlowModuleSpec = {
@@ -390,17 +394,19 @@ const ACCOUNT_MODULE: FlowModuleSpec = {
       sections: [
         {
           id: 'account-in',
-          title: '接收（Aeron 2002 / 2004）',
-          note: '两条链路共用 poller 与 8 路 slot',
+          title: '接收（Aeron 2002 / 2004 / 2009）',
+          note: '冻结 / 清算共用 poller 与 8 路 slot；充提只走 poller',
           items: [
             {
               kind: 'row',
               items: [
                 { kind: 'port', dir: 'in', label: '2002 冻结账单', sub: '← 委托', tone: 'order' },
                 { kind: 'port', dir: 'in', label: '2004 清算账单', sub: '← 委托', tone: 'order' },
+                { kind: 'port', dir: 'in', label: '2009 充提命令', sub: '← admin', tone: 'seq' },
               ],
             },
-            { kind: 'stage', label: '账户 poller', sub: 'aeron-account-poller（解 2002 / 2004）' },
+            { kind: 'queue', label: '充提命令通道', names: ['deposit-2009'] },
+            { kind: 'stage', label: '账户 poller', sub: 'aeron-account-poller（解 2002 / 2004 / 2009）' },
             {
               kind: 'row',
               items: [
@@ -447,7 +453,7 @@ const SEQ_MODULE: FlowModuleSpec = {
   tone: 'seq',
   title: '序列号模块',
   role: 'seq-receiver',
-  note: '演示版内嵌启动；生产可独立部署，业务侧只经 Aeron 2001 / 2007 / 2005 / 2006 访问',
+  note: '演示版内嵌启动；生产可独立部署，业务侧只经 Aeron 2001 / 2007 / 2008 / 2005 / 2006 访问',
   columns: [
     {
       id: 'seq-order',
@@ -494,13 +500,19 @@ const SEQ_MODULE: FlowModuleSpec = {
     },
     {
       id: 'seq-account',
-      title: '来自账户模块',
+      title: '来自账户 / admin 模块',
       sections: [
         {
           id: 'seq-account-wal',
           title: '2007 WAL 追加',
-          note: '冻结回执先落 WAL 再发 2003',
+          note: '冻结回执 / APPLY_ORDER journal 先落 WAL',
           items: [{ kind: 'queue', label: '回执 WAL 追加', names: ['seq-ack-2007'] }],
+        },
+        {
+          id: 'seq-admin-wal',
+          title: '2008 WAL 追加',
+          note: 'admin 充提先落 WAL 再发 2009',
+          items: [{ kind: 'queue', label: '充提 WAL 追加', names: ['seq-admin-2008'] }],
         },
       ],
     },

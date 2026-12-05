@@ -57,7 +57,9 @@
 - `settlement` → `account`、`order`
 - `marketdata` → 订阅 `order` 进程内撮合后输出的撮合对事件（只认 `shared` 事件类型）
 - `websocket`（演示接入层，非业务模块）→ 盘口端点只读调用撮合引擎 `MatchingEngine.depth()`；交易端点只发布 `shared` 的 Aeron 下单/撤单契约，不 import `currency` / `order`，不直接修改委托或账户，也不落库
-- `admin` → `account.service`（管理端充值）、`currency.service`（币种校验），消费撮合对事件归档用户成交；只调 service 接口，不直接访问对方 mapper / entity
+- `admin` → `account.service`（管理端充值、账户序列水位）、`order.service`（委托序列水位）、
+  `currency.service`（币种校验），消费撮合对事件归档用户成交；只调 service 接口，不直接访问
+  对方 mapper / entity
 
 ### 模块边界规则
 
@@ -114,7 +116,7 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 **接单与撮合**：`币币模块 REST（仅投递命令）→ me.order.commands-batch → 委托模块唯一接单入口 OrderCommandListener → Aeron 冻结账单（先写序列号模块 WAL，再发账户模块）→ 账户模块预占 → Aeron 2003 冻结回执 → 委托模块进程内调用 MatchingEngine → 委托清算 → Aeron 2004 清算账单 / me.match-pair-batch`。
 充值等非冻结资金命令仍走 `me.account.commands`（key=userId）；账户的 Kafka 输入（充值 / 结算）批次由 `AccountOperationService` 的全局锁串行执行，并按 Kafka 输入记录分配 `accountSeq`，批内由 `AccountService` 的分片锁保证同一账户的余额修改互斥（当前批次内顺序执行）。委托侧的下单、冻结回执、撤单三条链路同理，由 `OrderOperationService` 的全局锁串行，并按 Kafka 输入记录分配 `orderSeq`，批内顺序执行。两个模块各自把批次输出封装成 `SendPackage` 放入有界 FIFO 队列，由唯一的 `order-committer` / `account-committer` 按入队顺序提交 Kafka 事务；模块锁只覆盖业务处理、seq 分配和打包，Kafka 提交与下一批业务可以重叠。
 下单命令、撮合对按 symbol 分组，每个 symbol 一条批量消息（key=symbol）；资金流水按 userId 分组发送（key=userId），每个目标分区一条批量消息。消息体分别是 `OrderCommandBatch` / `MatchPairBatch` / `FundsFlowBatch` / `AccountOffsetSeqBatch`；冻结、清算、冻结回执全部走 Aeron，只有充值等非冻结资金命令 `me.account.commands` 仍是逐条消息。
-`me.orders` 与 `me.trades` 两个 topic 已从撮合链路移除；订单/订单簿状态仍是内存态（演示口径），通过本地 JSON 快照 + offset-seq 重放在启动时恢复，管理端可手动或每 8 小时自动备份。
+`me.orders` 与 `me.trades` 两个 topic 已从撮合链路移除；订单/订单簿状态仍是内存态（演示口径），通过本地 JSON 快照 + 序列号模块 WAL 回放在启动时恢复，管理端可手动或每 8 小时自动备份。
 
 ## 持久化组件（当前实现与规划）
 
@@ -126,7 +128,7 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 | 撮合对输出 | Kafka `me.match-pair-batch`（order 生产） | 成交 tick；行情模块聚合 K 线，admin 归档用户成交记录 | 本地 RF=1；RF=3 为生产规划 |
 | 查询投影 | QuestDB（当前）/ ClickHouse / PostgreSQL（规划） | 流水、委托历史、用户成交、成交 / K 线审计与查询 | 异步，不进热路径 |
 
-**一句话**：Kafka 负责冻结、结算、资金、撮合对与行情的持久化/解耦；**订单与撮合状态是进程内内存态**（演示口径），通过本地 JSON 快照 + offset-seq 重放恢复，不是逐条持久化。
+**一句话**：Kafka 负责冻结、结算、资金、撮合对与行情的持久化/解耦；**订单与撮合状态是进程内内存态**（演示口径），通过本地 JSON 快照 + 序列号模块 WAL 回放恢复，不是逐条持久化。
 
 **七个关键决策**
 
@@ -134,7 +136,7 @@ MatchingEngine（订单簿，价格-时间优先，M0 集合版）
 2. 撮合在冻结回执线程内同步完成；行情、结算、K 线通过 Kafka 异步解耦
 3. 订单簿**先集合版、后数组化**：M0 用 `TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 索引，先把正确性与确定性跑通；数组化（分页价格梯 + 两级位图 + 64B 订单槽 + 侵入式 FIFO，全 O(1)、零分配）列为 M3，换实现不动 `OrderBook` 接口
 4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水由账户模块分配全局流水号、QuestDB 按 poll 批次批量写入
-5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照 + offset-seq 重放见「备份消息 + 内存状态恢复」
+5. 确定性：冻结回执按 symbol 分区、由多个 consumer 读取（同一 symbol 内仍单线程），撮合阶段在全局 `orderLock` 内串行、整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值（key=userId）、冻结（key=symbol）、结算（key=slot）三条链路的批次由 `AccountOperationService` 全局锁串行，并按 Kafka 输入记录分配 `accountSeq`，跨链路的输入记录执行先后由该序号确定，批内按输入顺序串行、余额正确性由账户分片锁保证；委托侧下单 / 冻结回执 / 撤单三条链路由 `OrderOperationService` 全局锁串行，并按 Kafka 输入记录分配 `orderSeq`；快照 + 序列号 WAL 回放见「备份消息 + 内存状态恢复」
 6. 资金预占前置，撮合器只接收已冻结订单
 7. 背压快速失败（Kafka buffer / consumer lag 水位），绝不无限排队
 
@@ -252,10 +254,10 @@ pwsh -File .\stop-kafka.ps1
 | `me.order.cancels-batch` | 8 | 撤单批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCancelBatch`；币币 REST 经**独立撤单 Disruptor** 按「单 symbol 1000 条或 20ms」聚合，委托模块消费后撤销挂单并解冻剩余资金） |
 | `me.account.commands` | 8 | 充值 / 扣账等**非冻结**资金命令（`key=userId`，`logType` 指定业务日志类型；逐条消息） |
 | `me.match-pair-batch` | 8 | 撮合对批量消息（`key=symbol`，每个 symbol 一条，body=`MatchPairBatch`；行情模块消费生成 K 线 / 成交明细，admin 以独立消费组 `admin-user-trade` 消费并归档用户成交记录 `user_trade`，建表脚本 `doc/questdb/user_trade.sql`） |
-| `me.account.offset-seq-batch` | 8 | 账户操作全局序列（固定 `key=batch`，body=`AccountOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `accountSeq` 的映射；与资金流水 / 冻结回执 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息） |
+| `me.account.offset-seq-batch` | 8 | 账户操作全局序列（固定 `key=batch`，body=`AccountOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `accountSeq` 的映射；与资金流水 / 冻结回执 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息；admin 消费组 `admin-account-offset-seq` 每个 poll 批次只取最后一条写入 MySQL `tb_offset_seq`，同时归档 `AccountSeqWatermarks` 的 flowId 与六条链路序号） |
 | `me.funds-batch` | 8 | 资金流水批量消息（按 userId 哈希分区，每个分区每批一条，body=`FundsFlowBatch`；8 个 admin consumer 并行归档 QuestDB） |
 | `me.order.history-batch` | 8 | 委托历史批量消息（`key=symbol`，每个 symbol 一条，body=`OrderHistoryBatch`；只包含终态：撮合完成 `FILLED`、未成交撤销 `CANCELED`、部分成交终态 `PARTIALLY_FILLED`；admin 消费并归档 QuestDB `ord_history`，建表脚本 `doc/questdb/ord_history.sql`） |
-| `me.order.offset-seq-batch` | 8 | 委托操作全局序列（固定 `key=batch`，body=`OrderOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `orderSeq` 的映射；与撮合输出 / 结算命令 / 委托历史 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息） |
+| `me.order.offset-seq-batch` | 8 | 委托操作全局序列（固定 `key=batch`，body=`OrderOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `orderSeq` 的映射；与撮合输出 / 结算命令 / 委托历史 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息；admin 消费组 `admin-order-offset-seq` 每个 poll 批次只取最后一条写入 MySQL `tb_offset_seq`，同时归档 `OrderSeqWatermarks` 的四条链路序号） |
 | `me.depth` | 8 | 深度 / BBO 事件（规划；当前代码未使用） |
 
 > 下单、撤单、撮合对、委托历史按 symbol 分组（`key=symbol`），同一 symbol 的批次落在同一分区并保持顺序；资金流水按 userId 哈希分区，每个分区每批聚合一条批量消息；账户 / 委托 offset-seq 映射使用固定 `key=batch`，所有批次写入同一分区。单条批量消息最多封装 2000 个元素，超过时拆成多条。冻结 / 清算 / 冻结回执已改走 Aeron；旧的 `me.account.order-freeze-commands` / `me.account.order-freeze-commands-batch` / `me.order.freeze-results-batch` / `me.account.settlements-batch` / `me.order.freeze-results` / `me.marketdata` / `me.marketdata-batch` / `me.account.settlements` / `me.funds` topic 已删除或被 `-batch` topic 取代（行情批量 topic 现为 `me.match-pair-batch`），broker 中可能保留历史消息。
@@ -358,9 +360,10 @@ pwsh -File .\stop-kafka.ps1
   `(topic, partition, offset)` 与自己的 `accountSeq` 配对，封装成 `AccountOffsetSeqBatch` 发往
   `me.account.offset-seq-batch`。本批输出（资金流水 / 冻结回执 / offset-seq）先收集成
   `SendPackage`，释放模块锁后由 `account-committer` 统一提交，与消费 offset 在同一个 Kafka
-  事务内；因此账户锁只覆盖「状态修改 + seq 分配 + 打包」，不再覆盖网络提交。备份快照恢复后
-  按 `accountSeq` 顺序回溯重放输入消息，并用快照水位过滤已执行的记录。失败批次可能已经分配
-  但未提交序号，因此映射中的 `accountSeq` 单调递增但不保证连续；进程重启后从快照水位恢复。
+  事务内；因此账户锁只覆盖「状态修改 + seq 分配 + 打包」，不再覆盖网络提交。账户输入已全部
+  走 Aeron：dispatch 时在 `accountLock` 内写 APPLY_ORDER journal（`accountSeq → 输入
+  linkType/linkSeq`），快照恢复后按 `accountSeq + 1` 逐 +1 回放 WAL，参数块按 linkSeq
+  到发送方链路文件读取；offset-seq 批次只保留为审计序列，不再作为恢复依据。
 - **资金流水**：成功操作生成 `FundsFlowEvent`，封装进 `FundsFlowBatch` 发送到
   `me.funds-batch`（按 userId 哈希分区），事件携带日志类型、可用/冻结余额前后值。
 - **下单冻结回执**：`ORDER_FREEZE` 命令处理完（无论成功还是余额不足）都会经 Aeron（2003）
@@ -524,34 +527,58 @@ curl -G http://localhost:9000/exec `
 - 后台管理页「备份」已对接上述接口：可查看快照列表、展开详情、点击「立即备份」触发快照，
   并在顶部展示自动备份的开关、间隔、下次执行时间和上一次执行结果。
 
-### 启动快照恢复与 committed offset 重放
+### 启动快照恢复与序列号 WAL 回放
 
 恢复只在进程启动阶段执行，默认关闭：
 
 ```bash
 SNAPSHOT_RECOVERY_ENABLED=true \
-SNAPSHOT_RECOVERY_BACKUP_ID=0 \   # 0 = 最新快照；>0 = 指定 backup id
+SNAPSHOT_RECOVERY_BACKUP_ID=0 \   # 0 = 按 tb_offset_seq 水位选择；>0 = 指定 backup id
 java -jar matching-engine.jar
 ```
 
-执行顺序（Spring `SmartLifecycle` phase 10，早于 committer 50 / consumer 100）：
+执行顺序（phase 10 清队列 + 加载快照，phase 70 回放 WAL，phase 75 同步队列并打开开关，
+均早于 consumer 100）：
 
-1. 从 MySQL 选中快照记录或直接读取 `SNAPSHOT_RECOVERY_FILE`，校验格式版本、SHA-256、
-   topic 分区 / 消费组拓扑；
-2. 恢复账户、委托、订单簿、两个 seq 水位和结算 ID 生成器；
-3. 从两个 offset-seq topic 的 `replayCheckpoints.nextOffset` 读到 read_committed LSO，
-   得到「输入记录 → seq」映射，按 seq 排序并保留原始批次边界；
-4. 从快照 offset 到 broker committed offset 之间重放已提交输入：**只改状态、不发输出**
-   （discard `BatchOutput`），避免重复资金流水 / 结算；每批校验 service 重新分配的 seq
-   与 offset-seq 完全一致；
-5. 严格模式下扫描重放区间，要求可见输入记录与 offset-seq 映射一一对应；
+1. **队列关闭与清空（回放第 1 步）**：`SeqQueueService.clearQueues()` 先关闭 account / order
+   的 freeze / freeze-ack / settle 队列开关（`AtomicBoolean`，默认 false），再清空三条 Aeron
+   队列的存量消息。关闭期间 account poller 不消费 2002 / 2004，order ack poller 不消费 2003；
+   order 不分配 `sendFreezeSeq / sendSettleSeq`，account 不分配 `sendFreezeAckSeq`。开关与
+   清队列方法由 `AccountOperationService` / `OrderOperationService` 暴露，seq 只调用 service，
+   实现留在 account / order 的 serviceImpl；
+2. 从 MySQL `tb_offset_seq` 读取 order / account 最新 opSeq 水位，选择满足
+   `snapshot.account_seq <= account.op_seq` 且 `snapshot.order_seq <= order.op_seq` 的最新
+   快照；`SNAPSHOT_RECOVERY_FILE` / `SNAPSHOT_RECOVERY_BACKUP_ID` 可显式覆盖；
+3. 校验格式版本、SHA-256、topic 分区 / 消费组拓扑，恢复账户、委托、订单簿、两个
+   主序列号和全部链路水位；
+4. 序列号 WAL 主段回放：account 从 `accountSeq + 1`、order 从 `orderSeq + 1` 开始，按 opSeq
+   逐 +1 读取全部记录并重执行（discard `BatchOutput`，只改内存、不发输出）；
+   - 委托：`KafkaInputRef` 取下单 / 撤单原记录；`PeerInputRef` 指向账户 FREEZE_ACK，
+     按 linkType/linkSeq 到账户链路文件取回报文参数；
+   - 账户：APPLY_ORDER journal 只记录 `(opSeq, 输入 linkType, linkSeq)`，参数块按
+     linkSeq 区间到发送方链路文件（`order/order-freeze-*` / `order-settle-*` /
+     `account/admin-deposit-*`）读取；
+   - 本段只回放已经落 WAL 的记录；发送方 WAL 有、接收方尚未消费/写 journal 的队列消息
+     不在这里补放（旧“已读未记 / pending ack / derived ack”回放已删除），统一由下一步的
+     队列同步回补，避免回执重放产生的清算在 discard 模式下被丢弃；
+   - DEPOSIT（2009）不属于三条队列，未 journal 的充提输入不在本流程补放范围内；
+5. **队列同步（回放最后一步）**：account / order 各自回放完成后调用
+   `SeqQueueService.synchronizeQueues(ModuleId)` 注销模块标记；最后一个取消标记的调用触发
+   同步任务，比较三条链路两端水位：
+   `order.sendFreezeSeq - account.recvFreezeSeq`、
+   `account.sendFreezeAckSeq - order.recvFreezeAckSeq`、
+   `order.sendSettleSeq - account.recvSettleSeq`。只要 `send > recv`（存在缺口；等价于
+   「下一个发送号 `send + 1` 与最后接收号 `recv` 的差 > 1」）就按 linkSeq 区间从 WAL
+   取原始帧，经 account / order serviceImpl 重发到 2002 / 2003 / 2004 队列；发完打开
+   两个模块的就绪开关。若 WAL 回放服务未运行（`replay-on-start=false`），phase 75 的
+   `SeqQueueServiceImpl` 兜底同步并打开开关，避免默认关闭的队列让业务永久停摆；
 6. broker committed offset 缺失或落后于快照时，用 `alterConsumerGroupOffsets` 写回快照
    位点；正常情况保持 broker 位点，启动后 consumer 从该位点继续消费。
 
-崩溃前未提交的批次没有 offset-seq 映射、输入 offset 也未提交，恢复后由正常消费链路重新
-处理并按 at-least-once 语义发布输出。恢复期间 HTTP 统一返回 503
-（`RECOVERY_IN_PROGRESS`）；恢复失败会阻止 consumer 启动。主要配置见 `application.yml`
-中的 `app.snapshot.recovery.*`。
+WAL 回放不会从 0 全量加载：起点是快照水位 + 1；只有没有快照的空状态启动才从第一条
+WAL 记录重建。回放期间 HTTP 统一返回 503（`RECOVERY_IN_PROGRESS`）；恢复失败会阻止
+consumer 启动。主要配置见 `application.yml` 中的 `app.snapshot.recovery.*` 与
+`app.seq-receiver.replay-on-start`。
 
 ```powershell
 curl "http://localhost:8080/api/v1/admin/funds-flows?userId=1001&limit=50"
@@ -1336,11 +1363,13 @@ curl http://localhost:8080/api/v1/pairs
 演示数据见 [`doc/mysql/pair_seed.sql`](doc/mysql/pair_seed.sql)，建表脚本为
 [`pair_currency.sql`](doc/mysql/pair_currency.sql) / [`pair_symbol.sql`](doc/mysql/pair_symbol.sql)
 （`pair_currency` 直接包含 `raw_scale` 与 `CHECK (scale <= raw_scale)`）；
-备份快照记录表见 [`snapshot_backup.sql`](doc/mysql/snapshot_backup.sql)：
+备份快照记录表见 [`snapshot_backup.sql`](doc/mysql/snapshot_backup.sql)，
+offset-seq 消费水位表见 [`tb_offset_seq.sql`](doc/mysql/tb_offset_seq.sql)：
 
 ```powershell
 mysql --default-character-set=utf8mb4 -uadmin -padmin db_exchange < doc/mysql/pair_seed.sql
 mysql --default-character-set=utf8mb4 -uadmin -padmin db_exchange < doc/mysql/snapshot_backup.sql
+mysql --default-character-set=utf8mb4 -uadmin -padmin db_exchange < doc/mysql/tb_offset_seq.sql
 ```
 
 ### 下单

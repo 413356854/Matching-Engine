@@ -15,7 +15,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -52,7 +51,7 @@ class SeqWriteThroughputTest {
         byte[] payload = new byte[payloadBytes];
         long[] seq = {1L};
 
-        try (SeqRecordStore store = new SeqRecordStore(dir, Set.of(ModuleId.ORDER))) {
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
             run(store, payload, batchSize, seq, TimeUnit.SECONDS.toNanos(warmupSeconds),
                     maxBytes, null);
 
@@ -79,7 +78,7 @@ class SeqWriteThroughputTest {
     }
 
     private long logBytes() throws IOException {
-        try (Stream<Path> stream = Files.list(dir)) {
+        try (Stream<Path> stream = Files.walk(dir)) {
             long total = 0L;
             for (Path path : stream.toList()) {
                 if (path.getFileName().toString().endsWith(".log")) {
@@ -99,17 +98,7 @@ class SeqWriteThroughputTest {
             List<WalRecord> records = new ArrayList<>(batchSize);
             for (int index = 0; index < batchSize; index++) {
                 long linkSeq = seq[0]++;
-                records.add(new WalRecord(
-                        ModuleId.ORDER.id(),
-                        RecordType.INPUT_APPLIED.id(),
-                        LinkType.FREEZE.id(),
-                        0,
-                        linkSeq,
-                        linkSeq,
-                        0,
-                        new KafkaInputRef(123, 2, linkSeq),
-                        0,
-                        List.of(new AeronWalOutput(2002, linkSeq, 0, 1, payload))));
+                records.add(new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), LinkType.FREEZE.id(), linkSeq, linkSeq, 0, new KafkaInputRef(123, 2, linkSeq), List.of(new AeronWalOutput(2002, linkSeq, 0, 1, payload))));
             }
             long started = System.nanoTime();
             store.appendBatch(records);

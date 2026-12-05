@@ -1,21 +1,19 @@
 package com.me.account.mq;
 
+import com.me.account.dto.AccountOffsetSeq;
 import com.me.account.dto.AccountOffsetSeqBatch;
 import com.me.account.dto.AccountOperationResult;
 import com.me.kafka.BatchOutput;
+import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 /**
- * 把「账户输入消费记录 → accountSeq」的映射发往 {@code me.account.offset-seq-batch}。
+ * 把「账户输入 → accountSeq」的映射发往 {@code me.account.offset-seq-batch}。
  *
- * <p>{@link com.me.account.service.AccountOperationService} 按输入顺序为每条 Kafka
- * 输入记录分配独立序号，并把（topic / partition / offset）与该序号配对；这里把整批映射
- * 封装成<b>一条</b>批量消息（固定 key {@code batch}，落同一分区），与资金流水一起由
- * 模块 committer 发送。
- *
- * <p>备份快照恢复后回溯 Kafka 消息时，按 {@code accountSeq} 顺序重放输入消息，
- * 并用快照水位过滤已经执行过的记录。
+ * <p>账户输入已全部走 Aeron：映射元素里的 Kafka topic/partition/offset 留白，改为记录
+ * {@code accountSeq} 与输入 {@code linkSeq}。整批映射封装成一条批量消息（固定 key
+ * {@code batch}，落同一分区），与资金流水一起由模块 committer 发送。
  */
 @Component
 public class AccountOffsetSeqPublisher {
@@ -27,15 +25,16 @@ public class AccountOffsetSeqPublisher {
         this.topic = topic;
     }
 
-    /**
-     * 把本批 Kafka 输入记录 → accountSeq 的映射追加到 {@link BatchOutput}，供快照恢复
-     * 按序回溯；没有 Kafka 输入（Aeron 冻结 / 清算）时跳过。这里不直接发 Kafka，
-     * 由模块 committer 统一发送。
-     */
+    /** 没有 Aeron 输入（理论上不会发生）时跳过；不直接发 Kafka，由 committer 统一发送。 */
     public void bufferOffsets(BatchOutput output, AccountOperationResult result) {
-        if (result.offsets().isEmpty()) {
+        bufferOffsets(output, result.offsets());
+    }
+
+    /** 并行 apply 的完成回调没有结果对象，直接传本批的映射列表。 */
+    public void bufferOffsets(BatchOutput output, List<AccountOffsetSeq> offsets) {
+        if (offsets == null || offsets.isEmpty()) {
             return;
         }
-        output.sendBatchMessage(topic, result.offsets(), AccountOffsetSeqBatch::new);
+        output.sendBatchMessage(topic, offsets, AccountOffsetSeqBatch::new);
     }
 }

@@ -114,9 +114,7 @@ class OrderMatchingServiceImplTest {
         FundsCommand freeze = applied.freezeCommand();
         assertNotNull(freeze);
 
-        var paid = orders.onFreezeResult(new OrderFreezeResultEvent(
-                freeze.requestId(), freeze.refId(), freeze.userId(), freeze.currency(),
-                freeze.amount(), true, null, Instant.now()), SYMBOL);
+        var paid = orders.onFreezeResult(new OrderFreezeResultEvent(freeze.requestId(), freeze.refId(), true, null), SYMBOL);
         assertTrue(paid.handled());
         assertNotNull(paid.placedEvent());
         return new PlacedOrder(orderId, paid.placedEvent());

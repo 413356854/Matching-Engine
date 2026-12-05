@@ -3,6 +3,7 @@ package com.me.aeron;
 import com.me.metrics.QueueBacklogStats;
 import com.me.seq.protocol.ControlMessage;
 import com.me.seq.protocol.ControlMessageCodec;
+import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.MsgType;
 import com.me.seq.protocol.WalRecordCodec;
@@ -83,16 +84,79 @@ public final class SeqWatermarkClient implements SmartLifecycle {
         return durableLinkSeq;
     }
 
-    /** 按写入顺序读取模块记录（WAL 字节）；返回空列表表示没有更多记录。 */
-    public List<byte[]> readRaw(ModuleId module, long fromOpSeq, int maxBytes, int maxRecords) {
+    /**
+     * 与 {@link #durableLinkSeq} 相同，但查询失败直接抛错。
+     *
+     * <p>用于「必须先知道最终序号才能写 WAL」的发送方（admin 充提）：失败返回 0 会让
+     * 调用方复用已经分配过的 linkSeq，必须显式失败。
+     */
+    public long durableLinkSeqStrict(ModuleId module, int linkType) {
+        ControlMessage response = request(MsgType.WATERMARK_REQ,
+                ServerMessages.watermarkReq((byte) module.id(), (byte) linkType));
+        if (response == null) {
+            throw new IllegalStateException("seq module watermark query failed: module="
+                    + module + ", linkType=" + linkType);
+        }
+        return ServerMessages.wrap(response.body()).getLong();
+    }
+
+    /**
+     * 按写入顺序读取模块记录（WAL 字节），从 logSeq >= fromLogSeq 开始；返回空列表表示
+     * 没有更多记录。
+     *
+     * <p>用 logSeq 而不是 opSeq 作为翻页游标：同一输入可能产生多条 WAL 记录（例如账户的
+     * apply-order + freeze-ack），它们共享 opSeq；logSeq 由序列号模块按写入顺序分配，
+     * 严格递增且唯一。
+     */
+    public List<byte[]> readRaw(ModuleId module, long fromLogSeq, int maxBytes, int maxRecords) {
+        List<byte[]> records = new ArrayList<>();
+        long from = fromLogSeq;
+        while (true) {
+            ControlMessage response = request(MsgType.READ_LOG_REQ,
+                    ServerMessages.readLogReq((byte) module.id(), from, maxBytes, maxRecords));
+            if (response == null) {
+                throw new IllegalStateException("sequence module read failed: module=" + module
+                        + ", fromLogSeq=" + from);
+            }
+            byte[] data = response.body();
+            int offset = 0;
+            long lastLogSeq = from - 1;
+            while (offset < data.length) {
+                byte[] remaining = Arrays.copyOfRange(data, offset, data.length);
+                int total = WalRecordCodec.totalLength(remaining);
+                byte[] record = Arrays.copyOf(remaining, total);
+                records.add(record);
+                lastLogSeq = WalRecordCodec.decode(record).logSeq();
+                offset += total;
+            }
+            if ((response.flags() & 1) == 0) {
+                break;
+            }
+            if (lastLogSeq < from) {
+                break;
+            }
+            from = lastLogSeq + 1;
+        }
+        return records;
+    }
+
+    /**
+     * 按 opSeq 升序读取模块 WAL 中 {@code opSeq >= fromOpSeq} 的记录。
+     *
+     * <p>同一 opSeq 的多条记录（例如账户的 APPLY_ORDER journal + 冻结回执）由序列号
+     * 模块整组返回，翻页游标用最后一条记录的 opSeq + 1，不会把同组记录拆到两页。
+     * 快照恢复从 {@code snapshotSeq + 1} 开始调用，不传入 0 做全量加载。
+     */
+    public List<byte[]> readByOpSeq(ModuleId module, long fromOpSeq, int maxBytes,
+                                    int maxRecords) {
         List<byte[]> records = new ArrayList<>();
         long from = fromOpSeq;
         while (true) {
             ControlMessage response = request(MsgType.READ_REQ,
                     ServerMessages.readReq((byte) module.id(), from, maxBytes, maxRecords));
             if (response == null) {
-                throw new IllegalStateException("sequence module read failed: module=" + module
-                        + ", fromOpSeq=" + from);
+                throw new IllegalStateException("sequence module opSeq read failed: module="
+                        + module + ", fromOpSeq=" + from);
             }
             byte[] data = response.body();
             int offset = 0;
@@ -116,12 +180,60 @@ public final class SeqWatermarkClient implements SmartLifecycle {
         return records;
     }
 
-    /** 该模块已持久化的最大 opSeq；查询失败返回 0。 */
+    /**
+     * 按链路参数块读取 {@code [fromLinkSeq, toLinkSeq]} 闭区间内的记录。
+     *
+     * <p>序列号模块按 linkSeq 区间定位发送方链路文件（例如
+     * {@code order/order-freeze-1-1000.log}），只打开覆盖该区间的文件；用于账户
+     * journal 回放时按 linkSeq 取回原始账单参数。
+     */
+    public List<byte[]> readLinkRange(ModuleId module, LinkType linkType, long fromLinkSeq,
+                                      long toLinkSeq, int maxBytes, int maxRecords) {
+        List<byte[]> records = new ArrayList<>();
+        long from = fromLinkSeq;
+        while (from <= toLinkSeq) {
+            ControlMessage response = request(MsgType.READ_LINK_REQ,
+                    ServerMessages.readLinkReq((byte) module.id(), (byte) linkType.id(),
+                            from, toLinkSeq, maxBytes, maxRecords));
+            if (response == null) {
+                throw new IllegalStateException("sequence module link read failed: module="
+                        + module + ", linkType=" + linkType + ", fromLinkSeq=" + from);
+            }
+            byte[] data = response.body();
+            int offset = 0;
+            long lastLinkSeq = from - 1;
+            while (offset < data.length) {
+                byte[] remaining = Arrays.copyOfRange(data, offset, data.length);
+                int total = WalRecordCodec.totalLength(remaining);
+                byte[] record = Arrays.copyOf(remaining, total);
+                records.add(record);
+                lastLinkSeq = WalRecordCodec.decode(record).linkSeq();
+                offset += total;
+            }
+            if ((response.flags() & 1) == 0) {
+                break;
+            }
+            if (lastLinkSeq < from) {
+                break;
+            }
+            from = lastLinkSeq + 1;
+        }
+        return records;
+    }
+
+    /**
+     * 该模块已持久化的最大 opSeq。
+     *
+     * <p>查询失败（超时 / 序列号模块不可用）直接抛异常，<b>不再返回 0 默认值</b>：0
+     * 只能表示“查询成功且该模块还没有任何记录”。调用方不能把查询失败当成 WAL 为空 /
+     * 被 reset，否则会做出错误的恢复决策。
+     */
     public long maxOpSeq(ModuleId module) {
         ControlMessage response = request(MsgType.HEALTH_REQ,
                 ServerMessages.healthReq((byte) module.id()));
         if (response == null) {
-            return 0;
+            throw new IllegalStateException(
+                    "seq module maxOpSeq query failed: module=" + module);
         }
         ByteBuffer body = ServerMessages.wrap(response.body());
         body.get();

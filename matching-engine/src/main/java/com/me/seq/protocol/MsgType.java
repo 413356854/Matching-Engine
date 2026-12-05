@@ -19,7 +19,11 @@ public enum MsgType {
     EPOCH_REQ(16),
     EPOCH_RESP(17),
     WM_REPORT(18),
-    PUBLISHED_REPORT(19);
+    PUBLISHED_REPORT(19),
+    /** 按 logSeq（而不是 opSeq）续读；同一 opSeq 可能对应多条 WAL 记录。 */
+    READ_LOG_REQ(20),
+    /** 按 (linkType, linkSeq) 区间读取链路参数块；文件名由 linkSeq 区间决定。 */
+    READ_LINK_REQ(21);
 
     private final int id;
 

@@ -96,7 +96,7 @@ public final class KafkaConsumerRunner<T> implements Runnable {
     private final int combineTargetRecords;
     private final int combineMaxWaitMs;
     private final FailurePolicy failurePolicy;
-    /** stage 名称（order-command / account-command / ...）。 */
+    /** stage 名称（order-command / order-cancel / ...）。 */
     private final String stage;
     /** 上次成功 commitSync 的诊断 offset；只在本 runner 的消费线程访问。 */
     private final Map<TopicPartition, Long> lastCommittedOffsets = new HashMap<>();

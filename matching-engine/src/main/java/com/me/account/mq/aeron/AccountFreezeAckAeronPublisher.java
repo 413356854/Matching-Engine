@@ -9,6 +9,7 @@ import com.me.seq.protocol.AeronWalOutput;
 import com.me.seq.protocol.KafkaInputRef;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
+import com.me.seq.protocol.PeerInputRef;
 import com.me.seq.protocol.RecordType;
 import com.me.seq.protocol.WalRecord;
 import com.me.shared.event.AeronFreezeResultBatch;
@@ -35,6 +36,11 @@ import org.springframework.stereotype.Component;
  *       linkSeq（发送委托冻结序列号）、inputRef=Kafka（原始委托输入位置）；</li>
  *   <li>body：一个 Aeron 输出，payload 是 Fory 编码的 {@link AeronFreezeResultBatch}。</li>
  * </ul>
+ *
+ * <p>同一条 account seq stream 还承载「输入应用顺序」journal
+ * （{@link #publishApplyOrder}，{@link RecordType#APPLY_ORDER}）：它在 dispatch 时、
+ * apply 之前写入，记录 account opSeq 与输入 linkType/linkSeq 的对应关系，供快照后
+ * 重放恢复 FREEZE / SETTLE 的原始执行顺序。
  *
  * <p>先发序列号模块（只发送 WAL，不等待 force），再发委托模块（执行撮合 + 清算）。
  * 两条链路都是主流程必需：未连接 / 持续背压时在发送线程内阻塞重试，
@@ -107,12 +113,10 @@ public final class AccountFreezeAckAeronPublisher implements SmartLifecycle {
                 ModuleId.ACCOUNT.id(),
                 RecordType.INPUT_APPLIED.id(),
                 LinkType.FREEZE_ACK.id(),
-                0,
                 opSeq,
                 linkSeq,
                 0,
                 new KafkaInputRef(kafkaTopicId, kafkaPartition, kafkaOffset),
-                0,
                 List.of(new AeronWalOutput(
                         properties.freezeAckStreamId(), linkSeq, 0, 1, ackPayload)));
 
@@ -127,6 +131,47 @@ public final class AccountFreezeAckAeronPublisher implements SmartLifecycle {
         ackBuffer.putInt(0, ackPayload.length, ByteOrder.BIG_ENDIAN);
         ackBuffer.putBytes(Integer.BYTES, ackPayload);
         return new PendingOffer(PendingOffer.Kind.FREEZE_ACK, opSeq, linkSeq, seqFrame, ackFrame);
+    }
+
+    /**
+     * 发送一条账户「输入应用顺序」WAL 记录（{@link RecordType#APPLY_ORDER}）。
+     *
+     * <p>必须在 {@code accountLock} 内、apply 之前调用：记录
+     * {@code (account opSeq, 输入模块, 输入链路, 输入 linkSeq)}。重放时按 account opSeq
+     * 排序，才能恢复 FREEZE / SETTLE / DEPOSIT 跨链路的原始执行顺序（WAL 物理顺序由
+     * 多个发送线程 / publication 决定，与账户实际执行顺序无关）。
+     *
+     * <p>记录没有 Aeron 输出；头里的 linkSeq 复用 account opSeq，作为
+     * {@link LinkType#ACCOUNT_APPLIED} 链路的单调序号，同时用于 WAL 分段。
+     */
+    public void publishApplyOrder(long opSeq, ModuleId inputModule, int inputLinkType,
+                                  long inputLinkSeq) {
+        if (!running) {
+            throw new IllegalStateException("account seq publisher is not running");
+        }
+        WalRecord record = new WalRecord(
+                ModuleId.ACCOUNT.id(),
+                RecordType.APPLY_ORDER.id(),
+                LinkType.ACCOUNT_APPLIED.id(),
+                opSeq,
+                opSeq,
+                0,
+                new PeerInputRef(inputModule.id(), inputLinkType, inputLinkSeq, 0, 1),
+                List.of());
+        ExpandableArrayBuffer buffer = buffers.get();
+        int walLength = codec.encodeWalRecord(record, buffer, 0);
+        byte[] frame = new byte[walLength];
+        buffer.getBytes(0, frame, 0, walLength);
+        ConcurrentPublication publication = seqPublication;
+        if (publication == null) {
+            throw new IllegalStateException("account seq publication is not started");
+        }
+        long result = awaitOffer(publication, frame);
+        if (result < 0) {
+            throw new IllegalStateException("failed to send account apply-order WAL: opSeq="
+                    + opSeq + ", linkType=" + inputLinkType + ", linkSeq=" + inputLinkSeq
+                    + ", result=" + result);
+        }
     }
 
     /** 发送冻结回执 WAL 帧到序列号模块；由业务 serviceImpl 在释放 accountLock 后调用。 */

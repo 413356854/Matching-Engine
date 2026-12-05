@@ -1,7 +1,5 @@
 package com.me.shared.event;
 
-import java.time.Instant;
-
 /**
  * 下单冻结结果事件：账户模块消费 {@link FundsLogType#ORDER_FREEZE} 命令后回执给委托模块。
  *
@@ -14,10 +12,6 @@ import java.time.Instant;
 public record OrderFreezeResultEvent(
         String requestId,
         long orderId,
-        long userId,
-        String currency,
-        long amount,
         boolean success,
-        String reason,
-        Instant occurredAt) {
+        String reason) {
 }

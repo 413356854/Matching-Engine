@@ -5,7 +5,7 @@ import java.util.Locale;
 
 /**
  * 资金操作命令，来自 Aeron 冻结账单（ORDER_FREEZE，{@code AeronFreezeCommandsBatch}
- * 的元素）或 Kafka {@code me.account.commands}（充值 / 扣账等）。
+ * 的元素）、清算账单，或 admin 充提账单（{@code AeronDepositCommandsBatch}）。
  *
  * <p>命令携带的是<b>日志类型</b>（如 {@code DEPOSIT} / {@code FREEZE}），
  * 账户服务通过 {@code logType.op()} 取出原子操作类型后执行，不按具体日志类型分支。
@@ -16,8 +16,7 @@ import java.util.Locale;
  * 使用包装类型是为了兼容旧命令 JSON（没有该字段）：Jackson 3 默认拒绝把缺失字段映射成
  * 基本类型，缺失的 {@code refId} 会反序列化为 {@code null}，再由构造器归一成 0。
  *
- * <p>{@code symbol} 只在冻结命令上使用：账户模块需要按 symbol 汇总冻结回执，
- * 保证撮合阶段按 symbol 保序。充值等命令为 {@code null}。
+ * <p>symbol 只在批次头（{@code AeronFreezeCommandsBatch.symbol}）携带；命令级不再重复。
  */
 public record FundsCommand(
         String requestId,
@@ -25,8 +24,7 @@ public record FundsCommand(
         String currency,
         FundsLogType logType,
         long amount,
-        Long refId,
-        String symbol) {
+        Long refId) {
 
     public FundsCommand {
         if (currency != null) {
@@ -35,14 +33,5 @@ public record FundsCommand(
         if (refId == null) {
             refId = 0L;
         }
-        if (symbol != null) {
-            symbol = symbol.strip().toUpperCase(Locale.ROOT);
-        }
-    }
-
-    /** 兼容充值等不携带 symbol 的资金命令。 */
-    public FundsCommand(String requestId, long userId, String currency, FundsLogType logType,
-                        long amount, Long refId) {
-        this(requestId, userId, currency, logType, amount, refId, null);
     }
 }

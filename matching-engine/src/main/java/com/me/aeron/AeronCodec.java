@@ -1,5 +1,6 @@
 package com.me.aeron;
 
+import com.me.account.dto.AeronDepositCommandsBatch;
 import com.me.account.dto.AeronFreezeCommandsBatch;
 import com.me.account.dto.AeronSettlementBatch;
 import com.me.seq.protocol.SeqProtocol;
@@ -113,6 +114,28 @@ public class AeronCodec {
     public AeronSettlementBatch decodeSettlementBatch(DirectBuffer buffer, int offset,
                                                       int length) {
         return decodeSettlementBatch(readPayload(buffer, offset, length,
+                SeqProtocol.MAX_PAYLOAD_BYTES));
+    }
+
+    /** 充值 / 提现命令负载：Fory 编码，上限 1MiB。 */
+    public byte[] encodeDepositBatch(AeronDepositCommandsBatch batch) {
+        return serialize(batch, SeqProtocol.MAX_PAYLOAD_BYTES);
+    }
+
+    /** 解码充值 / 提现命令负载。 */
+    public AeronDepositCommandsBatch decodeDepositBatch(byte[] payload) {
+        if (payload == null || payload.length == 0
+                || payload.length > SeqProtocol.MAX_PAYLOAD_BYTES) {
+            throw new IllegalArgumentException("deposit batch payload length invalid: "
+                    + (payload == null ? 0 : payload.length));
+        }
+        return deserialize(payload, AeronDepositCommandsBatch.class);
+    }
+
+    /** 从 Aeron fragment 解码充值 / 提现命令（4 字节长度前缀 + Fory 负载）。 */
+    public AeronDepositCommandsBatch decodeDepositBatch(DirectBuffer buffer, int offset,
+                                                        int length) {
+        return decodeDepositBatch(readPayload(buffer, offset, length,
                 SeqProtocol.MAX_PAYLOAD_BYTES));
     }
 

@@ -110,12 +110,10 @@ public final class OrderFreezeAeronPublisher implements SmartLifecycle {
                 ModuleId.ORDER.id(),
                 RecordType.INPUT_APPLIED.id(),
                 LinkType.FREEZE.id(),
-                0,
                 input.orderSeq(),
                 linkSeq,
                 0,
                 new KafkaInputRef(kafkaTopicId, input.partition(), input.offset()),
-                0,
                 List.of(new AeronWalOutput(
                         properties.freezeStreamId(), linkSeq, 0, 1, freezePayload)));
 

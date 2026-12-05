@@ -66,6 +66,8 @@ class ModuleWalTest {
                 assertEquals(Status.OK, append(wal, kafkaRecord(i, "v" + i)).status());
             }
             assertEquals(12, wal.lastOpSeq());
+            assertTrue(Files.exists(dir.resolve("order-opseq-1-3.log")));
+            assertTrue(Files.exists(dir.resolve("order-opseq-10-12.log")));
         }
 
         try (ModuleWal wal = new ModuleWal(ModuleId.ORDER, dir, CONFIG)) {
@@ -87,7 +89,7 @@ class ModuleWalTest {
             for (int i = 1; i <= 12; i++) {
                 assertEquals(Status.OK, append(wal, kafkaRecord(i, "v" + i)).status());
             }
-            lastSegment = dir.resolve(String.format("%020d.wal", 10));
+            lastSegment = dir.resolve("order-opseq-10-12.log");
             sizeBefore = Files.size(lastSegment);
         }
         Files.write(lastSegment, new byte[100], StandardOpenOption.APPEND);
@@ -104,21 +106,11 @@ class ModuleWalTest {
     }
 
     private static WalRecord kafkaRecord(long opSeq, String value) {
-        return new WalRecord(
-                ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), 0, 0,
-                opSeq, 0, 1,
-                new KafkaInputRef(1, 0, opSeq),
-                0,
-                List.of(new KafkaWalOutput(2, 0, 0, List.of(), new byte[]{1},
+        return new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), 0, opSeq, 0, 0, new KafkaInputRef(1, 0, opSeq), List.of(new KafkaWalOutput(2, 0, 0, List.of(), new byte[]{1},
                         value.getBytes(StandardCharsets.UTF_8))));
     }
 
     private static WalRecord aeronRecord(long opSeq, long linkSeq) {
-        return new WalRecord(
-                ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), LinkType.FREEZE.id(), 0,
-                opSeq, linkSeq, 1,
-                new KafkaInputRef(1, 0, opSeq),
-                0,
-                List.of(new AeronWalOutput(1001, linkSeq, 0, 1, new byte[]{9})));
+        return new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), LinkType.FREEZE.id(), opSeq, linkSeq, 0, new KafkaInputRef(1, 0, opSeq), List.of(new AeronWalOutput(1001, linkSeq, 0, 1, new byte[]{9})));
     }
 }

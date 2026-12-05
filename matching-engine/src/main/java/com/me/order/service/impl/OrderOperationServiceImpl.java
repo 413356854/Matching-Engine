@@ -25,6 +25,7 @@ import com.me.order.mq.OrderOffsetSeqPublisher;
 import com.me.order.mq.aeron.OrderFreezeAeronPublisher;
 import com.me.order.mq.aeron.OrderFreezeOfferHandler;
 import com.me.order.mq.aeron.OrderFreezeOfferSender;
+import com.me.order.mq.aeron.OrderQueueGate;
 import com.me.order.mq.aeron.OrderSettlementAeronPublisher;
 import com.me.order.mq.aeron.OrderSettlementOfferHandler;
 import com.me.order.mq.aeron.OrderSettlementOfferSender;
@@ -41,6 +42,8 @@ import com.me.order.service.OrderEntryLocks;
 import com.me.order.service.OrderSymbolLocks;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
+import com.me.seq.protocol.QueueFrameCodec;
+import com.me.seq.protocol.WalRecord;
 import com.me.shared.event.OrderFreezeResultEvent;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCancelCommand;
@@ -59,6 +62,7 @@ import jakarta.annotation.PostConstruct;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
@@ -121,6 +125,13 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     private final OrderSeqWatermarks seqWatermarks;
 
     /**
+     * freeze / settle 产出侧与 freeze-ack 消费侧的队列开关。
+     *
+     * <p>生产环境由 Spring 注入单例，默认关闭；单元测试使用一个已打开的独立实例。
+     */
+    private final OrderQueueGate queueGate;
+
+    /**
      * 委托模块批次锁：按交易对 symbol + 操作维度（insert / update）拆分。
      * 下单走 insert，冻结回执与撤单走 update；同一 symbol 的 insert 与 update 并行，
      * 同一维度内串行。
@@ -159,6 +170,29 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             OrderOffsetSeqPublisher offsetSeqPublisher,
             FatalState fatalState,
             OrderSeqWatermarks seqWatermarks) {
+        this(orderService, configCache, orderMatchingService, orderSymbolLocks, orderEntryLocks,
+                freezeAeronPublisher, freezeOfferSender, settlementAeronPublisher,
+                settlementOfferSender, matchPairPublisher, orderHistoryPublisher,
+                offsetSeqPublisher, fatalState, seqWatermarks, readyQueueGate());
+    }
+
+    @Autowired
+    public OrderOperationServiceImpl(
+            OrderService orderService,
+            OrderConfigCache configCache,
+            OrderMatchingService orderMatchingService,
+            OrderSymbolLocks orderSymbolLocks,
+            OrderEntryLocks orderEntryLocks,
+            OrderFreezeAeronPublisher freezeAeronPublisher,
+            OrderFreezeOfferSender freezeOfferSender,
+            OrderSettlementAeronPublisher settlementAeronPublisher,
+            OrderSettlementOfferSender settlementOfferSender,
+            MatchPairEventPublisher matchPairPublisher,
+            OrderHistoryPublisher orderHistoryPublisher,
+            OrderOffsetSeqPublisher offsetSeqPublisher,
+            FatalState fatalState,
+            OrderSeqWatermarks seqWatermarks,
+            OrderQueueGate queueGate) {
         this.orderService = orderService;
         this.configCache = configCache;
         this.orderMatchingService = orderMatchingService;
@@ -174,6 +208,14 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
         this.offsetSeqPublisher = offsetSeqPublisher;
         this.fatalState = fatalState;
         this.seqWatermarks = seqWatermarks;
+        this.queueGate = queueGate;
+    }
+
+    /** 测试路径：开关默认打开，等价于队列始终可消费 / 可产出。 */
+    private static OrderQueueGate readyQueueGate() {
+        OrderQueueGate gate = new OrderQueueGate();
+        gate.setReady(true);
+        return gate;
     }
 
     /** 冻结 / 清算 offer 的发送逻辑留在本类；sender 只按 FIFO 顺序回调。 */
@@ -398,7 +440,9 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             }
             String symbol = record.key();
             if (symbol == null || symbol.isBlank()) {
-                symbol = commands.get(0).symbol();
+                OrderCommandBatch commandBatch = record.value();
+                symbol = commandBatch == null || commandBatch.getMsgList().isEmpty()
+                        ? "" : commandBatch.getMsgList().get(0).symbol();
             }
             batches.add(new RecordFreezeBatch(offsets.get(index), symbol, commands));
         }
@@ -418,6 +462,9 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
         // 否则账户侧会把乱序到达的低 linkSeq 当重复丢弃。
         freezeSeqLock.lock();
         try {
+            // 队列关闭时不得分配 sendFreezeSeq / 产出 2002 账单；检查紧贴分配点，
+            // 回放走 discard 不经过这里。
+            requireQueueEnabled("freeze");
             for (RecordFreezeBatch batch : batches) {
                 long linkSeq = seqWatermarks.nextSendFreezeSeq();
                 // 同一份冻结账单先作为 WAL 记录发序列号模块（2001）持久化，
@@ -449,6 +496,10 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
         // sender 单线程按入队顺序编码/发送，账户侧不会因为乱序丢弃低 linkSeq。
         settleSeqLock.lock();
         try {
+            if (!settlements.isEmpty()) {
+                // 队列关闭时不得分配 sendSettleSeq / 产出 2004 账单；检查紧贴分配点。
+                requireQueueEnabled("settle");
+            }
             long linkSeq = settlements.isEmpty() ? 0 : seqWatermarks.nextSendSettleSeq();
             // 锁内只分配 linkSeq 并按序入队；Fory / WAL / 2004 帧编码下沉到 sender 线程，
             // 避免两个 ack handler 在全局 settleSeqLock 内串行编码。
@@ -920,6 +971,8 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
         }
         settleSeqLock.lock();
         try {
+            // 队列关闭时不得分配 sendSettleSeq / 产出 2004 解冻账单；检查紧贴分配点。
+            requireQueueEnabled("settle");
             List<PendingSettlement> pendings = new ArrayList<>(settlements.size());
             for (RecordSettlement item : settlements) {
                 int index = indexOfRecord(records, item.source().record());
@@ -929,7 +982,7 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
                 }
                 OrderOffsetSeq input = offsets.get(index);
                 long linkSeq = seqWatermarks.nextSendSettleSeq();
-                String symbol = item.settlements().get(0).symbol();
+                String symbol = item.source().command().symbol();
                 // 锁内只分配 linkSeq；Fory / WAL / 2004 帧编码下沉到 sender 线程。
                 pendings.add(new PendingSettlement(PendingSettlement.Source.CANCEL,
                         input.orderSeq(), 0L, symbol, linkSeq,
@@ -1007,6 +1060,83 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     @Override
     public void restoreSeq(long seq) {
         seqWatermarks.restoreOpSeq(seq);
+    }
+
+    // ==================================================================
+    // 队列开关 / 队列同步（供序列号模块调用）
+    // ==================================================================
+
+    @Override
+    public boolean queueEnabled() {
+        return queueGate.isReady();
+    }
+
+    @Override
+    public void setQueueEnabled(boolean enabled) {
+        queueGate.setReady(enabled);
+    }
+
+    @Override
+    public int clearQueueMessages() {
+        return queueGate.clearQueuedMessages();
+    }
+
+    @Override
+    public void republishFreezeFrames(List<WalRecord> records) {
+        republishFrames(records, LinkType.FREEZE, "FREEZE",
+                freezeAeronPublisher::offerFreezeFrame);
+    }
+
+    @Override
+    public void republishSettleFrames(List<WalRecord> records) {
+        republishFrames(records, LinkType.SETTLE, "SETTLE",
+                settlementAeronPublisher::offerSettleFrame);
+    }
+
+    /**
+     * 把 WAL 里缺失的原始帧按顺序重新写回 2002 / 2004 队列。
+     *
+     * <p>只在队列开关关闭、序列号模块回补缺口时调用：不重新编码、不分配新 linkSeq，
+     * 下游按 linkSeq 去重与推进水位。WAL 记录必须同属 ORDER 模块且链路类型匹配。
+     */
+    private void republishFrames(List<WalRecord> records, LinkType linkType, String queue,
+                                 QueueFrameOffer offer) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        if (queueGate.isReady()) {
+            throw new IllegalStateException("order queue must be closed before republishing "
+                    + queue + " frames");
+        }
+        for (WalRecord record : records) {
+            if (record.module() != ModuleId.ORDER.id()
+                    || record.linkType() != linkType.id()) {
+                throw new IllegalArgumentException("not an ORDER/" + queue + " WAL record: "
+                        + "module=" + record.module() + ", linkType=" + record.linkType()
+                        + ", linkSeq=" + record.linkSeq());
+            }
+            offer.offer(QueueFrameCodec.encode(record), record.opSeq());
+        }
+    }
+
+    /**
+     * 产出前检查队列开关：关闭时不得分配 sendFreezeSeq / sendSettleSeq / 发账单。
+     *
+     * <p>只在非 discard 的正常路径调用；回放通过 {@code output.discard()} 直接执行状态机，
+     * 不经过队列，也不产出 Aeron。
+     */
+    private void requireQueueEnabled(String queue) {
+        if (!queueGate.isReady()) {
+            throw new IllegalStateException("order " + queue
+                    + " queue is closed; refusing to produce link message");
+        }
+    }
+
+    /** 队列帧发送函数（纯数据：帧 + opSeq），避免回补路径持有额外服务引用。 */
+    @FunctionalInterface
+    private interface QueueFrameOffer {
+
+        void offer(byte[] frame, long opSeq);
     }
 
     /**

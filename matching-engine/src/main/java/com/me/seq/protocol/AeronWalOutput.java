@@ -3,7 +3,13 @@ package com.me.seq.protocol;
 import java.util.Arrays;
 import java.util.Objects;
 
-/** 一条链路消息（可拆多片）。 */
+/**
+ * 一条链路消息（可拆多片）。
+ *
+ * <p>{@code payload} 的所有权转移给本记录：调用方不得在构造后修改传入数组。
+ * 这样 WAL decode / 发布端可以把刚编码出的数组直接交给记录，避免二次 clone；
+ * 需要保留原数组的场景请先自行复制。
+ */
 public record AeronWalOutput(int streamId, long linkSeq, int elementIndex,
                              int elementCount, byte[] payload) implements WalOutput {
 
@@ -16,7 +22,7 @@ public record AeronWalOutput(int streamId, long linkSeq, int elementIndex,
             throw new IllegalArgumentException("invalid element range: index=" + elementIndex
                     + ", count=" + elementCount);
         }
-        payload = payload == null ? new byte[0] : payload.clone();
+        payload = payload == null ? new byte[0] : payload;
         if (payload.length > SeqProtocol.MAX_PAYLOAD_BYTES) {
             throw new IllegalArgumentException("aeron payload too large: " + payload.length);
         }

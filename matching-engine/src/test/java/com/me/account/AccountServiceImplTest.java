@@ -128,8 +128,7 @@ class AccountServiceImplTest {
 
     @Test
     void flowEventsTakeGlobalIncreasingIds() {
-        AccountApplyResult deposit = accounts.apply(new FundsCommand(
-                "dep-1", USER, USDT, FundsLogType.DEPOSIT, 100L, 0L));
+        AccountApplyResult deposit = accounts.apply(new FundsCommand("dep-1", USER, USDT, FundsLogType.DEPOSIT, 100L, 0L));
         assertTrue(deposit.success());
         assertTrue(accounts.apply(freeze("f1", USER, USDT, 100L)).success());
 
@@ -147,29 +146,24 @@ class AccountServiceImplTest {
     @Test
     void withdrawOnlyConsumesAvailable() {
         deposit(USER, USDT, 100L);
-        assertTrue(accounts.apply(new FundsCommand(
-                "w1", USER, USDT, FundsLogType.WITHDRAW, 40L, 0L)).success());
+        assertTrue(accounts.apply(new FundsCommand("w1", USER, USDT, FundsLogType.WITHDRAW, 40L, 0L)).success());
         assertBalance(USER, USDT, 60L, 0L);
 
-        assertFalse(accounts.apply(new FundsCommand(
-                "w2", USER, USDT, FundsLogType.WITHDRAW, 61L, 0L)).success());
+        assertFalse(accounts.apply(new FundsCommand("w2", USER, USDT, FundsLogType.WITHDRAW, 61L, 0L)).success());
         assertBalance(USER, USDT, 60L, 0L);
     }
 
     private void deposit(long userId, String currency, long amount) {
-        assertTrue(accounts.apply(new FundsCommand(
-                "dep-" + UUID.randomUUID(), userId, currency,
-                FundsLogType.DEPOSIT, amount, 0L)).success());
+        assertTrue(accounts.apply(new FundsCommand("dep-" + UUID.randomUUID(), userId, currency, FundsLogType.DEPOSIT, amount, 0L)).success());
     }
 
     private static FundsCommand freeze(String requestId, long userId,
                                        String currency, long amount) {
-        return new FundsCommand(requestId, userId, currency,
-                FundsLogType.ORDER_FREEZE, amount, 0L, SYMBOL);
+        return new FundsCommand(requestId, userId, currency, FundsLogType.ORDER_FREEZE, amount, 0L);
     }
 
     private static TradeSettlementCommand settlement(String requestId, SettlementLeg... legs) {
-        return new TradeSettlementCommand(requestId, 0L, SYMBOL, 1L, 0L, List.of(legs));
+        return new TradeSettlementCommand(requestId, List.of(legs));
     }
 
     private static SettlementLeg leg(long userId, String currency,

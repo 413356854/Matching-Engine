@@ -6,11 +6,10 @@ import org.springframework.stereotype.Component;
 /**
  * 账户模块的序列号变量集合，全部用 {@link AtomicLong} 维护。
  *
- * <p>主序列号 {@link #opSeq()} 由批次入口在 {@code accountLock} 内按 Kafka 输入记录分配；
+ * <p>主序列号 {@link #opSeq()} 由批次入口在 {@code accountLock} 内按输入批次分配；
  * {@link #flowId()} 为每条 {@code FundsFlowEvent} 分配全局唯一序号（替代原先拼接字符串的
  * eventId）；六条链路序号分别对应「系统充提」「委托冻结」「委托结算」的接收与发送方向。
- * 当前阶段只建立变量、分配与恢复接口，三条链路仍走 Kafka，尚未把链路序号写进消息，
- * 也没有接入 Aeron 序号协议。
+ * 三条链路都已接入 Aeron 序号协议：冻结 / 清算由委托模块发送，充提由 admin 模块发送。
  *
  * <p>发送序号用 {@code next*} 分配（最后已发出的序号）；接收序号用 {@code observe*}
  * 在完整应用后推进（重复 / 过期序号不会回退水位）；{@code restore*} 只允许启动恢复
@@ -90,6 +89,11 @@ public final class AccountSeqWatermarks {
         return sendDepositResultSeq.incrementAndGet();
     }
 
+    /** WAL 回放：按 DEPOSIT 输入 linkSeq 推进结果水位（只增不减）。 */
+    public long observeSendDepositResultSeq(long value) {
+        return sendDepositResultSeq.accumulateAndGet(value, Math::max);
+    }
+
     public void restoreSendDepositResultSeq(long value) {
         restore(sendDepositResultSeq, "sendDepositResultSeq", value);
     }
@@ -115,6 +119,16 @@ public final class AccountSeqWatermarks {
         return sendFreezeAckSeq.incrementAndGet();
     }
 
+    /**
+     * WAL 回放：应用一条 FREEZE 输入后推进回执发送水位（只增不减）。
+     *
+     * <p>回放不重复分配 ack 序号，而是跟随输入 linkSeq；即使 ack WAL 缺失（派生回执），
+     * 水位也要推进到该输入，后续 live freeze 的 {@code nextFreezeAckSeq} 才能对齐。
+     */
+    public long observeSendFreezeAckSeq(long value) {
+        return sendFreezeAckSeq.accumulateAndGet(value, Math::max);
+    }
+
     public void restoreSendFreezeAckSeq(long value) {
         restore(sendFreezeAckSeq, "sendFreezeAckSeq", value);
     }
@@ -138,6 +152,11 @@ public final class AccountSeqWatermarks {
 
     public long nextSendSettleAckSeq() {
         return sendSettleAckSeq.incrementAndGet();
+    }
+
+    /** WAL 回放：应用一条 SETTLE 输入后推进结果水位（只增不减）。 */
+    public long observeSendSettleAckSeq(long value) {
+        return sendSettleAckSeq.accumulateAndGet(value, Math::max);
     }
 
     public void restoreSendSettleAckSeq(long value) {

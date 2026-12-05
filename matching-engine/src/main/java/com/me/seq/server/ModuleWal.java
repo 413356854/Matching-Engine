@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,6 +33,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>写入线程按 opSeq 连续追加；每批写完 force(false) 后才完成 future。
  * 读取只看 <= durableOpSeq 的记录。重复 append 按 (长度, CRC) 判定。
+ *
+ * <p>分段文件名形如 {@code account-opseq-1-1000.log}：前缀为模块名，两个数字分别是
+ * 段内首条和最后一条 opSeq 的计划范围（满段时为实际范围；进程中途退出时尾段可能未填满，
+ * 实际末条以文件内容为准）。
  */
 public final class ModuleWal implements AutoCloseable {
 
@@ -41,6 +46,7 @@ public final class ModuleWal implements AutoCloseable {
 
     private final ModuleId module;
     private final Path dir;
+    private final String filePrefix;
     private final WalConfig config;
 
     private final ConcurrentSkipListMap<Long, WalRecordLocation> index = new ConcurrentSkipListMap<>();
@@ -64,6 +70,7 @@ public final class ModuleWal implements AutoCloseable {
     public ModuleWal(ModuleId module, Path dir, WalConfig config) throws IOException {
         this.module = module;
         this.dir = dir;
+        this.filePrefix = module.name().toLowerCase(Locale.ROOT) + "-opseq-";
         this.config = config;
         Files.createDirectories(dir);
         this.queue = new ArrayBlockingQueue<>(config.queueCapacity());
@@ -200,7 +207,7 @@ public final class ModuleWal implements AutoCloseable {
                     if (state == null) {
                         continue;
                     }
-                    Path path = segmentPath(first);
+                    Path path = state.path;
                     try {
                         Files.deleteIfExists(path);
                     } catch (IOException e) {
@@ -374,7 +381,7 @@ public final class ModuleWal implements AutoCloseable {
             }
             SegmentState state = segments.get(currentSegmentFirst);
             if (state == null) {
-                state = new SegmentState(currentSegmentFirst);
+                state = new SegmentState(currentSegmentFirst, currentSegmentPath);
                 segments.put(currentSegmentFirst, state);
             }
             state.lastOpSeq = opSeq;
@@ -395,7 +402,8 @@ public final class ModuleWal implements AutoCloseable {
         channel = FileChannel.open(currentSegmentPath,
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.READ);
         currentSegmentRecords = 0;
-        segments.putIfAbsent(currentSegmentFirst, new SegmentState(currentSegmentFirst));
+        segments.putIfAbsent(currentSegmentFirst,
+                new SegmentState(currentSegmentFirst, currentSegmentPath));
     }
 
     private void failAll(List<AppendRequest> batch) {
@@ -438,13 +446,15 @@ public final class ModuleWal implements AutoCloseable {
     // ------------------------------------------------------------------
 
     private void recover() throws IOException {
-        List<Path> files;
+        List<Path> files = new ArrayList<>();
         try (Stream<Path> stream = Files.list(dir)) {
-            files = stream
-                    .filter(path -> path.getFileName().toString().endsWith(".wal"))
-                    .sorted()
-                    .toList();
+            for (Path path : stream.toList()) {
+                if (Files.isRegularFile(path) && segmentStartOf(path) >= 0) {
+                    files.add(path);
+                }
+            }
         }
+        files.sort(Comparator.comparingLong(this::segmentStartOf));
 
         long last = 0;
         boolean any = false;
@@ -453,7 +463,7 @@ public final class ModuleWal implements AutoCloseable {
 
         for (int i = 0; i < files.size(); i++) {
             Path file = files.get(i);
-            long firstOpSeq = parseFirstOpSeq(file);
+            long firstOpSeq = segmentStartOf(file);
             long fileLast = firstOpSeq - 1;
             int count = 0;
             long validEnd;
@@ -534,7 +544,7 @@ public final class ModuleWal implements AutoCloseable {
                 Files.deleteIfExists(file);
                 continue;
             }
-            SegmentState state = new SegmentState(firstOpSeq);
+            SegmentState state = new SegmentState(firstOpSeq, file);
             state.lastOpSeq = fileLast;
             state.records = count;
             segments.put(firstOpSeq, state);
@@ -546,7 +556,7 @@ public final class ModuleWal implements AutoCloseable {
         durableOpSeq = last;
         if (lastFile != null) {
             currentSegmentPath = lastFile;
-            currentSegmentFirst = parseFirstOpSeq(lastFile);
+            currentSegmentFirst = segmentStartOf(lastFile);
             currentSegmentRecords = lastCount;
             channel = FileChannel.open(lastFile,
                     StandardOpenOption.READ, StandardOpenOption.WRITE);
@@ -554,13 +564,36 @@ public final class ModuleWal implements AutoCloseable {
         }
     }
 
-    private static long parseFirstOpSeq(Path file) {
-        String name = file.getFileName().toString();
-        return Long.parseLong(name.substring(0, name.length() - ".wal".length()));
+    /**
+     * 解析分段文件名对应的段起点；不是本模块分段文件时返回 -1。
+     * 形如 {@code account-opseq-1-1000.log}；末位数字是段创建时的计划范围，
+     * 配置的 segmentRecords 变化时可能与实际条数不同，以文件内容为准。
+     */
+    private long segmentStartOf(Path path) {
+        String name = path.getFileName().toString();
+        String suffix = ".log";
+        if (!name.startsWith(filePrefix) || !name.endsWith(suffix)) {
+            return -1;
+        }
+        String range = name.substring(filePrefix.length(), name.length() - suffix.length());
+        int dash = range.indexOf('-');
+        if (dash <= 0 || dash == range.length() - 1) {
+            return -1;
+        }
+        long start;
+        long end;
+        try {
+            start = Long.parseLong(range.substring(0, dash));
+            end = Long.parseLong(range.substring(dash + 1));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+        return start > 0 && end >= start ? start : -1;
     }
 
     private Path segmentPath(long firstOpSeq) {
-        return dir.resolve(String.format("%020d.wal", firstOpSeq));
+        long lastOpSeq = firstOpSeq + config.segmentRecords() - 1;
+        return dir.resolve(filePrefix + firstOpSeq + "-" + lastOpSeq + ".log");
     }
 
     private static int crcOf(byte[] encoded) {
@@ -593,11 +626,13 @@ public final class ModuleWal implements AutoCloseable {
 
     private static final class SegmentState {
         private final long firstOpSeq;
+        private final Path path;
         private long lastOpSeq;
         private int records;
 
-        private SegmentState(long firstOpSeq) {
+        private SegmentState(long firstOpSeq, Path path) {
             this.firstOpSeq = firstOpSeq;
+            this.path = path;
             this.lastOpSeq = firstOpSeq - 1;
         }
     }

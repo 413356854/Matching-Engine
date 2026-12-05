@@ -1,5 +1,6 @@
 package com.me.account.mq.aeron;
 
+import com.me.account.dto.AeronDepositCommandsBatch;
 import com.me.account.dto.AeronFreezeCommandsBatch;
 import com.me.account.dto.AeronSettlementBatch;
 import com.me.account.service.AccountOperationService;
@@ -26,7 +27,8 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 /**
- * 账户模块的主链账单消费者：单线程同时订阅冻结（2002）与清算（2004）两条 stream。
+ * 账户模块的主链账单消费者：单线程同时订阅冻结（2002）、清算（2004）与 admin 充提
+ * （2009）三条 stream。
  *
  * <p>冻结与清算最终都要在 {@code accountLock} 内串行执行；原先两个独立 poller 会在这把
  * 公平锁上互相等待（一方持锁时另一方只能停在自己的 onFragment 里），队列等待时间长且
@@ -57,11 +59,13 @@ public final class AccountAeronPoller implements SmartLifecycle {
     private final AeronCodec codec;
     private final AccountOperationService operationService;
     private final ModuleCommitPipeline commitPipeline;
+    private final AccountQueueGate queueGate;
     private final QueueBacklogStats queues;
     private final FatalState fatalState;
 
     private volatile Subscription freezeSubscription;
     private volatile Subscription settleSubscription;
+    private volatile Subscription depositSubscription;
     private volatile Thread pollerThread;
     private volatile boolean running;
 
@@ -71,6 +75,7 @@ public final class AccountAeronPoller implements SmartLifecycle {
             AeronCodec codec,
             AccountOperationService operationService,
             @Qualifier("accountCommitPipeline") ModuleCommitPipeline commitPipeline,
+            AccountQueueGate queueGate,
             QueueBacklogStats queues,
             FatalState fatalState) {
         this.mediaDriver = mediaDriver;
@@ -78,6 +83,7 @@ public final class AccountAeronPoller implements SmartLifecycle {
         this.codec = codec;
         this.operationService = operationService;
         this.commitPipeline = commitPipeline;
+        this.queueGate = queueGate;
         this.queues = queues;
         this.fatalState = fatalState;
     }
@@ -91,33 +97,43 @@ public final class AccountAeronPoller implements SmartLifecycle {
                 properties.channel(), properties.freezeStreamId());
         Subscription settle = mediaDriver.aeron().addSubscription(
                 properties.channel(), properties.settleStreamId());
+        Subscription deposit = mediaDriver.aeron().addSubscription(
+                properties.channel(), properties.depositStreamId());
         freezeSubscription = freeze;
         settleSubscription = settle;
+        depositSubscription = deposit;
+        queueGate.bindFreeze(freeze);
+        queueGate.bindSettle(settle);
         queues.registerSubscription(QueueBacklogStats.AERON_FREEZE, freeze);
         queues.registerSubscription(QueueBacklogStats.AERON_SETTLE, settle);
+        queues.registerSubscription(QueueBacklogStats.AERON_DEPOSIT, deposit);
         running = true;
         Thread thread = new Thread(this::pollLoop, "aeron-account-poller");
         thread.setDaemon(true);
         pollerThread = thread;
         thread.start();
-        log.debug("account aeron poller started: channel={}, freezeStreamId={}, settleStreamId={}",
+        log.debug("account aeron poller started: channel={}, freezeStreamId={}, "
+                        + "settleStreamId={}, depositStreamId={}",
                 properties.channel(), properties.freezeStreamId(),
-                properties.settleStreamId());
+                properties.settleStreamId(), properties.depositStreamId());
     }
 
     private void pollLoop() {
-        Subscription freeze = freezeSubscription;
-        Subscription settle = settleSubscription;
+        Subscription deposit = depositSubscription;
         FragmentAssembler freezeAssembler = new FragmentAssembler(this::onFreezeFragment);
         FragmentAssembler settleAssembler = new FragmentAssembler(this::onSettleFragment);
+        FragmentAssembler depositAssembler = new FragmentAssembler(this::onDepositFragment);
         IdleStrategy idleStrategy = AeronIdleStrategies.create(properties);
         while (running) {
             try {
-                int work = freeze.poll(freezeAssembler, FRAGMENT_LIMIT);
+                // 队列开关关闭时 pollFreeze/pollSettle 直接返回 0，不消费任何存量消息；
+                // 回放完成后由序列号模块统一打开开关。
+                int work = queueGate.pollFreeze(freezeAssembler, FRAGMENT_LIMIT);
                 if (!running) {
                     break;
                 }
-                work += settle.poll(settleAssembler, FRAGMENT_LIMIT);
+                work += queueGate.pollSettle(settleAssembler, FRAGMENT_LIMIT);
+                work += deposit.poll(depositAssembler, FRAGMENT_LIMIT);
                 if (fatalState.isFatal()) {
                     // 并行 apply 的 handler 已在 fatalState 标记失败；停止继续分发。
                     running = false;
@@ -175,6 +191,24 @@ public final class AccountAeronPoller implements SmartLifecycle {
         }
     }
 
+    private void onDepositFragment(DirectBuffer buffer, int offset, int length, Header header) {
+        AeronDepositCommandsBatch batch;
+        try {
+            batch = codec.decodeDepositBatch(buffer, offset, length);
+        } catch (RuntimeException e) {
+            log.error("failed to decode aeron deposit batch: length={}", length, e);
+            return;
+        }
+        BatchOutput output = BatchOutput.captureAeron(
+                "account-aeron-deposit", commitPipeline);
+        try {
+            operationService.executeDepositCommands(batch, output);
+        } catch (RuntimeException e) {
+            log.error("aeron deposit batch failed: linkSeq={}", batch.linkSeq(), e);
+            running = false;
+        }
+    }
+
     @Override
     public void stop() {
         if (!running) {
@@ -182,15 +216,21 @@ public final class AccountAeronPoller implements SmartLifecycle {
         }
         running = false;
 
+        queueGate.unbind();
         Subscription freeze = freezeSubscription;
         Subscription settle = settleSubscription;
+        Subscription deposit = depositSubscription;
         freezeSubscription = null;
         settleSubscription = null;
+        depositSubscription = null;
         if (freeze != null) {
             CloseHelper.quietClose(freeze);
         }
         if (settle != null) {
             CloseHelper.quietClose(settle);
+        }
+        if (deposit != null) {
+            CloseHelper.quietClose(deposit);
         }
 
         Thread thread = pollerThread;

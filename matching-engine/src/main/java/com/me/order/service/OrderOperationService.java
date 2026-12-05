@@ -2,6 +2,7 @@ package com.me.order.service;
 
 import com.me.kafka.BatchOutput;
 import com.me.order.dto.OrderOperationResult;
+import com.me.seq.protocol.WalRecord;
 import com.me.shared.event.AeronFreezeResultBatch;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCommandBatch;
@@ -65,4 +66,48 @@ public interface OrderOperationService {
      * 未提交的 seq 会形成空洞），不允许回退。
      */
     void restoreSeq(long seq);
+
+    // ------------------------------------------------------------------
+    // 队列开关 / 队列同步（供序列号模块调用）
+    // ------------------------------------------------------------------
+
+    /**
+     * 队列就绪开关：默认 false。
+     *
+     * <p>false 时委托模块：
+     * <ul>
+     *   <li>不得分配 {@code sendFreezeSeq / sendSettleSeq}（不产出 2002 / 2004 账单）；</li>
+     *   <li>不得从 2003（freeze-ack）订阅取元素。</li>
+     * </ul>
+     * 回放期间 {@code execute*} 的 discard 路径直接调用本服务恢复内存，不经过队列开关；
+     * 只有正常消费 / 产出路径受开关约束。
+     */
+    boolean queueEnabled();
+
+    /** 打开 / 关闭队列就绪开关；由序列号模块在清除 / 同步队列时调用。 */
+    void setQueueEnabled(boolean enabled);
+
+    /**
+     * 清空 2003（freeze-ack）订阅中尚未消费的消息。
+     *
+     * <p>调用前必须已经通过 {@link #setQueueEnabled(boolean)} 关闭开关；返回丢弃的
+     * fragment 数。
+     */
+    int clearQueueMessages();
+
+    /**
+     * 序列号队列同步：把 WAL 中缺失的 FREEZE 原始帧按 linkSeq 升序重新发送到
+     * 委托 → 账户的 2002 队列。
+     *
+     * <p>{@code records} 由序列号模块按 WAL 读取并校验 {@code linkSeq} 连续；本方法只做
+     * 原始 payload 到 Aeron 帧的还原与 offer，不重新编码、不分配新 linkSeq。调用前队列
+     * 开关必须保持关闭，发送完成后由序列号模块统一打开。
+     */
+    void republishFreezeFrames(List<WalRecord> records);
+
+    /**
+     * 序列号队列同步：把 WAL 中缺失的 SETTLE 原始帧按 linkSeq 升序重新发送到
+     * 委托 → 账户的 2004 队列。约束与 {@link #republishFreezeFrames(List)} 相同。
+     */
+    void republishSettleFrames(List<WalRecord> records);
 }

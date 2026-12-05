@@ -136,8 +136,7 @@ public final class SeqServer implements AutoCloseable {
             return;
         }
         ModuleId module = ModuleId.fromId(record.module());
-        if (record.writerEpoch() != message.writerEpoch()
-                || !epochs.validate(module, message.writerEpoch())) {
+        if (!epochs.validate(module, message.writerEpoch())) {
             enqueue(ServerMessages.control(MsgType.WAL_ACK, 0, message.correlationId(),
                     ServerMessages.walAck(record.opSeq(), store.durableOpSeq(module),
                             Status.STALE_EPOCH, 0)));

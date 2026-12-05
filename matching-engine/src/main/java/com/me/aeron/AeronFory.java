@@ -1,5 +1,6 @@
 package com.me.aeron;
 
+import com.me.account.dto.AeronDepositCommandsBatch;
 import com.me.account.dto.AeronFreezeCommandsBatch;
 import com.me.account.dto.AeronSettlementBatch;
 import com.me.account.dto.FundsCommand;
@@ -56,6 +57,9 @@ public final class AeronFory {
         fory.register(AeronSettlementBatch.class, 16);
         fory.register(TradeSettlementCommand.class, 17);
         fory.register(TradeSettlementCommand.SettlementLeg.class, 18);
+
+        // admin → 账户充值 / 提现账单。
+        fory.register(AeronDepositCommandsBatch.class, 19);
         return fory;
     }
 }

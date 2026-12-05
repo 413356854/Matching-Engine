@@ -66,12 +66,7 @@ class SeqServerTest {
     }
 
     private static WalRecord record(long opSeq, long linkSeq, long epoch) {
-        return new WalRecord(
-                ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), LinkType.FREEZE.id(), 0,
-                opSeq, linkSeq, epoch,
-                new KafkaInputRef(1, 0, opSeq),
-                0,
-                List.of(
+        return new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), LinkType.FREEZE.id(), opSeq, linkSeq, 0, new KafkaInputRef(1, 0, opSeq), List.of(
                         new KafkaWalOutput(2, 0, 0, List.of(), new byte[]{1},
                                 "value".getBytes(StandardCharsets.UTF_8)),
                         new AeronWalOutput(1001, linkSeq, 0, 1, new byte[]{9})));

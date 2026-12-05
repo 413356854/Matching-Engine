@@ -85,10 +85,9 @@ public final class AppendBenchmark {
         byte[] payload = new byte[payloadBytes];
         Arrays.fill(payload, (byte) 7);
         return new WalRecord(
-                ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), 0, 0,
-                opSeq, 0, 1,
+                ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), 0,
+                opSeq, 0, 0,
                 new KafkaInputRef(1, 0, opSeq),
-                0,
                 List.of(new KafkaWalOutput(2, 0, 0, List.of(), new byte[]{1}, payload)));
     }
 }

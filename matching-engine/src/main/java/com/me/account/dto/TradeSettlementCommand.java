@@ -19,21 +19,14 @@ import java.util.List;
  * 买卖两侧是两条独立命令，不保证跨用户原子性。
  *
  * <p><b>非成交清算</b>：市价单 IOC 收尾时退回剩余冻结（买单为未用完的预算，卖单为
- * 未成交数量），只携带一条 {@link FundsLogType#ORDER_UNFREEZE} 腿；此时 {@code tradeId}
- * 与 {@code makerOrderId} 为 0，{@code takerOrderId} 仍是产生退款的市价委托。
+ * 未成交数量），只携带一条 {@link FundsLogType#ORDER_UNFREEZE} 腿。
  *
  * <p>{@code requestId} 是结算命令的唯一标识（演示版由委托模块的进程内计数器生成，
  * 后续随内存状态持久化/恢复）；仅用于日志、审计与资金流水，不再作为账户幂等键。
- * {@code symbol} / {@code currency} 由调用方保证已归一化（strip + 大写）：
- * 下单入口的 {@code OrderCommand} 已归一化 symbol，缓存中的交易对/币种视图也在
- * 入库前归一化，因此这里直接取值，不再逐笔做字符串转换。
+ * {@code currency} 由调用方保证已归一化（strip + 大写）。
  */
 public record TradeSettlementCommand(
         String requestId,
-        long tradeId,
-        String symbol,
-        long takerOrderId,
-        long makerOrderId,
         List<SettlementLeg> legs) {
 
     public TradeSettlementCommand {

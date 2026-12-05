@@ -1,11 +1,12 @@
 package com.me.kafka;
 
-import com.me.account.dto.FundsCommand;
-import com.me.account.mq.AccountCommandListener;
+import com.me.account.dto.AccountOffsetSeqBatch;
 import com.me.admin.mq.FundsFlowConsumer;
+import com.me.admin.mq.OffsetSeqConsumer;
 import com.me.admin.mq.OrderHistoryConsumer;
 import com.me.admin.mq.UserTradeConsumer;
 import com.me.marketdata.mq.MarketDataListener;
+import com.me.order.dto.OrderOffsetSeqBatch;
 import com.me.order.mq.OrderCancelListener;
 import com.me.order.mq.OrderCommandListener;
 import com.me.shared.event.FundsFlowBatch;
@@ -26,7 +27,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 /**
- * 七条消费链路的 runner 装配：topic / group / 目标类型 / 处理函数。
+ * 八条消费链路的 runner 装配：topic / group / 目标类型 / 处理函数。
  *
  * <p>topic 与 group 名称必须与 {@code app.kafka.topics} / {@code app.kafka.groups} 保持一致
  * （loadtest 和已有消费组 offset 都依赖它们）。
@@ -37,26 +38,30 @@ import org.springframework.context.annotation.Configuration;
  * {@code order-command}、{@code order-cancel} 都按 symbol 分区，可以按分区并行；
  * 同一 symbol 仍在单分区内按序处理。
  *
- * <p><b>poll 条数</b>：逐条 topic（{@code me.account.commands}）使用全局
- * {@code max-poll-records}；批量 topic（含 {@code me.order.commands-batch}）的一条 record
- * 内含 {@code msgList}，使用更小的 {@code batch-max-poll-records}，避免一次 poll
- * 把过多元素带进同一个事务。
+ * <p><b>poll 条数</b>：剩余的 Kafka 输入 / 输出 topic 都是批量消息，一条 record 内含
+ * {@code msgList}，使用更小的 {@code batch-max-poll-records}，避免一次 poll 把过多
+ * 元素带进同一个事务。
  *
  * <p><b>诊断</b>：{@code app.kafka.disabled-consumers} 是逗号分隔的 stage 列表，
  * 命中的 stage 不创建 runner，用于逐段压测定位吞吐拐点。stage 名称与 bean 中的
  * {@code order-command} / {@code order-cancel} 等一致。
  *
  * <p><b>失败策略</b>：{@code app.kafka.fatal-exempt-stages} 是逗号分隔的 stage 列表，
- * 默认 {@code funds-flow,order-history,user-trade}。这些 QuestDB 归档投影失败时只 abort
- * 当前事务并退避重试，不置全局 fatal，交易 / 账户 consumer 继续运行；重试预算耗尽后
- * 只停本 stage 的 runner。其余 stage（含 marketdata）失败仍按全局 fatal 处理。
+ * 默认 {@code funds-flow,order-history,user-trade,order-offset-seq,account-offset-seq}。
+ * 这些审计 / 投影 stage 失败时只退避重试同一批输入，不置全局 fatal，交易 consumer
+ * 继续运行；重试预算耗尽后只停本 stage 的 runner。其余 stage（含 marketdata）
+ * 失败仍按全局 fatal 处理。
  * 有状态 stage 不允许出现在豁免列表里，配置错误会在 runner 构造时 fail-fast。
  *
- * <p>账户的 Kafka 输入（account-command）在模块锁内完成业务并分配 seq，输出消息收集成
- * {@link SendPackage} 后交给 {@code account-committer}，由唯一 committer 线程按 FIFO
- * 顺序统一发送；冻结 / 清算账单走 Aeron，不经过 Kafka。委托的 Kafka 输入
- * （order-command / order-cancel）使用 {@code order-committer}。队列满时 runner 阻塞
- * 在入队，形成背压。
+ * <p>账户的输入全部走 Aeron（冻结 / 清算 / admin 充提），不再消费 Kafka；其
+ * offset-seq 输出记录 {@code accountSeq + linkSeq}，Kafka 位置留白。委托的 Kafka
+ * 输入（order-command / order-cancel）使用 {@code order-committer}。队列满时 runner
+ * 阻塞在入队，形成背压。
+ *
+ * <p>offset-seq 两条链路是 admin 审计水位：每个 poll 批次最多取
+ * {@code offset-seq.max-poll-records} 条、fetch 最多等
+ * {@code offset-seq.fetch-max-wait-ms}，consumer 只把批次最后一条记录写入 MySQL
+ * {@code tb_offset_seq}。
  */
 @Configuration
 @ConditionalOnProperty(name = "app.kafka.enabled", havingValue = "true", matchIfMissing = true)
@@ -68,14 +73,16 @@ public class KafkaConsumerConfiguration {
     private final int fundsFlowFetchMaxWaitMs;
     private final int fundsFlowCombineTargetRecords;
     private final int fundsFlowCombineMaxWaitMs;
+    private final int offsetSeqMaxPollRecords;
+    private final int offsetSeqFetchMaxWaitMs;
     private final FatalState fatalState;
     private final ModuleCommitPipeline orderCommitPipeline;
-    private final ModuleCommitPipeline accountCommitPipeline;
 
     @Autowired
     public KafkaConsumerConfiguration(
             @Value("${app.kafka.disabled-consumers:}") String disabledConsumers,
-            @Value("${app.kafka.fatal-exempt-stages:funds-flow,order-history,user-trade}")
+            @Value("${app.kafka.fatal-exempt-stages:funds-flow,order-history,user-trade,"
+                    + "order-offset-seq,account-offset-seq}")
             String fatalExemptStages,
             @Value("${app.kafka.consumer.funds-flow.max-poll-records:100}")
             int fundsFlowMaxPollRecords,
@@ -85,9 +92,12 @@ public class KafkaConsumerConfiguration {
             int fundsFlowCombineTargetRecords,
             @Value("${app.kafka.consumer.funds-flow.combine-max-wait-ms:1000}")
             int fundsFlowCombineMaxWaitMs,
+            @Value("${app.kafka.consumer.offset-seq.max-poll-records:1000}")
+            int offsetSeqMaxPollRecords,
+            @Value("${app.kafka.consumer.offset-seq.fetch-max-wait-ms:1000}")
+            int offsetSeqFetchMaxWaitMs,
             FatalState fatalState,
-            @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline,
-            @Qualifier("accountCommitPipeline") ModuleCommitPipeline accountCommitPipeline) {
+            @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline) {
         this.disabledStages = Arrays.stream(disabledConsumers.split(","))
                 .map(String::trim)
                 .filter(stage -> !stage.isEmpty())
@@ -100,27 +110,24 @@ public class KafkaConsumerConfiguration {
         this.fundsFlowFetchMaxWaitMs = Math.max(0, fundsFlowFetchMaxWaitMs);
         this.fundsFlowCombineTargetRecords = Math.max(0, fundsFlowCombineTargetRecords);
         this.fundsFlowCombineMaxWaitMs = Math.max(0, fundsFlowCombineMaxWaitMs);
+        this.offsetSeqMaxPollRecords = Math.max(1, offsetSeqMaxPollRecords);
+        this.offsetSeqFetchMaxWaitMs = Math.max(0, offsetSeqFetchMaxWaitMs);
         this.fatalState = fatalState;
         this.orderCommitPipeline = orderCommitPipeline;
-        this.accountCommitPipeline = accountCommitPipeline;
     }
 
     @Bean
     public KafkaConsumerRunners kafkaConsumerRunners(
             KafkaClientProperties properties,
             KafkaClientFactory clientFactory,
-            AccountCommandListener accountCommandListener,
             OrderCommandListener orderCommandListener,
             OrderCancelListener orderCancelListener,
             MarketDataListener marketDataListener,
             FundsFlowConsumer fundsFlowConsumer,
             OrderHistoryConsumer orderHistoryConsumer,
-            UserTradeConsumer userTradeConsumer) {
+            UserTradeConsumer userTradeConsumer,
+            OffsetSeqConsumer offsetSeqConsumer) {
         List<KafkaConsumerRunner<?>> all = new ArrayList<>();
-
-        all.addAll(createRunners(properties, clientFactory,
-                "account-command", "account-commands", "account",
-                FundsCommand.class, false, accountCommandListener::onCommand));
 
         // 下单入口已改为批量消息：每条 record 是一个 OrderCommandBatch（≤2000 条命令），
         // 使用 batch-max-poll-records，避免一个事务处理过多元素。批次业务由
@@ -156,6 +163,19 @@ public class KafkaConsumerConfiguration {
                 "order-history", "order-history", "order-history",
                 OrderHistoryBatch.class, true, (records, output) -> orderHistoryConsumer.onOrderHistory(records)));
 
+        // offset-seq 审计水位：单 consumer 顺序消费固定 key=batch 的分区；每个 poll
+        // 批次最多 1000 条 / fetch 最多等 1000ms，consumer 只把最后一条写入 MySQL。
+        all.addAll(createRunners(properties, clientFactory,
+                "order-offset-seq", "order-offset-seq", "order-offset-seq",
+                OrderOffsetSeqBatch.class, true,
+                (records, output) -> offsetSeqConsumer.onOrderOffsetSeq(records),
+                offsetSeqMaxPollRecords, offsetSeqFetchMaxWaitMs));
+        all.addAll(createRunners(properties, clientFactory,
+                "account-offset-seq", "account-offset-seq", "account-offset-seq",
+                AccountOffsetSeqBatch.class, true,
+                (records, output) -> offsetSeqConsumer.onAccountOffsetSeq(records),
+                offsetSeqMaxPollRecords, offsetSeqFetchMaxWaitMs));
+
         return new KafkaConsumerRunners(all);
     }
 
@@ -168,6 +188,25 @@ public class KafkaConsumerConfiguration {
             Class<T> type,
             boolean batchTopic,
             KafkaBatchProcessor<T> processor) {
+        return createRunners(properties, clientFactory, stage, topicKey, groupKey, type,
+                batchTopic, processor, 0, 0);
+    }
+
+    /**
+     * 创建某条链路的 runner；{@code maxPollRecordsOverride} / {@code fetchMaxWaitMsOverride}
+     * 大于 0 时覆盖该 stage 的 poll 参数（offset-seq 水位归档使用）。
+     */
+    private <T> List<KafkaConsumerRunner<T>> createRunners(
+            KafkaClientProperties properties,
+            KafkaClientFactory clientFactory,
+            String stage,
+            String topicKey,
+            String groupKey,
+            Class<T> type,
+            boolean batchTopic,
+            KafkaBatchProcessor<T> processor,
+            int maxPollRecordsOverride,
+            int fetchMaxWaitMsOverride) {
         if (disabledStages.contains(stage)) {
             return List.of();
         }
@@ -175,12 +214,16 @@ public class KafkaConsumerConfiguration {
         // funds-flow 写 QuestDB 的固定开销按批发生：拉大 poll 批次、延长 fetch 等待，
         // 让一次 poll 带更多 record，配合归档端的分块摊薄 QWP ack 与 commit。
         boolean fundsFlow = "funds-flow".equals(stage);
-        int maxPollRecords = fundsFlow
-                ? fundsFlowMaxPollRecords
-                : properties.consumer().maxPollRecordsFor(batchTopic);
-        int fetchMaxWaitMs = fundsFlow
-                ? fundsFlowFetchMaxWaitMs
-                : properties.consumer().fetchMaxWaitMs();
+        int maxPollRecords = maxPollRecordsOverride > 0
+                ? maxPollRecordsOverride
+                : fundsFlow
+                        ? fundsFlowMaxPollRecords
+                        : properties.consumer().maxPollRecordsFor(batchTopic);
+        int fetchMaxWaitMs = fetchMaxWaitMsOverride > 0
+                ? fetchMaxWaitMsOverride
+                : fundsFlow
+                        ? fundsFlowFetchMaxWaitMs
+                        : properties.consumer().fetchMaxWaitMs();
         // funds-flow 把多个 poll 合成一个处理批次（约 13 万行）：凑出多个 12k 行分块，
         // 在同一 QWP Sender 上多帧在途（不等服务端 ack），整批写完只 commitSync 一次。
         int combineTargetRecords = fundsFlow ? fundsFlowCombineTargetRecords : 0;
@@ -206,15 +249,14 @@ public class KafkaConsumerConfiguration {
     }
 
     /**
-     * 有状态 stage 使用的模块提交管线；审计 / 投影 stage 不修改委托或账户状态，返回 null。
+     * 有状态 stage 使用的模块提交管线；审计 / 投影 stage 不修改委托状态，返回 null。
      *
-     * <p>同一模块的下单、冻结回执、撤单 / 充值、冻结、结算共用一条 FIFO 队列和一个
-     * committer，保证跨链路提交顺序与 seq 顺序一致。
+     * <p>委托的下单 / 撤单共用一条 FIFO 队列和一个 committer，保证跨链路提交顺序与
+     * seq 顺序一致。
      */
     private ModuleCommitPipeline commitPipelineFor(String stage) {
         return switch (stage) {
             case "order-command", "order-cancel" -> orderCommitPipeline;
-            case "account-command" -> accountCommitPipeline;
             default -> null;
         };
     }

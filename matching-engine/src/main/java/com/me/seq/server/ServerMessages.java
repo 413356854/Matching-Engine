@@ -76,6 +76,29 @@ public final class ServerMessages {
         return buffer.array();
     }
 
+    /** 按 (linkType, linkSeq) 闭区间读取链路参数块。 */
+    public static byte[] readLinkReq(byte module, byte linkType, long fromLinkSeq,
+                                     long toLinkSeq, int maxBytes, int maxRecords) {
+        ByteBuffer buffer = buffer(26);
+        buffer.put(module);
+        buffer.put(linkType);
+        buffer.putLong(fromLinkSeq);
+        buffer.putLong(toLinkSeq);
+        buffer.putInt(maxBytes);
+        buffer.putInt(maxRecords);
+        return buffer.array();
+    }
+
+    /** 按 logSeq 续读；字段布局与 {@link #readReq} 相同，游标语义不同。 */
+    public static byte[] readLogReq(byte module, long fromLogSeq, int maxBytes, int maxRecords) {
+        ByteBuffer buffer = buffer(17);
+        buffer.put(module);
+        buffer.putLong(fromLogSeq);
+        buffer.putInt(maxBytes);
+        buffer.putInt(maxRecords);
+        return buffer.array();
+    }
+
     public static byte[] barrierReq(byte module, long appliedOpSeq) {
         ByteBuffer buffer = buffer(9);
         buffer.put(module);

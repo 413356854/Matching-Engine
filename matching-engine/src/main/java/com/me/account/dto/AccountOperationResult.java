@@ -10,10 +10,10 @@ import java.util.Map;
 /**
  * 一个账户操作批次的执行结果。
  *
- * <p>{@code offsets} 是本批每条 Kafka 输入记录与自己独立序号的对应关系，
+ * <p>{@code offsets} 是本批输入与 accountSeq 的映射：账户输入走 Aeron，元素里的 Kafka
+ * topic/partition/offset 留白，记录 {@code accountSeq} 与输入 {@code linkSeq}；
  * {@code AccountOperationServiceImpl} 在 accountLock 内把它发往
- * {@code me.account.offset-seq-batch}；批次水位可由最后一条 offset 的
- * {@code accountSeq} 推导，不再单独保存。
+ * {@code me.account.offset-seq-batch}。
  *
  * <p>{@code flows} 按输入记录/命令的原始顺序汇总，供 {@code me.funds-batch} 使用；
  * {@code freezeResults} 只在下单冻结链路非空，按 symbol 分组供 Aeron 冻结回执使用。

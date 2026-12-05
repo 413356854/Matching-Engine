@@ -9,6 +9,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.me.account.dto.AccountOffsetSeq;
 import com.me.account.dto.AccountOperationResult;
 import com.me.account.dto.AeronSettlementBatch;
 import com.me.account.dto.TradeSettleResult;
@@ -18,7 +19,6 @@ import com.me.account.mq.FundsFlowPublisher;
 import com.me.account.mq.SeqInfoPublisher;
 import com.me.account.mq.aeron.AccountFreezeAckAeronPublisher;
 import com.me.account.service.AccountBatchLock;
-import com.me.account.service.AccountEntryLock;
 import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.AccountService;
 import com.me.account.service.impl.AccountOperationServiceImpl;
@@ -51,7 +51,6 @@ class AccountSettlementAeronTest {
     private final AccountOperationServiceImpl service = new AccountOperationServiceImpl(
             accountService,
             new AccountBatchLock(),
-            new AccountEntryLock(),
             flowPublisher,
             offsetSeqPublisher,
             ackPublisher,
@@ -74,6 +73,7 @@ class AccountSettlementAeronTest {
         assertEquals(1, seq.opSeq());
         assertEquals(List.of(flow), result.flows());
         verify(accountService).settle(any());
+        verify(ackPublisher).publishApplyOrder(1L, ModuleId.ORDER, LinkType.SETTLE.id(), 1L);
         verify(seqInfoPublisher).bufferManifest(eq(output), eq(1L), eq(1));
         @SuppressWarnings("unchecked")
         ArgumentCaptor<List<FundsFlowEvent>> flows = ArgumentCaptor.forClass(List.class);
@@ -82,6 +82,16 @@ class AccountSettlementAeronTest {
         ArgumentCaptor<SendPackage> pkg = ArgumentCaptor.forClass(SendPackage.class);
         verify(commitPipeline).enqueue(pkg.capture());
         assertGate(pkg.getValue().gate(), 1L);
+
+        ArgumentCaptor<AccountOperationResult> captured =
+                ArgumentCaptor.forClass(AccountOperationResult.class);
+        verify(offsetSeqPublisher).bufferOffsets(eq(output), captured.capture());
+        AccountOffsetSeq offset = captured.getValue().offsets().get(0);
+        assertEquals("", offset.topic());
+        assertEquals(-1, offset.partition());
+        assertEquals(-1, offset.offset());
+        assertEquals(1, offset.accountSeq());
+        assertEquals(1, offset.linkSeq());
     }
 
     @Test
@@ -97,6 +107,9 @@ class AccountSettlementAeronTest {
 
         assertEquals(List.of(), duplicate.flows());
         verify(accountService, times(1)).settle(any());
+        // 重复批次在分配 opSeq 之前返回，不得再写 apply-order 记录。
+        verify(ackPublisher, times(1)).publishApplyOrder(
+                1L, ModuleId.ORDER, LinkType.SETTLE.id(), 1L);
         verify(seqInfoPublisher, times(1)).bufferManifest(eq(first), anyLong(), eq(1));
         ArgumentCaptor<SendPackage> pkg = ArgumentCaptor.forClass(SendPackage.class);
         verify(commitPipeline).enqueue(pkg.capture());
@@ -114,8 +127,7 @@ class AccountSettlementAeronTest {
 
     private static AeronSettlementBatch batch(long linkSeq) {
         return new AeronSettlementBatch(linkSeq, "BTC-USDT", 123, 2, 456L,
-                List.of(new TradeSettlementCommand("settle:1", 1L, "BTC-USDT", 10L, 20L,
-                        List.of(new TradeSettlementCommand.SettlementLeg(
+                List.of(new TradeSettlementCommand("settle:1", List.of(new TradeSettlementCommand.SettlementLeg(
                                 42L, "USDT", FundsLogType.TRADE_SETTLE_OUT, 1_000L)))));
     }
 

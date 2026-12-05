@@ -1,19 +1,25 @@
 package com.me.account.dto;
 
 /**
- * 一条账户输入消费记录与全局账户序列号的对应关系。
+ * 账户输入与 accountSeq 的映射。
  *
- * <p>账户模块在账户全局锁内按 ConsumerRecord 输入顺序，为每条 Kafka 记录
- * （{@code topic / partition / offset}）分配独立的递增 {@code accountSeq}，再把记录与
- * 自己的序号配对，汇总成一条 {@link AccountOffsetSeqBatch} 发往
- * {@code me.account.offset-seq-batch}。
- *
- * <p>备份快照恢复后回溯 Kafka 消息时，用这些记录确定「哪些输入消息已经执行过」
- * （{@code accountSeq <= 快照水位}）以及重放时的全局执行顺序。
+ * <p>账户输入已全部走 Aeron：{@code topic}/{@code partition}/{@code offset} 是 Kafka
+ * 输入时代的字段，现在留白（{@code "" / -1 / -1}）；{@code linkSeq} 记录该输入在
+ * 对应 Aeron 链路上的序号（冻结 / 清算 / 充提）。
  */
 public record AccountOffsetSeq(
         String topic,
         int partition,
         long offset,
-        long accountSeq) {
+        long accountSeq,
+        long linkSeq) {
+
+    public AccountOffsetSeq {
+        topic = topic == null ? "" : topic;
+    }
+
+    /** 一条 Aeron 输入的映射；Kafka 位置留白。 */
+    public static AccountOffsetSeq aeron(long accountSeq, long linkSeq) {
+        return new AccountOffsetSeq("", -1, -1, accountSeq, linkSeq);
+    }
 }

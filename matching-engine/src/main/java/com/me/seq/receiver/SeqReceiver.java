@@ -19,7 +19,6 @@ import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
@@ -33,17 +32,22 @@ import org.slf4j.LoggerFactory;
 /**
  * 序列号模块：从 Aeron 接收带序列号的记录并持久化，同时回答水位查询。
  *
- * <p>三条订阅：
+ * <p>四条订阅：
  * <ul>
  *   <li>order append stream：委托模块的 WAL（ORDER/FREEZE、ORDER/SETTLE），4 字节大端
  *       长度前缀 + {@link WalRecordCodec} 字节；</li>
  *   <li>account append stream：账户模块的 WAL（ACCOUNT/FREEZE_ACK），格式相同；</li>
+ *   <li>admin append stream：admin 模块的 WAL（ADMIN/DEPOSIT），格式相同；</li>
  *   <li>query stream：控制消息 `WATERMARK_REQ`（module + linkType），回复
  *       `WATERMARK_RESP`（durableLinkSeq）。</li>
  * </ul>
  *
  * <p>append 记录先写入页缓存，写完后立即推进 (module, linkType) 水位；刷盘每 500ms
  * 节流一次，只决定读取可见性与重启恢复窗口，不再阻塞水位查询。
+ *
+ * <p>落盘按接收方目录组织：deposit / freeze / settle 归 account，
+ * freeze-ack / settle-ack 归 order；每个目录按到达顺序分配 accountLogSeq /
+ * orderLogSeq 并写入 WAL 头。
  *
  * <p>append 没有 ack：发送方通过 query 确认持久化，符合第 9 条的「查询水位确认后才发 Kafka」。
  *
@@ -65,23 +69,27 @@ public final class SeqReceiver implements AutoCloseable {
     private final SeqRecordStore store;
     private final Subscription orderAppendSubscription;
     private final Subscription accountAppendSubscription;
+    private final Subscription adminAppendSubscription;
     private final Subscription querySubscription;
     private final Publication responsePublication;
     private final AtomicBoolean running = new AtomicBoolean();
     private final Thread pollThread;
     private final List<WalRecord> pendingAppends = new ArrayList<>(APPEND_FRAGMENT_LIMIT);
+    /** 无法零拷贝时的复用缓冲；只在 seq-receiver-poll 线程使用。 */
+    private byte[] appendBuffer = new byte[0];
 
     public SeqReceiver(io.aeron.Aeron aeron,
                        Path walDir,
                        String channel,
                        int orderAppendStreamId,
                        int accountAppendStreamId,
+                       int adminAppendStreamId,
                        int queryStreamId,
-                       int responseStreamId,
-                       Set<ModuleId> modules) throws IOException {
-        this.store = new SeqRecordStore(walDir, modules);
+                       int responseStreamId) throws IOException {
+        this.store = new SeqRecordStore(walDir);
         this.orderAppendSubscription = aeron.addSubscription(channel, orderAppendStreamId);
         this.accountAppendSubscription = aeron.addSubscription(channel, accountAppendStreamId);
+        this.adminAppendSubscription = aeron.addSubscription(channel, adminAppendStreamId);
         this.querySubscription = aeron.addSubscription(channel, queryStreamId);
         this.responsePublication = aeron.addPublication(channel, responseStreamId);
         this.pollThread = new Thread(this::pollLoop, "seq-receiver-poll");
@@ -102,6 +110,11 @@ public final class SeqReceiver implements AutoCloseable {
     /** 账户 WAL append 订阅（2007）；用于主链队列堆积采样。 */
     public Subscription accountAppendSubscription() {
         return accountAppendSubscription;
+    }
+
+    /** admin WAL append 订阅（2008）；用于主链队列堆积采样。 */
+    public Subscription adminAppendSubscription() {
+        return adminAppendSubscription;
     }
 
     /** 水位查询订阅（2005）；用于主链队列堆积采样。 */
@@ -126,6 +139,7 @@ public final class SeqReceiver implements AutoCloseable {
                 pendingAppends.clear();
                 work += orderAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
                 work += accountAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
+                work += adminAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
                 if (!pendingAppends.isEmpty()) {
                     int written = store.appendBatch(pendingAppends);
                     work += written;
@@ -163,12 +177,48 @@ public final class SeqReceiver implements AutoCloseable {
                         payloadLength, length);
                 return;
             }
-            byte[] payload = new byte[payloadLength];
-            buffer.getBytes(offset + Integer.BYTES, payload);
-            pendingAppends.add(WalRecordCodec.decode(payload));
+            ByteBuffer view = directView(buffer, offset + Integer.BYTES, payloadLength);
+            if (view != null) {
+                // 零拷贝：直接在 Aeron term buffer 上解码；decode 不保留该 buffer。
+                pendingAppends.add(WalRecordCodec.decode(view));
+            } else {
+                pendingAppends.add(WalRecordCodec.decode(copyPayload(buffer,
+                        offset + Integer.BYTES, payloadLength), payloadLength));
+            }
         } catch (RuntimeException e) {
             log.error("failed to decode seq-receiver append frame: length={}", length, e);
         }
+    }
+
+    /**
+     * 把 Aeron {@link DirectBuffer} 的 [offset, offset+length) 映射成只读 ByteBuffer 视图，
+     * 不复制。buffer 实现不支持 byteBuffer() 时返回 null，由调用方走复用缓冲。
+     */
+    static ByteBuffer directView(DirectBuffer buffer, int offset, int length) {
+        try {
+            ByteBuffer byteBuffer = buffer.byteBuffer();
+            if (byteBuffer == null) {
+                return null;
+            }
+            ByteBuffer duplicate = byteBuffer.duplicate();
+            int base = buffer.wrapAdjustment() + offset;
+            if (base < 0 || base + length > duplicate.capacity()) {
+                return null;
+            }
+            duplicate.position(base).limit(base + length);
+            return duplicate.slice().order(ByteOrder.LITTLE_ENDIAN);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private byte[] copyPayload(DirectBuffer buffer, int offset, int length) {
+        if (appendBuffer.length < length) {
+            int capacity = Math.max(length, appendBuffer.length * 2 + 16);
+            appendBuffer = new byte[capacity];
+        }
+        buffer.getBytes(offset, appendBuffer, 0, length);
+        return appendBuffer;
     }
 
     private void onQuery(DirectBuffer buffer, int offset, int length, Header header) {
@@ -179,6 +229,8 @@ public final class SeqReceiver implements AutoCloseable {
             switch (MsgType.fromId(message.msgType())) {
                 case WATERMARK_REQ -> handleWatermark(message);
                 case READ_REQ -> handleRead(message);
+                case READ_LOG_REQ -> handleReadByLogSeq(message);
+                case READ_LINK_REQ -> handleReadByLinkSeq(message);
                 case LOOKUP_REQ -> handleLookup(message);
                 case HEALTH_REQ -> handleHealth(message);
                 default -> log.error("unexpected seq-receiver query type: {}",
@@ -201,22 +253,57 @@ public final class SeqReceiver implements AutoCloseable {
     }
 
     private void handleRead(ControlMessage message) {
+        SeqRecordStore.ReadResult read = readResult(message, false);
+        respondRead(message.correlationId(), read);
+    }
+
+    /** 与 {@link #handleRead} 相同，但用 logSeq 作翻页游标（允许同一 opSeq 多条记录）。 */
+    private void handleReadByLogSeq(ControlMessage message) {
+        SeqRecordStore.ReadResult read = readResult(message, true);
+        respondRead(message.correlationId(), read);
+    }
+
+    /**
+     * 按链路参数块读取：根据 (linkType, fromLinkSeq..toLinkSeq) 定位发送方链路文件，
+     * 只读取覆盖该区间的文件，不扫描模块全部 WAL。
+     */
+    private void handleReadByLinkSeq(ControlMessage message) {
         ByteBuffer body = ServerMessages.wrap(message.body());
         ModuleId module = ModuleId.fromId(body.get() & 0xFF);
-        long fromOpSeq = body.getLong();
+        int linkType = body.get() & 0xFF;
+        long fromLinkSeq = body.getLong();
+        long toLinkSeq = body.getLong();
         int maxBytes = body.getInt();
         int maxRecords = body.getInt();
         int byteLimit = maxBytes <= 0 ? MAX_READ_RESPONSE_BYTES
                 : Math.min(maxBytes, MAX_READ_RESPONSE_BYTES);
         int recordLimit = maxRecords <= 0 ? DEFAULT_READ_RECORDS : maxRecords;
-        SeqRecordStore.ReadResult read = store.readRaw(module, fromOpSeq, byteLimit,
-                recordLimit);
+        SeqRecordStore.ReadResult read = store.readByLinkSeq(module, linkType,
+                fromLinkSeq, toLinkSeq, byteLimit, recordLimit);
+        respondRead(message.correlationId(), read);
+    }
+
+    private SeqRecordStore.ReadResult readResult(ControlMessage message, boolean byLogSeq) {
+        ByteBuffer body = ServerMessages.wrap(message.body());
+        ModuleId module = ModuleId.fromId(body.get() & 0xFF);
+        long from = body.getLong();
+        int maxBytes = body.getInt();
+        int maxRecords = body.getInt();
+        int byteLimit = maxBytes <= 0 ? MAX_READ_RESPONSE_BYTES
+                : Math.min(maxBytes, MAX_READ_RESPONSE_BYTES);
+        int recordLimit = maxRecords <= 0 ? DEFAULT_READ_RECORDS : maxRecords;
+        return byLogSeq
+                ? store.readRawByLogSeq(module, from, byteLimit, recordLimit)
+                : store.readRaw(module, from, byteLimit, recordLimit);
+    }
+
+    private void respondRead(long correlationId, SeqRecordStore.ReadResult read) {
         ByteArrayOutputStream payload = new ByteArrayOutputStream();
         for (byte[] record : read.records()) {
             payload.writeBytes(record);
         }
-        // 一个请求一个响应；flags.MORE 表示后面还有记录，客户端用 fromOpSeq 继续读。
-        sendReadResponse(message.correlationId(), payload.toByteArray(), read.hasMore());
+        // 一个请求一个响应；flags.MORE 表示后面还有记录，客户端用新游标继续读。
+        sendReadResponse(correlationId, payload.toByteArray(), read.hasMore());
     }
 
     private void sendReadResponse(long correlationId, byte[] body, boolean more) {

@@ -120,13 +120,11 @@ public final class OrderSettlementAeronPublisher implements SmartLifecycle {
                 ModuleId.ORDER.id(),
                 RecordType.INPUT_APPLIED.id(),
                 hasOutput ? LinkType.SETTLE.id() : 0,
-                0,
                 opSeq,
                 hasOutput ? settleLinkSeq : 0,
                 0,
                 new PeerInputRef(ModuleId.ACCOUNT.id(), LinkType.FREEZE_ACK.id(),
                         ackLinkSeq, 0, 1),
-                0,
                 hasOutput
                         ? List.of(new AeronWalOutput(
                                 properties.settleStreamId(), settleLinkSeq, 0, 1, settlePayload))
@@ -170,12 +168,10 @@ public final class OrderSettlementAeronPublisher implements SmartLifecycle {
                 ModuleId.ORDER.id(),
                 RecordType.INPUT_APPLIED.id(),
                 LinkType.SETTLE.id(),
-                0,
                 opSeq,
                 settleLinkSeq,
                 0,
                 new KafkaInputRef(kafkaTopicId, kafkaPartition, kafkaOffset),
-                0,
                 List.of(new AeronWalOutput(
                         properties.settleStreamId(), settleLinkSeq, 0, 1, settlePayload)));
 

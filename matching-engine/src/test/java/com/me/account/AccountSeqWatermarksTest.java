@@ -50,6 +50,21 @@ class AccountSeqWatermarksTest {
     }
 
     @Test
+    void sendSeqFollowsReplayInputsWithoutRegression() {
+        seq.observeSendFreezeAckSeq(4);
+        seq.observeSendFreezeAckSeq(2);
+        assertEquals(4, seq.sendFreezeAckSeq());
+
+        seq.observeSendSettleAckSeq(3);
+        seq.observeSendSettleAckSeq(1);
+        assertEquals(3, seq.sendSettleAckSeq());
+
+        seq.observeSendDepositResultSeq(6);
+        seq.observeSendDepositResultSeq(5);
+        assertEquals(6, seq.sendDepositResultSeq());
+    }
+
+    @Test
     void flowIdAllocatesPerEventAndRestoresForwardOnly() {
         assertEquals(1, seq.nextFlowId());
         assertEquals(2, seq.nextFlowId());

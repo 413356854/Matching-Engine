@@ -344,16 +344,6 @@ public class AccountServiceImpl implements AccountService {
         if (command.requestId() == null || command.requestId().isBlank()) {
             return "REQUEST_ID_REQUIRED";
         }
-        // 市价买入预算退款只关联一笔委托：tradeId / makerOrderId 为 0 表示非成交清算。
-        if (command.tradeId() < 0) {
-            return "TRADE_ID_INVALID";
-        }
-        if (command.symbol() == null || command.symbol().isBlank()) {
-            return "SYMBOL_REQUIRED";
-        }
-        if (command.takerOrderId() <= 0 || command.makerOrderId() < 0) {
-            return "ORDER_ID_INVALID";
-        }
         if (command.legs().isEmpty()) {
             return "LEGS_REQUIRED";
         }

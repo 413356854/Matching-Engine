@@ -71,6 +71,23 @@ public class SnapshotBackupStore {
                 .toList();
     }
 
+    /**
+     * 选择「不晚于给定模块水位」的最新快照。
+     *
+     * <p>恢复只允许从已归档 opSeq 之前的切点重放：{@code account_seq <= maxAccountSeq}
+     * 且 {@code order_seq <= maxOrderSeq}（传 {@link Long#MAX_VALUE} 表示该模块不约束）。
+     * 返回 {@code null} 表示没有符合条件的快照。
+     */
+    public SnapshotBackupRecord findLatestAtOrBefore(long maxAccountSeq, long maxOrderSeq) {
+        LambdaQueryWrapper<SnapshotBackup> wrapper = new LambdaQueryWrapper<SnapshotBackup>()
+                .le(SnapshotBackup::getAccountSeq, maxAccountSeq)
+                .le(SnapshotBackup::getOrderSeq, maxOrderSeq)
+                .orderByDesc(SnapshotBackup::getId)
+                .last("LIMIT 1");
+        List<SnapshotBackup> rows = backupMapper.selectList(wrapper);
+        return rows.isEmpty() ? null : toRecord(rows.get(0));
+    }
+
     /** 快照详情；不存在时返回 {@code null}。 */
     public SnapshotBackupDetail find(long id) {
         SnapshotBackup backup = backupMapper.selectById(id);
