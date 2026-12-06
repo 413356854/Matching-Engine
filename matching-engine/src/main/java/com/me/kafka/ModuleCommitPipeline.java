@@ -14,6 +14,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -38,14 +40,20 @@ import org.springframework.context.SmartLifecycle;
  * {@link BatchOutput#enqueue()} 触发，因此队列顺序 == seq 分配顺序 == 状态推进顺序；
  * committer 单线程取包，提交顺序与入队顺序一致。
  *
+ * <p><b>回放过滤</b>：队列开关关闭（重启 / WAL 回放）时，入队包如果携带 opSeq 且
+ * {@code opSeq <= tb_offset_seq 中本模块的 op_seq}，说明该输出已被归档消费，直接丢弃、
+ * 不进入队列；水位之后的回放输出照常入队，等队列开关打开后投递。表里没有本模块记录
+ * （取不到 / null）表示尚未消费过，放行。过滤必须在入队时判定：回放结束时开关先于
+ * committer 排空打开。
+ *
  * <p><b>背压</b>：队列有界（默认 32），满时 {@code put()} 阻塞持有模块锁的消费线程
  * （service 在锁内调用 {@link BatchOutput#enqueue()}），不拒绝、不超时；
  * 压力沿 consumer lag → 下单 ingress ring → HTTP 503 向上传导。
  *
  * <p><b>失败语义</b>：{@code producer.send} 同步失败（缓冲区满 / 序列化等）进入全局
- * fatal、丢弃本批和队列中所有未提交包，并停止 committer；异步发送失败只在回调里记
- * error，不阻塞、不触发 fatal。后续 runner / service 看到 fatal 退出，由外部监控重启
- * 整个进程。
+ * fatal、丢弃本批和队列中所有未提交包，并停止 committer；异步发送失败（producer 内部
+ * 重试已耗尽）同样进入 fatal：该 record 已不可能送达，继续运行只会在归档侧留下静默
+ * 缺口。后续 runner / service 看到 fatal 退出，由外部监控重启整个进程。
  *
  * <p><b>flush</b>：快照需要确认「已入队的包全部交给 producer」。{@link #flush(long)}
  * 按包子数等待 {@code committedPackages >= enqueuedPackages(target)}；这里的提交完成
@@ -79,6 +87,13 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     private final ConcurrentHashMap<TopicPartition, Long> sentOffsets = new ConcurrentHashMap<>();
     /** (module, linkType) → 最近一次查到的持久化水位；水位单调，只由 committer 线程读写。 */
     private final Map<WatermarkKey, Long> durableLinkSeqCache = new HashMap<>();
+    /** 模块队列开关（account / order 的 AccountQueueGate / OrderQueueGate）。 */
+    private final BooleanSupplier queueOpen;
+    /** 读取 tb_offset_seq 中本模块已归档的 op_seq；没有记录时返回 0。 */
+    private final LongSupplier archivedOpSeqSupplier;
+    /** 归档水位缓存；恢复期 admin consumer 尚未启动，该值不会变化。 */
+    private final Object archivedOpSeqMonitor = new Object();
+    private volatile long archivedOpSeq = Long.MIN_VALUE;
     private final AtomicBoolean running = new AtomicBoolean();
 
     /**
@@ -102,7 +117,9 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                                 int queueCapacity,
                                 int maxPackagesPerTransaction,
                                 DurabilityGateService gateService,
-                                QueueBacklogStats queues) {
+                                QueueBacklogStats queues,
+                                BooleanSupplier queueOpen,
+                                LongSupplier archivedOpSeqSupplier) {
         if (queueCapacity <= 0) {
             throw new IllegalArgumentException("queue capacity must be positive: " + queueCapacity);
         }
@@ -113,6 +130,8 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         this.name = name;
         this.clientFactory = clientFactory;
         this.fatalState = fatalState;
+        this.queueOpen = queueOpen;
+        this.archivedOpSeqSupplier = archivedOpSeqSupplier;
         this.gateService = gateService;
         this.queues = queues;
         // 非公平锁：入队顺序由 service 的模块锁串行保证，与锁的公平性无关；公平锁在
@@ -137,6 +156,12 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         if (!running.get() || fatalState.isFatal()) {
             throw new IllegalStateException("[" + name + "] committer is not running");
         }
+        // 回放输出过滤必须在入队时判定：回放结束时 SeqQueueService 会打开队列开关，
+        // 已入队的包随后才被 committer 线程取出；若等到 send 前再读开关，回放输出
+        // 会被当成在线输出发出。
+        if (shouldFilterReplayOutput(pkg)) {
+            return;
+        }
         // 先计数再 put：flush 的目标包数必须覆盖已经决定入队的包，
         // 否则 flush 可能在 put 完成前看到 queue 为空而提前返回。
         synchronized (flushMonitor) {
@@ -152,6 +177,43 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                 flushMonitor.notifyAll();
             }
             throw e;
+        }
+    }
+
+    /**
+     * 回放输出过滤：队列开关关闭（重启 / WAL 回放阶段）时，已经归档的输出不再重复投递。
+     *
+     * <p>判据是包上的 {@code opSeq} 与 {@code tb_offset_seq} 中本模块已归档的
+     * {@code op_seq}：
+     * {@code opSeq <= op_seq} → 丢弃；{@code opSeq > op_seq} → 正常入队，由 committer
+     * 在队列开关打开后照常发出。表里没有本模块记录（未消费过）时返回 0，不过滤任何包。
+     *
+     * <p>在线批次不携带 opSeq（为 0），且队列开关为 true，天然不进入过滤。
+     */
+    boolean shouldFilterReplayOutput(SendPackage pkg) {
+        if (queueOpen.getAsBoolean()) {
+            return false;
+        }
+        long archived = archivedOpSeq();
+        return pkg.opSeq() > 0 && pkg.opSeq() <= archived;
+    }
+
+    /**
+     * 读取并缓存 {@code tb_offset_seq.op_seq}。
+     *
+     * <p>回放发生在 Kafka consumer 启动之前，恢复期内归档水位不会变化，因此只需要
+     * 查询一次；首次过滤（队列开关关闭）时才访问数据库，正常在线启动不增加查询。
+     */
+    private long archivedOpSeq() {
+        long cached = archivedOpSeq;
+        if (cached != Long.MIN_VALUE) {
+            return cached;
+        }
+        synchronized (archivedOpSeqMonitor) {
+            if (archivedOpSeq == Long.MIN_VALUE) {
+                archivedOpSeq = archivedOpSeqSupplier.getAsLong();
+            }
+            return archivedOpSeq;
         }
     }
 
@@ -225,9 +287,10 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         }
         // 重启时序列号模块可能换了实现 / 恢复了更早的快照，缓存不能跨进程生命周期复用。
         durableLinkSeqCache.clear();
-        // 与 REST 下单入口同款 producer 配置（覆盖 linger / batch.size）；committer 不显式
-        // flush、不等待 broker ack，由客户端按 linger 攒批。
-        producer = clientFactory.createOrderIngressProducer(name, 0);
+        // 与 REST 下单入口同款 linger / batch.size，但使用独立的 committer 缓冲区
+        // （默认 256MiB）：撮合输出是持续高速流，32MiB 默认缓冲在 broker 停顿约 1s
+        // 后就会耗尽，send 抛 BufferExhaustedException 会丢掉整个批次。
+        producer = clientFactory.createCommitProducer(name, 0);
         Thread thread = new Thread(this::commitLoop, name + "-thread");
         thread.setDaemon(true);
         committerThread = thread;
@@ -327,12 +390,16 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                 // 已经释放模块锁，避免把 seq fsync 等待带进 accountLock / orderLock。
                 awaitDurable(pkg.gate());
                 for (ProducerRecord<String, Object> record : pkg.records()) {
-                    // 与下单入口一致：只把 record 放入 producer 缓冲，不等待 broker ack；
-                    // 异步失败只在回调里记 error。
+                    // 与下单入口一致：只把 record 放入 producer 缓冲，不等待 broker ack。
+                    // 异步失败时 producer 内部重试已耗尽，record 不可能再送达；继续运行
+                    // 只会在归档侧留下静默缺口，因此置全局 fatal（正常停机时的回调不置位）。
                     producer.send(record, (metadata, error) -> {
                         if (error != null) {
                             log.error("[{}] kafka send failed: topic={}, key={}, source={}",
                                     name, record.topic(), record.key(), pkg.source(), error);
+                            if (running.get()) {
+                                fatalState.markFatal(name, error);
+                            }
                         }
                     });
                 }

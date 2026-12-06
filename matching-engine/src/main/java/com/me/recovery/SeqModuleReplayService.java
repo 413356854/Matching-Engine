@@ -1,5 +1,6 @@
 package com.me.recovery;
 
+import com.me.account.dto.AccountOperationResult;
 import com.me.account.dto.AeronDepositCommandsBatch;
 import com.me.account.dto.AeronFreezeCommandsBatch;
 import com.me.account.dto.AeronSettlementBatch;
@@ -10,6 +11,7 @@ import com.me.aeron.SeqWatermarkClient;
 import com.me.kafka.BatchOutput;
 import com.me.kafka.KafkaClientFactory;
 import com.me.kafka.KafkaClientProperties;
+import com.me.kafka.ModuleCommitPipeline;
 import com.me.kafka.TopicIds;
 import com.me.order.service.OrderOperationService;
 import com.me.order.service.OrderSeqWatermarks;
@@ -40,6 +42,7 @@ import java.util.Set;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
@@ -71,16 +74,20 @@ import org.springframework.stereotype.Component;
  * 但接收方还没消费的队列消息，统一由 {@link SeqQueueService} 的 step 6 按
  * {@code sendFreezeSeq - recvFreezeSeq} / {@code sendFreezeAckSeq - recvFreezeAckSeq} /
  * {@code sendSettleSeq - recvSettleSeq} 缺口回补到 Aeron 队列，再由在线链路消费。
- * 这样回执重放产生的撮合 / 清算不会在 discard 模式下被丢弃，而是走正常的 live 级联。
+ * 这样回执重放产生的撮合 / 清算不会在回放模式下被丢弃，而是走正常的 live 级联。
  *
- * <p>回放一律使用 {@link BatchOutput#discard(String)}：只改内存与 seq，不发送任何
- * Aeron / Kafka 出站。输出链路水位不使用“回放后取 WAL 最大值”的后置恢复：
- * 快照水位就是基线，回放过程中按每条 WAL 记录头里的 linkSeq / 输入 linkSeq 推进
- * （{@code observeSend*}，只增不减）；快照之后没有记录时计数器保持快照值。
+ * <p><b>输出</b>：回放使用 {@link BatchOutput#replay(String, ModuleCommitPipeline, long)}
+ * 捕获模式——Aeron 账单 / 回执 / 链路序号分配全部抑制，但 Kafka 输出（资金流水、
+ * 撮合对、委托历史、offset-seq、seq-info）照常进入模块 committer。此时队列开关仍关闭，
+ * committer 在入队时按「{@code opSeq <= tb_offset_seq.op_seq}」过滤已归档的输出
+ * （表里没有记录时放行）；水位之后的输出在队列开关打开后照常投递。
+ * 输出链路水位不使用“回放后取 WAL 最大值”的后置恢复：快照水位就是基线，回放过程中按
+ * 每条 WAL 记录头里的 linkSeq / 输入 linkSeq 推进（{@code observeSend*}，只增不减）；
+ * 快照之后没有记录时计数器保持快照值。
  *
  * <p><b>队列门闩</b>：回放前后由 {@link com.me.seq.service.SeqQueueService} 关闭
  * account / order 的 freeze / freeze-ack / settle 三条 Aeron 队列；回放本身直接调用
- * service 的 discard 入口，不经过队列。account 段回放完成后先注销 account 标记，order 段
+ * service 的回放入口，不经过队列。account 段回放完成后先注销 account 标记，order 段
  * （含全部链路水位推进）完成后注销 order 标记，由最后一个标记触发缺口回补并打开就绪开关。
  *
  * <p>phase=70：晚于 media driver / 水位客户端 / 快照恢复（10、55、56），早于 Kafka
@@ -94,7 +101,6 @@ public final class SeqModuleReplayService implements SmartLifecycle {
 
     private static final int READ_MAX_BYTES = 256 * 1024;
     private static final int READ_MAX_RECORDS = 1_000;
-    private static final BatchOutput DISCARD = BatchOutput.discard("seq-replay");
 
     private final SeqWatermarkClient seqClient;
     private final OrderOperationService orderOperationService;
@@ -107,6 +113,9 @@ public final class SeqModuleReplayService implements SmartLifecycle {
     private final SnapshotRecoveryProperties recoveryProperties;
     private final ReplayBaseline baseline;
     private final SeqQueueService seqQueueService;
+    /** 回放输出的投递管线：Kafka 记录按队列开关 + offset_seq 归档水位过滤后发送。 */
+    private final ModuleCommitPipeline orderCommitPipeline;
+    private final ModuleCommitPipeline accountCommitPipeline;
     private final String orderCommandTopic;
     private final String orderCancelTopic;
     private final int orderCommandTopicId;
@@ -125,7 +134,9 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             KafkaClientProperties kafkaProperties,
             SnapshotRecoveryProperties recoveryProperties,
             ReplayBaseline baseline,
-            SeqQueueService seqQueueService) {
+            SeqQueueService seqQueueService,
+            @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline,
+            @Qualifier("accountCommitPipeline") ModuleCommitPipeline accountCommitPipeline) {
         this.seqClient = seqClient;
         this.orderOperationService = orderOperationService;
         this.accountOperationService = accountOperationService;
@@ -137,6 +148,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
         this.recoveryProperties = recoveryProperties;
         this.baseline = baseline;
         this.seqQueueService = seqQueueService;
+        this.orderCommitPipeline = orderCommitPipeline;
+        this.accountCommitPipeline = accountCommitPipeline;
         this.orderCommandTopic = topic("order-commands");
         this.orderCancelTopic = topic("order-cancels");
         this.orderCommandTopicId = TopicIds.topicId(orderCommandTopic);
@@ -233,9 +246,9 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             advanceSendWatermark(record);
 
             if (record.inputRef() instanceof KafkaInputRef kafka) {
-                replayOrderKafkaInput(kafka, inputFetcher);
+                replayOrderKafkaInput(kafka, record.opSeq(), inputFetcher);
             } else if (record.inputRef() instanceof PeerInputRef peer) {
-                replayOrderAck(peer, ackPayloads, appliedAcks);
+                replayOrderAck(peer, record.opSeq(), ackPayloads, appliedAcks);
             } else {
                 throw new IllegalStateException("unsupported order replay inputRef: opSeq="
                         + record.opSeq() + ", inputRef=" + record.inputRef());
@@ -264,7 +277,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
         }
     }
 
-    private void replayOrderKafkaInput(KafkaInputRef ref, ReplayInputFetcher inputFetcher) {
+    private void replayOrderKafkaInput(KafkaInputRef ref, long opSeq,
+                                       ReplayInputFetcher inputFetcher) {
         String topic;
         if (ref.topicId() == orderCommandTopicId) {
             topic = orderCommandTopic;
@@ -280,12 +294,13 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             throw new IllegalStateException("failed to fetch order input: topic=" + topic
                     + ", partition=" + ref.partition() + ", offset=" + ref.offset());
         }
+        BatchOutput output = BatchOutput.replay("seq-replay-order", orderCommitPipeline, opSeq);
         if (topic.equals(orderCommandTopic)) {
             orderOperationService.executeCommands(
-                    cast(fetched, OrderCommandBatch.class), DISCARD);
+                    cast(fetched, OrderCommandBatch.class), output);
         } else {
             orderOperationService.executeCancels(
-                    cast(fetched, OrderCancelBatch.class), DISCARD);
+                    cast(fetched, OrderCancelBatch.class), output);
         }
     }
 
@@ -293,7 +308,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
      * 委托回执输入：WAL 记录只带 {@code PeerInputRef(ACCOUNT, FREEZE_ACK, linkSeq)}，
      * 回执报文参数从账户 FREEZE_ACK 链路文件按 linkSeq 取回。
      */
-    private void replayOrderAck(PeerInputRef peer, Map<Long, byte[]> ackPayloads,
+    private void replayOrderAck(PeerInputRef peer, long opSeq, Map<Long, byte[]> ackPayloads,
                                 Set<Long> appliedAcks) {
         if (peer.fromModule() != ModuleId.ACCOUNT.id()
                 || peer.fromLinkType() != LinkType.FREEZE_ACK.id()) {
@@ -302,7 +317,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
         AeronFreezeResultBatch batch = resolveAck(peer.fromLinkSeq(), ackPayloads);
         // 并行回执 handler 的完成顺序不等于 linkSeq 顺序；ordered 版本不做水位检查 /
         // 推进，接收水位在全部回执重放后按连续前缀统一恢复。
-        orderOperationService.executeFreezeResultsOrdered(batch, DISCARD);
+        BatchOutput output = BatchOutput.replay("seq-replay-order", orderCommitPipeline, opSeq);
+        orderOperationService.executeFreezeResultsOrdered(batch, output);
         appliedAcks.add(peer.fromLinkSeq());
     }
 
@@ -370,6 +386,16 @@ public final class SeqModuleReplayService implements SmartLifecycle {
      */
     private void replayAccount(List<WalRecord> records,
                                Map<InputLinkKey, byte[]> inputPayloads) {
+        // 已有 FREEZE_ACK WAL 对应的输入 linkSeq。没有记录说明崩溃前回执未落盘；
+        // 回放应用该冻结后要按重算结果补写一条回执，否则队列同步会按「已发未落盘」
+        // 的发送水位找不到缺口帧。
+        Set<Long> durableFreezeAcks = new HashSet<>();
+        for (WalRecord record : records) {
+            if (record.recordType() == RecordType.INPUT_APPLIED.id()
+                    && record.linkType() == LinkType.FREEZE_ACK.id()) {
+                durableFreezeAcks.add(record.linkSeq());
+            }
+        }
         long expected = baseline.accountSeq() + 1;
         int index = 0;
         while (index < records.size()) {
@@ -413,7 +439,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
                         + " is not after current accountSeq " + current);
             }
             accountOperationService.restoreSeq(opSeq - 1);
-            applyAccountInput(peer, payload);
+            applyAccountInput(opSeq, peer, payload, durableFreezeAcks);
 
             long applied = accountOperationService.currentSeq();
             if (applied != opSeq) {
@@ -425,8 +451,14 @@ public final class SeqModuleReplayService implements SmartLifecycle {
         }
     }
 
-    private void applyAccountInput(PeerInputRef peer, byte[] payload) {
+    private void applyAccountInput(long opSeq, PeerInputRef peer, byte[] payload,
+                                   Set<Long> durableFreezeAcks) {
         LinkType linkType = LinkType.fromId(peer.fromLinkType());
+        // 回放输入携带原始 opSeq；Kafka 流水 / offset-seq / seq-info 进入 account committer，
+        // 由队列开关 + offset_seq 归档水位过滤后投递。Aeron 回执与 journal 由 service 的
+        // 回放分支抑制。
+        BatchOutput output =
+                BatchOutput.replay("seq-replay-account", accountCommitPipeline, opSeq);
         switch (linkType) {
             case FREEZE -> {
                 if (peer.fromModule() != ModuleId.ORDER.id()) {
@@ -434,10 +466,20 @@ public final class SeqModuleReplayService implements SmartLifecycle {
                             + peer);
                 }
                 AeronFreezeCommandsBatch batch = codec.decodeFreezeBatch(payload);
-                accountOperationService.executeFreezeCommands(batch, DISCARD);
+                // 回放强制走串行 apply，返回值带本批冻结结果，可用于派生回执。
+                AccountOperationResult result =
+                        accountOperationService.executeFreezeCommands(batch, output);
                 // 回放不重新分配 2003 序号，但每条已应用冻结都对应一个 ack；
                 // 快照之后应用过的冻结必须把 ack 发送水位推进到输入 linkSeq。
                 accountSeqWatermarks.observeSendFreezeAckSeq(batch.linkSeq());
+                if (!durableFreezeAcks.contains(batch.linkSeq())) {
+                    // 崩溃窗口：冻结已应用、回执 WAL 未落盘。按回放结果补写回执 WAL，
+                    // 并等待它写入后再做队列同步（同步按 WAL 缺口补发 2003）。
+                    accountOperationService.persistDerivedFreezeAck(opSeq, batch, result);
+                    // 队列同步按 WAL 索引读缺口，必须等 flusher 建立索引（≤500ms）。
+                    seqClient.awaitLinkIndexed(ModuleId.ACCOUNT, LinkType.FREEZE_ACK,
+                            batch.linkSeq());
+                }
             }
             case SETTLE -> {
                 if (peer.fromModule() != ModuleId.ORDER.id()) {
@@ -445,7 +487,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
                             + peer);
                 }
                 AeronSettlementBatch batch = codec.decodeSettlementBatch(payload);
-                accountOperationService.executeSettlements(batch, DISCARD);
+                accountOperationService.executeSettlements(batch, output);
                 // 清算没有真实回执，但 sendSettleAckSeq 与输入 linkSeq 强对标。
                 accountSeqWatermarks.observeSendSettleAckSeq(batch.linkSeq());
             }
@@ -455,7 +497,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
                             + peer);
                 }
                 AeronDepositCommandsBatch batch = codec.decodeDepositBatch(payload);
-                accountOperationService.executeDepositCommands(batch, DISCARD);
+                accountOperationService.executeDepositCommands(batch, output);
                 // 充提没有真实回执，sendDepositResultSeq 与输入 linkSeq 强对标。
                 accountSeqWatermarks.observeSendDepositResultSeq(batch.linkSeq());
             }

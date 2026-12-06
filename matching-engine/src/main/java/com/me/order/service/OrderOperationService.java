@@ -79,8 +79,9 @@ public interface OrderOperationService {
      *   <li>不得分配 {@code sendFreezeSeq / sendSettleSeq}（不产出 2002 / 2004 账单）；</li>
      *   <li>不得从 2003（freeze-ack）订阅取元素。</li>
      * </ul>
-     * 回放期间 {@code execute*} 的 discard 路径直接调用本服务恢复内存，不经过队列开关；
-     * 只有正常消费 / 产出路径受开关约束。
+     * 回放期间 {@code execute*} 的 replay / discard 分支直接调用本服务恢复内存，不经过
+     * 队列开关；只有正常消费 / 产出路径受开关约束。replay 分支只收集 Kafka 输出，由
+     * committer 在入队时按本开关 + offset_seq 归档水位过滤。
      */
     boolean queueEnabled();
 

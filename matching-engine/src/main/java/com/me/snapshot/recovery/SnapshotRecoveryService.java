@@ -45,6 +45,7 @@ import org.apache.kafka.common.IsolationLevel;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.GroupIdNotFoundException;
 import org.apache.kafka.common.errors.GroupNotEmptyException;
+import org.apache.kafka.common.errors.UnknownMemberIdException;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -736,9 +737,14 @@ public class SnapshotRecoveryService implements SmartLifecycle {
                     throw new SnapshotRecoveryException(
                             "interrupted while resetting offsets for group " + group);
                 } catch (ExecutionException e) {
-                    if (e.getCause() instanceof GroupNotEmptyException
-                            && System.nanoTime() < deadline) {
-                        // 旧进程的成员尚未过期；等 session timeout 后组变空再写。
+                    boolean memberStillActive =
+                            e.getCause() instanceof GroupNotEmptyException
+                                    || e.getCause() instanceof UnknownMemberIdException;
+                    if (memberStillActive && System.nanoTime() < deadline) {
+                        // 旧进程被强杀时成员不会发 LeaveGroup，session timeout 前组仍非空。
+                        // 对非空组做 admin offset 提交时 Kafka 4.4 返回 UnknownMemberId
+                        // （memberId="" 不在成员列表），部分路径返回 GroupNotEmpty；
+                        // 两者都等组变 Empty 后重试。
                         log.error("consumer group {} still has active members; retrying offset "
                                 + "reset", group);
                         sleep(OFFSET_RETRY_DELAY_MS);

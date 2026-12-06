@@ -164,12 +164,12 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
         return gate;
     }
 
-    /** 并行 apply 是否可用：pipeline 存在、配置启用且已启动。 */
+    /** 并行 apply 是否可用：pipeline 存在、配置启用且已启动；回放路径强制串行。 */
     private boolean parallelApply(BatchOutput output) {
         return applyPipeline != null
                 && applyPipeline.enabled()
                 && applyPipeline.isRunning()
-                && !output.discard();
+                && output.live();
     }
 
     @Override
@@ -178,9 +178,9 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
         if (batch == null || batch.msgList().isEmpty()) {
             return AccountOperationResult.empty();
         }
-        if (!output.discard()) {
+        if (output.live()) {
             // 正常路径每批都会产出 2003 回执；队列关闭时在 apply 之前就拒绝，
-            // 避免状态已改、却在 nextFreezeAckSeq 才失败。
+            // 避免状态已改、却在 nextFreezeAckSeq 才失败。回放只恢复状态、不产出回执。
             requireQueueEnabled("freeze-ack");
         }
         if (parallelApply(output)) {
@@ -276,9 +276,15 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
             result = new AccountOperationResult(
                     List.of(AccountOffsetSeq.aeron(opSeq, linkSeq)), flows, freezeResults);
 
-            if (output.discard()) {
-                // 序列号回放：只更新账户状态与 seq，不发送流水 / ack / 不做持久化核对。
+            if (!output.live()) {
+                // 序列号回放：只更新账户状态与 seq，不发送 ack / 不做持久化核对。
+                // replay 模式仍把 Kafka 输出（流水 / offset-seq / seq-info）交给 committer，
+                // 由队列开关 + offset_seq 归档水位决定是否投递；discard 模式不收集任何输出。
                 bufferOutputs(output, batch.symbol(), result);
+                if (output.replay()) {
+                    seqInfoPublisher.bufferManifest(output, opSeq, flows.size());
+                    output.enqueue();
+                }
                 return result;
             }
 
@@ -398,11 +404,16 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
                 }
                 flows.addAll(settled.flowEvents());
             }
-            if (output.discard()) {
-                // 序列号回放：只更新账户状态与 seq，不发送流水 / 不做持久化核对。
+            if (!output.live()) {
+                // 序列号回放：只更新账户状态与 seq，不发送流水 ack / 不做持久化核对。
+                // replay 模式仍把清算流水 / offset-seq / seq-info 交给 committer 投递。
                 AccountOperationResult result = new AccountOperationResult(
                         List.of(AccountOffsetSeq.aeron(opSeq, linkSeq)), flows, Map.of());
                 bufferOutputs(output, batch.symbol(), result);
+                if (output.replay()) {
+                    seqInfoPublisher.bufferManifest(output, opSeq, flows.size());
+                    output.enqueue();
+                }
                 return result;
             }
             // 强对标：清算即使没有真实回执，sendSettleAckSeq 也必须与输入 linkSeq 同号推进。
@@ -477,8 +488,13 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
             AccountOperationResult result = new AccountOperationResult(
                     List.of(AccountOffsetSeq.aeron(opSeq, linkSeq)), flows, Map.of());
             bufferOutputs(output, result);
-            if (output.discard()) {
-                // 序列号回放：只更新账户状态、seq 与 journal，不发送流水 / 不做持久化核对。
+            if (!output.live()) {
+                // 序列号回放：只更新账户状态、seq 与 journal，不做持久化核对。
+                // replay 模式仍把充提流水 / offset-seq / seq-info 交给 committer 投递。
+                if (output.replay()) {
+                    seqInfoPublisher.bufferManifest(output, opSeq, flows.size());
+                    output.enqueue();
+                }
                 return result;
             }
             // 强对标：充提没有真实回执，sendDepositResultSeq 必须与输入 linkSeq 同号推进。
@@ -525,7 +541,8 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
                 results.add(freezeResult(command, true, null));
             }
         }
-        if (context.output().discard()) {
+        if (!context.output().live()) {
+            // 回放 / discard 路径不走并行 apply，这里只作为防御：不分配序号、不发 Aeron。
             return;
         }
         DurabilityGate gate = durabilityGate(ModuleId.ORDER, LinkType.FREEZE.id(), batch.linkSeq());
@@ -592,9 +609,24 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
      * 才能按原始执行顺序应用（否则「先 settle 释放余额、后 freeze 成功」会变成
      * 「先 freeze 失败」）。回放路径使用 discard，不重复写记录。
      */
+    @Override
+    public void persistDerivedFreezeAck(long opSeq, AeronFreezeCommandsBatch batch,
+                                        AccountOperationResult result) {
+        List<OrderFreezeResultEvent> results =
+                result == null || result.freezeResults().isEmpty()
+                        ? List.of()
+                        : result.freezeResults().values().iterator().next();
+        PendingOffer offer = freezeAckPublisher.preparePublish(opSeq, batch.linkSeq(),
+                batch.kafkaTopicId(), batch.kafkaPartition(), batch.kafkaOffset(),
+                batch.symbol(), results);
+        // 只写 WAL；2003 由队列同步按 WAL 缺口统一补发，避免同一条回执两条路径。
+        freezeAckPublisher.offerSeqFrame(offer.seqFrame(), opSeq);
+    }
+
     private void publishApplyOrder(long opSeq, ModuleId inputModule, LinkType inputLinkType,
                                    long inputLinkSeq, BatchOutput output) {
-        if (output.discard()) {
+        if (!output.live()) {
+            // 回放重建的就是已有 journal 的输入，不能再追加一条 APPLY_ORDER。
             return;
         }
         freezeAckPublisher.publishApplyOrder(opSeq, inputModule, inputLinkType.id(),
@@ -689,8 +721,8 @@ public class AccountOperationServiceImpl implements AccountOperationService, Acc
     /**
      * 产出前检查队列开关：关闭时不得分配 send* 链路序号 / 发出 2003 回执。
      *
-     * <p>只在非 discard 的正常路径调用；回放通过 {@code output.discard()} 直接执行状态机，
-     * 不经过队列，也不产出 Aeron。
+     * <p>只在 {@link BatchOutput#live()} 的正常路径调用；回放通过 {@code replay} /
+     * {@code discard} 分支直接执行状态机，不经过队列，也不产出 Aeron。
      */
     private void requireQueueEnabled(String queue) {
         if (!queueGate.isReady()) {

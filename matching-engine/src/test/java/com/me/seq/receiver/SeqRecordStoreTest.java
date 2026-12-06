@@ -18,6 +18,9 @@ import com.me.seq.protocol.WalRecordCodec;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -349,6 +352,53 @@ class SeqRecordStoreTest {
             assertNotNull(store.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 1));
         }
         assertTrue(Files.exists(dir.resolve("account/order-freeze-1-1000.log")));
+    }
+
+    @Test
+    void flushesOnFlusherThreadWhileAppending() throws Exception {
+        // 跨 3 个链路分段（1000 / 2000），覆盖「切段与 force 并发」这条新路径。
+        int total = 2_500;
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
+            // 用停止标志而不是 interrupt() 收尾：interrupt 落在 FileChannel.force()
+            // 上会按 NIO 语义关闭通道并抛 ClosedByInterruptException，与刷盘本身无关。
+            AtomicBoolean stop = new AtomicBoolean();
+            Thread flusher = new Thread(() -> {
+                while (!stop.get()) {
+                    try {
+                        store.forcePending();
+                    } catch (Throwable t) {
+                        failure.set(t);
+                        return;
+                    }
+                    LockSupport.parkNanos(200_000);
+                }
+            }, "test-wal-flusher");
+            flusher.start();
+            try {
+                for (int linkSeq = 1; linkSeq <= total; linkSeq++) {
+                    assertEquals(1, store.appendBatch(List.of(
+                            record(ModuleId.ORDER, LinkType.FREEZE, linkSeq))));
+                }
+            } finally {
+                stop.set(true);
+                LockSupport.unpark(flusher);
+                flusher.join(5000);
+            }
+            assertNull(failure.get(), () -> "flusher failed: " + failure.get());
+            store.forcePending();
+            assertEquals(total, store.maxLinkSeq(ModuleId.ORDER, LinkType.FREEZE.id()));
+            assertEquals(total, store.readRaw(ModuleId.ORDER, 0, 4 << 20, total)
+                    .records().size());
+            for (int linkSeq = 1; linkSeq <= total; linkSeq++) {
+                assertNotNull(store.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), linkSeq));
+            }
+        }
+        try (SeqRecordStore reopened = new SeqRecordStore(dir)) {
+            assertEquals(total, reopened.maxLinkSeq(ModuleId.ORDER, LinkType.FREEZE.id()));
+            assertEquals(total, reopened.readRaw(ModuleId.ORDER, 0, 4 << 20, total)
+                    .records().size());
+        }
     }
 
     private static long logSeqOf(SeqRecordStore store, ModuleId module, LinkType linkType,

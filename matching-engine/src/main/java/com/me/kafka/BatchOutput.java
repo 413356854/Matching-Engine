@@ -25,6 +25,9 @@ import org.slf4j.LoggerFactory;
  *       {@link ModuleCommitPipeline#enqueue}（内部 {@code queue.put}）。</li>
  *   <li>审计 / 投影 stage：{@link #direct(KafkaProducer)} 立即写入当前 runner 的幂等
  *       producer，由 runner {@code flush} 后诊断提交输入 offset。</li>
+ *   <li>WAL 回放：{@link #replay(String, ModuleCommitPipeline, long)} 收集 Kafka 输出
+ *       并交给 committer，由队列开关 + offset_seq 归档水位决定是否投递；Aeron 出站由
+ *       service 的回放分支抑制。</li>
  * </ul>
  *
  * <p>一个实例只在一个批次、一个线程内使用，不需要同步。publisher 的代码可以直接看到
@@ -50,6 +53,10 @@ public final class BatchOutput {
     private final ConsumerGroupMetadata groupMetadata;
     private final ModuleCommitPipeline pipeline;
     private final boolean discard;
+    /** 回放捕获模式：Kafka 输出照常入队，Aeron / 序号分配由 service 的 replay 分支抑制。 */
+    private final boolean replay;
+    /** 回放批次对应的操作序号；live / discard 模式为 0。 */
+    private final long opSeq;
     private boolean enqueued;
     private DurabilityGate durabilityGate;
 
@@ -58,13 +65,17 @@ public final class BatchOutput {
                         Map<TopicPartition, OffsetAndMetadata> offsets,
                         ConsumerGroupMetadata groupMetadata,
                         ModuleCommitPipeline pipeline,
-                        boolean discard) {
+                        boolean discard,
+                        boolean replay,
+                        long opSeq) {
         this.producer = producer;
         this.source = source;
         this.offsets = offsets;
         this.groupMetadata = groupMetadata;
         this.pipeline = pipeline;
         this.discard = discard;
+        this.replay = replay;
+        this.opSeq = opSeq;
     }
 
     /**
@@ -82,7 +93,7 @@ public final class BatchOutput {
                 Objects.requireNonNull(offsets, "offsets"),
                 Objects.requireNonNull(groupMetadata, "groupMetadata"),
                 Objects.requireNonNull(pipeline, "pipeline"),
-                false);
+                false, false, 0L);
     }
 
     /**
@@ -95,13 +106,35 @@ public final class BatchOutput {
                 Map.of(),
                 null,
                 Objects.requireNonNull(pipeline, "pipeline"),
-                false);
+                false, false, 0L);
+    }
+
+    /**
+     * 回放捕获模式：WAL 回放复用正常 service 状态机，但 Kafka 输出照常进入 committer。
+     *
+     * <p>与 {@link #discard(String)} 的区别只在输出：本模式会收集资金流水 / 撮合对 /
+     * 委托历史 / offset-seq 等 Kafka 记录并入队；Aeron 账单、冻结回执和链路序号分配
+     * 仍由 service 的 replay 分支抑制（见 {@link #replay()}）。
+     *
+     * <p>队列开关关闭期间，committer 按 {@code opSeq <= tb_offset_seq.op_seq}
+     * 过滤已经归档的输出；表里没有本模块记录时不过滤。回放批次必须携带本次输入的原始 opSeq。
+     */
+    public static BatchOutput replay(String source, ModuleCommitPipeline pipeline, long opSeq) {
+        if (opSeq <= 0) {
+            throw new IllegalArgumentException("replay opSeq must be positive: " + opSeq);
+        }
+        return new BatchOutput(null,
+                Objects.requireNonNull(source, "source"),
+                Map.of(),
+                null,
+                Objects.requireNonNull(pipeline, "pipeline"),
+                false, true, opSeq);
     }
 
     /** 直连模式：审计 stage 立即写入 runner 的事务 producer。 */
     public static BatchOutput direct(KafkaProducer<String, Object> producer) {
         return new BatchOutput(Objects.requireNonNull(producer, "producer"),
-                null, null, null, null, false);
+                null, null, null, null, false, false, 0L);
     }
 
     /**
@@ -112,7 +145,7 @@ public final class BatchOutput {
      */
     public static BatchOutput discard(String source) {
         return new BatchOutput(null, Objects.requireNonNull(source, "source"),
-                null, null, null, true);
+                null, null, null, true, false, 0L);
     }
 
     /**
@@ -144,7 +177,7 @@ public final class BatchOutput {
             throw new IllegalStateException("batch already enqueued: " + source);
         }
         SendPackage pkg = new SendPackage(source, records, offsets, groupMetadata,
-                durabilityGate);
+                durabilityGate, opSeq);
         try {
             pipeline.enqueue(pkg);
         } catch (InterruptedException e) {
@@ -199,6 +232,21 @@ public final class BatchOutput {
     /** 回放模式：输出全部丢弃，service 不应发送任何 Aeron / Kafka 出站。 */
     public boolean discard() {
         return discard;
+    }
+
+    /**
+     * 回放捕获模式：Kafka 输出照常入队，但 service 仍应抑制 Aeron / 回执 / 链路序号分配。
+     *
+     * <p>service 用 {@link #live()} 判定是否走正常在线出站；{@code discard} 与
+     * {@code replay} 都不算 live。两者区别在于本模式仍会收集 Kafka 记录。
+     */
+    public boolean replay() {
+        return replay;
+    }
+
+    /** 正常在线路径：允许发 Aeron、分配链路序号并发送全部 Kafka 输出。 */
+    public boolean live() {
+        return !discard && !replay;
     }
 
     /** 捕获模式下本批已经封装的记录；直连模式返回空列表。 */

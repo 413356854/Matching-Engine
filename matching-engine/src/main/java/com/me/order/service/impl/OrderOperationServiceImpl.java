@@ -455,7 +455,8 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
      */
     private void collectFreezeOffers(List<RecordFreezeBatch> batches, BatchOutput output,
                                      List<PendingOffer> offers) {
-        if (batches.isEmpty() || output.discard()) {
+        if (batches.isEmpty() || !output.live()) {
+            // 回放只重建状态：不分配 sendFreezeSeq、不发 2002。
             return;
         }
         // 不同 symbol 可并行处理，但 linkSeq 分配 + 2002 FIFO 入队必须全局串行，
@@ -488,8 +489,8 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     private void collectSettlementOffers(AeronFreezeResultBatch batch, long opSeq,
                                          List<TradeSettlementCommand> settlements,
                                          BatchOutput output) {
-        if (output.discard()) {
-            // 回放：不发送清算账单 / ack 输入 WAL。
+        if (!output.live()) {
+            // 回放：不发送清算账单 / ack 输入 WAL，只重建撮合与委托状态。
             return;
         }
         // handler 并行时 settle linkSeq 分配 + 2004 FIFO 入队必须全局串行；
@@ -658,8 +659,9 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
                     outputs.historyEvents());
             // 驱动本批的冻结回执 WAL 持久化确认交给 committer / 锁外清算 offer：
             // 业务线程只挂 gate，不在 symbol 批次锁内等待。
-            DurabilityGate gate = output.discard() ? null
-                    : durabilityGate(ModuleId.ACCOUNT, LinkType.FREEZE_ACK.id(), batch.linkSeq());
+            DurabilityGate gate = output.live()
+                    ? durabilityGate(ModuleId.ACCOUNT, LinkType.FREEZE_ACK.id(), batch.linkSeq())
+                    : null;
             collectSettlementOffers(batch, opSeq, outputs.settlementCommands(), output);
             if (gate != null) {
                 // 清算 Aeron 2004 只约束「先把 SETTLE WAL 发给序列号模块，再发账户」：
@@ -966,7 +968,8 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
                                      List<OrderOffsetSeq> offsets,
                                      List<RecordSettlement> settlements,
                                      BatchOutput output) {
-        if (output.discard() || settlements.isEmpty()) {
+        if (!output.live() || settlements.isEmpty()) {
+            // 回放只重建状态：不分配 sendSettleSeq、不发 2004 解冻账单。
             return;
         }
         settleSeqLock.lock();
@@ -1122,8 +1125,8 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     /**
      * 产出前检查队列开关：关闭时不得分配 sendFreezeSeq / sendSettleSeq / 发账单。
      *
-     * <p>只在非 discard 的正常路径调用；回放通过 {@code output.discard()} 直接执行状态机，
-     * 不经过队列，也不产出 Aeron。
+     * <p>只在 {@link BatchOutput#live()} 的正常路径调用；回放通过 {@code replay} /
+     * {@code discard} 分支直接执行状态机，不经过队列，也不产出 Aeron。
      */
     private void requireQueueEnabled(String queue) {
         if (!queueGate.isReady()) {

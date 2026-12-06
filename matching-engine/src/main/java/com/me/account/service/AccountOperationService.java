@@ -57,6 +57,17 @@ public interface AccountOperationService {
             AeronDepositCommandsBatch batch, BatchOutput output);
 
     /**
+     * WAL 回放派生回执：为「已应用、但崩溃前 FREEZE_ACK 记录未落盘」的冻结输入补写
+     * 一条回执 WAL 记录。
+     *
+     * <p>只 append 序列号模块（2007），不直接发 2003：队列同步随后从 WAL 读取该回执
+     * 并补发，保证订正后的 WAL 自洽。{@code result} 是回放路径串行执行返回的冻结结果，
+     * 与原始在线执行结果一致。
+     */
+    void persistDerivedFreezeAck(long opSeq, AeronFreezeCommandsBatch batch,
+                                 AccountOperationResult result);
+
+    /**
      * 最近一次分配到的全局序号。
      *
      * <p>备份快照可以用它标记「已执行的账户操作水位」；读取时不会阻塞正在执行的批次，
@@ -84,8 +95,9 @@ public interface AccountOperationService {
      *   <li>不得从 2002（freeze）/ 2004（settle）订阅取元素；</li>
      *   <li>不得分配 {@code sendFreezeAckSeq}（不产出 2003 冻结回执）。</li>
      * </ul>
-     * 回放期间 {@code execute*Commands} 的 discard 路径直接调用本服务恢复内存，不经过
-     * 队列开关；只有正常消费 / 产出路径受开关约束。
+     * 回放期间 {@code execute*Commands} 的 replay / discard 分支直接调用本服务恢复内存，
+     * 不经过队列开关；只有正常消费 / 产出路径受开关约束。replay 分支只收集 Kafka 输出，
+     * 由 committer 在入队时按本开关 + offset_seq 归档水位过滤。
      */
     boolean queueEnabled();
 

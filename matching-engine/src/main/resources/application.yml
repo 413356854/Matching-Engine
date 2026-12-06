@@ -172,6 +172,11 @@ app:
     # committer 不显式 flush、不等待 broker ack，由这里让客户端攒批。
     rest-producer-linger-ms: 50
     rest-producer-batch-size-bytes: 458752
+    # 模块 committer 专用 producer 缓冲区（REST 入口池仍用 Kafka 默认 32MiB）。
+    # 32MiB 只够约 1.3s 撮合输出；2026-12-06 分表压测中 broker / 磁盘抖动超过
+    # max-block-ms 后 BufferExhaustedException 丢掉一条 order.history 批次（1172 行）。
+    # 256MiB 可吸收约 10s 停顿；异步发送失败现在进入全局 fatal，不再静默丢数据。
+    commit-producer-buffer-memory-bytes: 268435456
     consumer:
       # offset 不自动提交，由 runner 诊断 commitSync
       enable-auto-commit: false

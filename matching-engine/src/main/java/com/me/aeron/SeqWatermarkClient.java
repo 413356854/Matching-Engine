@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import org.agrona.DirectBuffer;
 import org.agrona.concurrent.IdleStrategy;
 import org.agrona.concurrent.UnsafeBuffer;
@@ -50,6 +51,9 @@ public final class SeqWatermarkClient implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(SeqWatermarkClient.class);
 
     private static final long QUERY_TIMEOUT_MS = 2_000;
+    /** 等待 flusher 建立读索引；刷盘周期 500ms，轮询间隔取 100ms。 */
+    private static final long LINK_INDEX_TIMEOUT_MS = 60_000;
+    private static final long LINK_INDEX_RETRY_PARK_NANOS = 100_000_000L;
 
     private final AeronMediaDriver mediaDriver;
     private final AeronProperties properties;
@@ -82,6 +86,37 @@ public final class SeqWatermarkClient implements SmartLifecycle {
         }
         long durableLinkSeq = ServerMessages.wrap(response.body()).getLong();
         return durableLinkSeq;
+    }
+
+    /**
+     * 等待一条链路记录进入序列号模块的**读索引**（fsync 完成后由 flusher 建立）。
+     *
+     * <p>按 linkSeq 区间读取（{@code readLinkRange} / {@code readByOpSeq}）走的是
+     * 刷盘后建立的索引。恢复期需要「刚补写的记录立刻可被队列同步读到」时用本方法，
+     * 等待粒度由 flusher 的 500ms 周期决定。
+     */
+    public void awaitLinkIndexed(ModuleId module, LinkType linkType, long linkSeq) {
+        if (linkSeq <= 0) {
+            return;
+        }
+        long deadline = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(LINK_INDEX_TIMEOUT_MS);
+        while (true) {
+            if (lookup(module, linkType.id(), linkSeq) != null) {
+                return;
+            }
+            if (!running) {
+                throw new IllegalStateException("seq watermark client stopped while waiting "
+                        + "for indexed link: module=" + module + ", linkType=" + linkType
+                        + ", linkSeq=" + linkSeq);
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new IllegalStateException("seq module did not index link before timeout: "
+                        + "module=" + module + ", linkType=" + linkType
+                        + ", linkSeq=" + linkSeq);
+            }
+            LockSupport.parkNanos(LINK_INDEX_RETRY_PARK_NANOS);
+        }
     }
 
     /**

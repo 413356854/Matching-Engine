@@ -104,6 +104,7 @@ class KafkaConsumerRunnerFailurePolicyTest {
                 1000L,
                 2L,
                 32768,
+                268_435_456,
                 new KafkaClientProperties.Consumer(
                         false, "read_uncommitted", "earliest", false,
                         10, 10, 50, 1, 60_000, 45_000, Map.of()),

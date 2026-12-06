@@ -1,7 +1,11 @@
 package com.me.kafka;
 
+import com.me.account.mq.aeron.AccountQueueGate;
+import com.me.admin.service.OffsetSeqArchiveService;
+import com.me.admin.service.OffsetSeqWatermarkView;
 import com.me.aeron.SeqWatermarkClient;
 import com.me.metrics.QueueBacklogStats;
+import com.me.order.mq.aeron.OrderQueueGate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -34,11 +38,14 @@ public class CommitPipelineConfiguration {
             FatalState fatalState,
             DurabilityGateService durabilityGateService,
             QueueBacklogStats queues,
+            OrderQueueGate orderQueueGate,
+            OffsetSeqArchiveService offsetSeqArchive,
             @Value("${app.kafka.commit.queue-capacity:32}") int queueCapacity,
             @Value("${app.kafka.commit.max-packages-per-transaction:2}")
             int maxPackagesPerTransaction) {
         return new ModuleCommitPipeline("order-committer", clientFactory, fatalState,
-                queueCapacity, maxPackagesPerTransaction, durabilityGateService, queues);
+                queueCapacity, maxPackagesPerTransaction, durabilityGateService, queues,
+                orderQueueGate::isReady, () -> archivedOpSeq(offsetSeqArchive, "order"));
     }
 
     @Bean
@@ -47,10 +54,24 @@ public class CommitPipelineConfiguration {
             FatalState fatalState,
             DurabilityGateService durabilityGateService,
             QueueBacklogStats queues,
+            AccountQueueGate accountQueueGate,
+            OffsetSeqArchiveService offsetSeqArchive,
             @Value("${app.kafka.commit.queue-capacity:32}") int queueCapacity,
             @Value("${app.kafka.commit.max-packages-per-transaction:2}")
             int maxPackagesPerTransaction) {
         return new ModuleCommitPipeline("account-committer", clientFactory, fatalState,
-                queueCapacity, maxPackagesPerTransaction, durabilityGateService, queues);
+                queueCapacity, maxPackagesPerTransaction, durabilityGateService, queues,
+                accountQueueGate::isReady, () -> archivedOpSeq(offsetSeqArchive, "account"));
+    }
+
+    /**
+     * 读取 {@code tb_offset_seq} 中一个模块已归档的 {@code op_seq}。
+     *
+     * <p>没有记录（首次启动 / 尚未消费过 offset-seq）返回 0，表示不过滤任何回放输出。
+     * admin consumer 在回放之后的 phase 100 才启动，恢复期内该值稳定。
+     */
+    private static long archivedOpSeq(OffsetSeqArchiveService archive, String module) {
+        OffsetSeqWatermarkView watermark = archive.latest(module);
+        return watermark == null ? 0L : watermark.opSeq();
     }
 }

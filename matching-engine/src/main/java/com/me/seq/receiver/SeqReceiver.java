@@ -42,8 +42,9 @@ import org.slf4j.LoggerFactory;
  *       `WATERMARK_RESP`（durableLinkSeq）。</li>
  * </ul>
  *
- * <p>append 记录先写入页缓存，写完后立即推进 (module, linkType) 水位；刷盘每 500ms
- * 节流一次，只决定读取可见性与重启恢复窗口，不再阻塞水位查询。
+ * <p>append 记录先写入页缓存，写完后立即推进 (module, linkType) 水位；刷盘由独立的
+ * {@code seq-wal-flusher} 线程每 500ms 做一次，只决定读取可见性与重启恢复窗口，
+ * 既不再阻塞水位查询，也不再阻塞 append 与查询应答。
  *
  * <p>落盘按接收方目录组织：deposit / freeze / settle 归 account，
  * freeze-ack / settle-ack 归 order；每个目录按到达顺序分配 accountLogSeq /
@@ -60,7 +61,7 @@ public final class SeqReceiver implements AutoCloseable {
     private static final int APPEND_FRAGMENT_LIMIT = 64;
     private static final int QUERY_FRAGMENT_LIMIT = 8;
     /** 两次刷盘之间的最小间隔；只影响读取可见性，用于减少刷盘次数。 */
-    private static final long FORCE_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    private static final long FORCE_INTERVAL_MILLIS = 500;
     private static final int MAX_READ_RESPONSE_BYTES = 2 * 1024 * 1024;
     private static final int DEFAULT_READ_RECORDS = 1_000;
     private static final long QUERY_OFFER_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
@@ -74,6 +75,7 @@ public final class SeqReceiver implements AutoCloseable {
     private final Publication responsePublication;
     private final AtomicBoolean running = new AtomicBoolean();
     private final Thread pollThread;
+    private final Thread flushThread;
     private final List<WalRecord> pendingAppends = new ArrayList<>(APPEND_FRAGMENT_LIMIT);
     /** 无法零拷贝时的复用缓冲；只在 seq-receiver-poll 线程使用。 */
     private byte[] appendBuffer = new byte[0];
@@ -94,11 +96,14 @@ public final class SeqReceiver implements AutoCloseable {
         this.responsePublication = aeron.addPublication(channel, responseStreamId);
         this.pollThread = new Thread(this::pollLoop, "seq-receiver-poll");
         this.pollThread.setDaemon(true);
+        this.flushThread = new Thread(this::flushLoop, "seq-wal-flusher");
+        this.flushThread.setDaemon(true);
     }
 
     public void start() {
         if (running.compareAndSet(false, true)) {
             pollThread.start();
+            flushThread.start();
         }
     }
 
@@ -131,8 +136,6 @@ public final class SeqReceiver implements AutoCloseable {
         FragmentAssembler appendAssembler = new FragmentAssembler(this::onAppend);
         FragmentAssembler queryAssembler = new FragmentAssembler(this::onQuery);
         IdleStrategy idle = new SleepingIdleStrategy(TimeUnit.MICROSECONDS.toNanos(50));
-        long lastForceNanos = System.nanoTime();
-        boolean unflushed = false;
         while (running.get()) {
             int work = 0;
             try {
@@ -141,27 +144,42 @@ public final class SeqReceiver implements AutoCloseable {
                 work += accountAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
                 work += adminAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
                 if (!pendingAppends.isEmpty()) {
-                    int written = store.appendBatch(pendingAppends);
-                    work += written;
-                    unflushed |= written > 0;
+                    work += store.appendBatch(pendingAppends);
                     pendingAppends.clear();
                 }
-                // 刷盘节流：两次刷盘至少间隔 500ms；没有待刷盘记录时不动基准，
-                // 空闲后的第一条记录可以立即刷盘。
-                if (unflushed
-                        && System.nanoTime() - lastForceNanos >= FORCE_INTERVAL_NANOS) {
-                    int forced = store.forcePending();
-                    if (forced > 0) {
-                        work += forced;
-                        lastForceNanos = System.nanoTime();
-                        unflushed = false;
-                    }
-                }
+                // 刷盘已移到 seq-wal-flusher 线程：poll 线程只写页缓存，force 不再
+                // 阻塞 ingest 与 2005 查询应答。
                 work += querySubscription.poll(queryAssembler, QUERY_FRAGMENT_LIMIT);
             } catch (Throwable t) {
                 log.error("seq-receiver poll failed", t);
             }
             idle.idle(work);
+        }
+    }
+
+    /**
+     * 周期刷盘线程：只调用 {@link SeqRecordStore#forcePending()}，不改写任何其他状态。
+     *
+     * <p>失败只记日志：pending 会留在原地，下个周期重试（与改造前在 poll 线程里的
+     * 行为一致）。关闭时先停 poll 线程再停本线程，最后由 {@code store.close()} 做
+     * 最后一次 force。
+     */
+    private void flushLoop() {
+        while (running.get()) {
+            try {
+                Thread.sleep(FORCE_INTERVAL_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            if (!running.get()) {
+                break;
+            }
+            try {
+                store.forcePending();
+            } catch (Throwable t) {
+                log.error("seq-receiver WAL flush failed", t);
+            }
         }
     }
 
@@ -362,6 +380,13 @@ public final class SeqReceiver implements AutoCloseable {
         }
         if (pollThread.isAlive()) {
             pollThread.interrupt();
+        }
+        // 先停 ingest 再停刷盘：最后一批记录的持久化由 store.close() 里的 force 完成。
+        flushThread.interrupt();
+        try {
+            flushThread.join(5000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         orderAppendSubscription.close();
         accountAppendSubscription.close();

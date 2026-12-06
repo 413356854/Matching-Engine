@@ -22,6 +22,14 @@ public record KafkaClientProperties(
         long restSendTimeoutMs,
         @DefaultValue("2") long restProducerLingerMs,
         @DefaultValue("32768") int restProducerBatchSizeBytes,
+        /**
+         * 模块 committer 专用 producer 的 {@code buffer.memory}；REST 入口保持 Kafka 默认。
+         *
+         * <p>撮合输出按 448KiB 攒批，32MiB 默认缓冲只够约 1.3s；broker / 磁盘抖动超过
+         * max.block.ms 时 {@code send} 会抛 BufferExhaustedException。这里给 committer
+         * 更大的缓冲（256MiB ≈ 10s），把短暂停顿吸收在 producer 内部。
+         */
+        @DefaultValue("268435456") int commitProducerBufferMemoryBytes,
         Consumer consumer,
         Producer producer,
         Admin admin,

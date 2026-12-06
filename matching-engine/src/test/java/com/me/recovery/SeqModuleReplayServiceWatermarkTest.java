@@ -11,6 +11,7 @@ import com.me.aeron.AeronCodec;
 import com.me.aeron.SeqWatermarkClient;
 import com.me.kafka.KafkaClientFactory;
 import com.me.kafka.KafkaClientProperties;
+import com.me.kafka.ModuleCommitPipeline;
 import com.me.kafka.TopicIds;
 import com.me.order.service.OrderOperationService;
 import com.me.order.service.OrderSeqWatermarks;
@@ -62,6 +63,10 @@ class SeqModuleReplayServiceWatermarkTest {
     @Mock
     private SeqQueueService seqQueueService;
     @Mock
+    private ModuleCommitPipeline orderCommitPipeline;
+    @Mock
+    private ModuleCommitPipeline accountCommitPipeline;
+    @Mock
     private ReplayInputFetcher inputFetcher;
 
     private final OrderSeqWatermarks orderSeqWatermarks = new OrderSeqWatermarks();
@@ -85,7 +90,9 @@ class SeqModuleReplayServiceWatermarkTest {
                 kafkaProperties,
                 recoveryProperties,
                 new ReplayBaseline(),
-                seqQueueService);
+                seqQueueService,
+                orderCommitPipeline,
+                accountCommitPipeline);
     }
 
     @Test

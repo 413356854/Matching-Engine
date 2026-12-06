@@ -25,17 +25,21 @@ public final class SendPackage {
     private final Map<TopicPartition, OffsetAndMetadata> offsets;
     private final ConsumerGroupMetadata groupMetadata;
     private final DurabilityGate gate;
+    /** 本包输出对应的操作序号；0 表示未知（正常在线批次不按 opSeq 过滤）。 */
+    private final long opSeq;
 
     public SendPackage(String source,
                        List<ProducerRecord<String, Object>> records,
                        Map<TopicPartition, OffsetAndMetadata> offsets,
                        ConsumerGroupMetadata groupMetadata,
-                       DurabilityGate gate) {
+                       DurabilityGate gate,
+                       long opSeq) {
         this.source = source;
         this.records = List.copyOf(records);
         this.offsets = Map.copyOf(offsets);
         this.groupMetadata = groupMetadata;
         this.gate = gate;
+        this.opSeq = opSeq;
     }
 
     /** 产生该包的 runner 名称，仅用于日志。 */
@@ -58,5 +62,15 @@ public final class SendPackage {
     /** 本包的持久化 gate；没有 gate 时返回 null。committer 通过 DurabilityGateService 查询水位并比较。 */
     public DurabilityGate gate() {
         return gate;
+    }
+
+    /**
+     * 本包输出所属的操作序号。
+     *
+     * <p>回放路径一个输入批次只对应一个 opSeq，因此用它做「快照已覆盖输出」过滤；
+     * 正常在线路径一个包可能合并多条输入，opSeq 固定为 0，不参与过滤。
+     */
+    public long opSeq() {
+        return opSeq;
     }
 }

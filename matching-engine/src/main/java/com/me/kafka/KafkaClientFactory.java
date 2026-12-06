@@ -21,6 +21,7 @@ import static org.apache.kafka.clients.consumer.ConsumerConfig.MAX_POLL_RECORDS_
 import static org.apache.kafka.clients.consumer.ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.ACKS_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.BATCH_SIZE_CONFIG;
+import static org.apache.kafka.clients.producer.ProducerConfig.BUFFER_MEMORY_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG;
 import static org.apache.kafka.clients.producer.ProducerConfig.LINGER_MS_CONFIG;
@@ -57,9 +58,17 @@ public class KafkaClientFactory {
      */
     public KafkaProducer<String, Object> createIdempotentProducer(
             String role, int index, long lingerMs, int batchSizeBytes) {
+        return createIdempotentProducer(role, index, lingerMs, batchSizeBytes, -1L);
+    }
+
+    private KafkaProducer<String, Object> createIdempotentProducer(
+            String role, int index, long lingerMs, int batchSizeBytes, long bufferMemoryBytes) {
         Properties props = producerProperties(role, index);
         props.put(LINGER_MS_CONFIG, lingerMs);
         props.put(BATCH_SIZE_CONFIG, batchSizeBytes);
+        if (bufferMemoryBytes > 0L) {
+            props.put(BUFFER_MEMORY_CONFIG, bufferMemoryBytes);
+        }
         return new KafkaProducer<>(props,
                 new StringSerializer(), new KafkaForySerializer(KafkaFory.newFory()));
     }
@@ -74,6 +83,19 @@ public class KafkaClientFactory {
     public KafkaProducer<String, Object> createOrderIngressProducer(String role, int index) {
         return createIdempotentProducer(role, index,
                 properties.restProducerLingerMs(), properties.restProducerBatchSizeBytes());
+    }
+
+    /**
+     * 模块 committer 专用 producer：linger / batch.size 与下单入口一致，但使用
+     * {@code app.kafka.commit-producer-buffer-memory-bytes} 覆盖 {@code buffer.memory}。
+     *
+     * <p>撮合输出是持续高速流；32MiB 默认缓冲在 broker 停顿超过约 1s 时就会耗尽。
+     * 独立缓冲避免为了 REST 入口的小请求把 32 个池化 producer 也放大。
+     */
+    public KafkaProducer<String, Object> createCommitProducer(String role, int index) {
+        return createIdempotentProducer(role, index,
+                properties.restProducerLingerMs(), properties.restProducerBatchSizeBytes(),
+                properties.commitProducerBufferMemoryBytes());
     }
 
     private Properties producerProperties(String role, int index) {

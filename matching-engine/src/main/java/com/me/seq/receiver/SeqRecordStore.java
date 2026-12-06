@@ -15,7 +15,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -59,6 +58,11 @@ import org.slf4j.LoggerFactory;
  * (module, linkType) 链路水位；索引与读取可见性在 {@link #forcePending()} 刷盘成功后
  * 才建立。水位查询不再等待 fsync，刷盘只用于读取可见性与重启恢复。
  *
+ * <p>线程模型：{@link #appendBatch} 与查询在 seq-receiver-poll 线程，
+ * {@link #forcePending()} 在 seq-wal-flusher 线程。append 与 force 之间只有「切段 /
+ * 关闭」互斥（每个日志一把 IO 锁），索引结构由 {@code indexLock} 串行化；因此
+ * force 不再阻塞 ingest 与水位查询。
+ *
  * <p>每条记录是「4 字节大端长度 + {@link WalRecordCodec} 字节」。
  *
  * <p>旧版根目录日志（{@code account-*-*.log} / {@code order-*-*.log} / {@code <module>.log}）
@@ -92,6 +96,16 @@ public final class SeqRecordStore implements AutoCloseable {
     private final ConcurrentHashMap<LinkKey, AtomicLong> maxLinkSeq = new ConcurrentHashMap<>();
     private final RecipientLog accountLog;
     private final RecipientLog orderLog;
+    /**
+     * 串行化刷盘：{@link #forcePending()} 由独立的 flusher 线程调用，测试 / 压测工具
+     * 也可能直接调用，两批 pending 不能交错提交。
+     */
+    private final Object forceLock = new Object();
+    /**
+     * 保护 {@link #moduleRecords} / {@link #moduleOpSeq}：索引由 flusher 线程在刷盘成功后
+     * 建立，query 线程在读取时遍历，两者不能并发。读路径只在持有该锁时访问这两个结构。
+     */
+    private final Object indexLock = new Object();
 
     public SeqRecordStore(Path dir) throws IOException {
         Files.createDirectories(dir);
@@ -139,8 +153,8 @@ public final class SeqRecordStore implements AutoCloseable {
     }
 
     /**
-     * 追加一批记录：按接收方目录分配 logSeq、按链路分组写入页缓存，写完后立即推进
-     * 链路水位；不刷盘。没有接收方的记录直接跳过。
+     * 追加一批记录：按接收方目录分配 logSeq，再严格按 logSeq 顺序逐条写入页缓存
+     * （跨链路文件交错），写完后立即推进链路水位；不刷盘。没有接收方的记录直接跳过。
      *
      * <p>调用方仍需在满足刷盘间隔后调用 {@link #forcePending()}；刷盘成功前这些记录
      * 不出现在读取 / 查找结果里。
@@ -195,20 +209,29 @@ public final class SeqRecordStore implements AutoCloseable {
         if (routed.isEmpty() && inputs.isEmpty()) {
             return 0;
         }
-        Map<LinkLog, List<Routed>> byLog = new LinkedHashMap<>();
-        for (Routed item : routed) {
-            byLog.computeIfAbsent(item.linkLog(), ignored -> new ArrayList<>()).add(item);
-        }
-        Map<InputLog, List<RoutedInput>> byInput = new LinkedHashMap<>();
-        for (RoutedInput item : inputs) {
-            byInput.computeIfAbsent(item.inputLog(), ignored -> new ArrayList<>()).add(item);
-        }
+        // 严格按 logSeq 顺序跨链路落盘。不能先按链路分组再整组写：同一 poll 批次里
+        // 若 FREEZE_ACK 组排在 ACCOUNT_APPLIED 组之前，进程在两组之间被杀就会留下
+        // 「较大 logSeq 已落盘、较小 logSeq 缺失」的跨文件非前缀尾，WAL 回放按
+        // opSeq 连续校验时直接失败。按 logSeq 逐条写保证崩溃后磁盘上只可能是前缀，
+        // 剩余 torn tail 由启动扫描按文件尾部截断。
+        routed.sort(Comparator.comparingLong(Routed::logSeq));
+        inputs.sort(Comparator.comparingLong(RoutedInput::logSeq));
         List<RecordMeta> written = new ArrayList<>(routed.size() + inputs.size());
-        for (Map.Entry<LinkLog, List<Routed>> entry : byLog.entrySet()) {
-            written.addAll(entry.getKey().append(entry.getValue()));
-        }
-        for (Map.Entry<InputLog, List<RoutedInput>> entry : byInput.entrySet()) {
-            written.addAll(entry.getKey().append(entry.getValue()));
+        int routedIndex = 0;
+        int inputIndex = 0;
+        while (routedIndex < routed.size() || inputIndex < inputs.size()) {
+            if (inputIndex >= inputs.size()
+                    || (routedIndex < routed.size()
+                            && routed.get(routedIndex).logSeq()
+                                    < inputs.get(inputIndex).logSeq())) {
+                written.add(routed.get(routedIndex).linkLog()
+                        .append(routed.get(routedIndex)));
+                routedIndex++;
+            } else {
+                written.add(inputs.get(inputIndex).inputLog()
+                        .append(inputs.get(inputIndex)));
+                inputIndex++;
+            }
         }
         for (RecordMeta meta : written) {
             updateLinkWatermark(meta.linkType(), meta.linkSeq());
@@ -227,24 +250,32 @@ public final class SeqRecordStore implements AutoCloseable {
     /**
      * 把所有已写入页缓存、尚未刷盘的记录刷入磁盘，刷盘成功后才建立索引。
      *
+     * <p>本方法由 {@code seq-wal-flusher} 线程周期调用（不在 {@code seq-receiver-poll}
+     * 线程上）：{@code force} 期间 poll 线程可以继续 append 与应答查询，只有切段
+     * （{@code LinkLog#writable}）会短暂等待本方法持有的 IO 锁。
+     *
      * @return 本次提交（已 durable）的记录数
      */
     public int forcePending() throws IOException {
-        List<RecordMeta> batch = new ArrayList<>();
-        for (LinkLog link : allLinks) {
-            batch.addAll(link.forcePending());
+        synchronized (forceLock) {
+            List<RecordMeta> batch = new ArrayList<>();
+            for (LinkLog link : allLinks) {
+                batch.addAll(link.forcePending());
+            }
+            for (InputLog inputLog : inputLogs.values()) {
+                batch.addAll(inputLog.forcePending());
+            }
+            if (batch.isEmpty()) {
+                return 0;
+            }
+            batch.sort(Comparator.comparingLong(RecordMeta::logSeq));
+            synchronized (indexLock) {
+                for (RecordMeta meta : batch) {
+                    index(meta);
+                }
+            }
+            return batch.size();
         }
-        for (InputLog inputLog : inputLogs.values()) {
-            batch.addAll(inputLog.forcePending());
-        }
-        if (batch.isEmpty()) {
-            return 0;
-        }
-        batch.sort(Comparator.comparingLong(RecordMeta::logSeq));
-        for (RecordMeta meta : batch) {
-            index(meta);
-        }
-        return batch.size();
     }
 
     /** 已写入页缓存的最大链路序号；没有记录时返回 0。 */
@@ -271,11 +302,13 @@ public final class SeqRecordStore implements AutoCloseable {
      * 拆到两次响应里，否则客户端会把同 opSeq 的后半组跳过。
      */
     public ReadResult readRaw(ModuleId module, long fromOpSeq, int maxBytes, int maxRecords) {
-        TreeMap<Long, List<RecordMeta>> byOpSeq = moduleOpSeq.get(module);
-        if (byOpSeq == null || maxBytes <= 0 || maxRecords <= 0) {
-            return new ReadResult(List.of(), false);
+        synchronized (indexLock) {
+            TreeMap<Long, List<RecordMeta>> byOpSeq = moduleOpSeq.get(module);
+            if (byOpSeq == null || maxBytes <= 0 || maxRecords <= 0) {
+                return new ReadResult(List.of(), false);
+            }
+            return readFromOpSeq(byOpSeq, fromOpSeq, maxBytes, maxRecords);
         }
-        return readFromOpSeq(byOpSeq, fromOpSeq, maxBytes, maxRecords);
     }
 
     /**
@@ -344,12 +377,14 @@ public final class SeqRecordStore implements AutoCloseable {
      */
     public ReadResult readRawByLogSeq(ModuleId module, long fromLogSeq, int maxBytes,
                                       int maxRecords) {
-        List<RecordMeta> records = moduleRecords.get(module);
-        if (records == null || maxBytes <= 0 || maxRecords <= 0) {
-            return new ReadResult(List.of(), false);
+        synchronized (indexLock) {
+            List<RecordMeta> records = moduleRecords.get(module);
+            if (records == null || maxBytes <= 0 || maxRecords <= 0) {
+                return new ReadResult(List.of(), false);
+            }
+            return readFrom(records, firstLogSeqAtOrAfter(records, fromLogSeq), maxBytes,
+                    maxRecords);
         }
-        return readFrom(records, firstLogSeqAtOrAfter(records, fromLogSeq), maxBytes,
-                maxRecords);
     }
 
     /** 二分查找第一条 logSeq >= fromLogSeq 的记录下标；moduleRecords 按 logSeq 升序。 */
@@ -558,6 +593,11 @@ public final class SeqRecordStore implements AutoCloseable {
         private final String filePrefix;
         /** 串行化 forcePending，避免两次刷盘重复提交同一批 pending。 */
         private final Object forceLock = new Object();
+        /**
+         * 串行化 {@code force} 与切段 / 关闭。append 的普通写路径不持该锁，所以 flusher
+         * 刷盘期间 append 可以继续写页缓存；只有切段会等当前 force 结束。
+         */
+        private final Object ioLock = new Object();
         private final List<RecordMeta> pending = new ArrayList<>();
         /** linkSeq → 记录元数据；按 linkSeq 有序，用于闭区间读取。 */
         private final TreeMap<Long, RecordMeta> byLinkSeq = new TreeMap<>();
@@ -584,55 +624,51 @@ public final class SeqRecordStore implements AutoCloseable {
             return type;
         }
 
-        private synchronized List<RecordMeta> append(List<Routed> entries) throws IOException {
-            // 先校验长度：任一记录非法时在写盘前失败，避免日志出现半批 / torn 写。
-            int[] encodedLengths = new int[entries.size()];
-            for (int index = 0; index < entries.size(); index++) {
-                encodedLengths[index] = WalRecordCodec.encodedLength(entries.get(index).record());
+        /**
+         * 追加一条记录。调用方（{@link SeqRecordStore#appendBatch}）已按 logSeq 顺序
+         * 逐条调用，因此跨链路文件写盘顺序与 logSeq 一致，崩溃后磁盘上只出现前缀。
+         */
+        private synchronized RecordMeta append(Routed item) throws IOException {
+            WalRecord record = item.record();
+            int encodedLength = WalRecordCodec.encodedLength(record);
+            int totalLength = LENGTH_PREFIX_BYTES + encodedLength;
+            // 复用编码缓冲：写盘是同步 FileChannel.write，返回后即可复用。
+            if (encodeBuffer.length < totalLength) {
+                int capacity = Math.max(totalLength,
+                        Math.max(64 * 1024, encodeBuffer.length * 2));
+                encodeBuffer = new byte[capacity];
+                writeBuffer = ByteBuffer.wrap(encodeBuffer);
             }
-            List<RecordMeta> added = new ArrayList<>(entries.size());
-            for (int index = 0; index < entries.size(); index++) {
-                Routed item = entries.get(index);
-                WalRecord record = item.record();
-                int encodedLength = encodedLengths[index];
-                int totalLength = LENGTH_PREFIX_BYTES + encodedLength;
-                // 复用编码缓冲：写盘是同步 FileChannel.write，返回后即可复用。
-                if (encodeBuffer.length < totalLength) {
-                    int capacity = Math.max(totalLength,
-                            Math.max(64 * 1024, encodeBuffer.length * 2));
-                    encodeBuffer = new byte[capacity];
-                    writeBuffer = ByteBuffer.wrap(encodeBuffer);
-                }
-                encodeBuffer[0] = (byte) (encodedLength >>> 24);
-                encodeBuffer[1] = (byte) (encodedLength >>> 16);
-                encodeBuffer[2] = (byte) (encodedLength >>> 8);
-                encodeBuffer[3] = (byte) encodedLength;
-                WalRecordCodec.encode(record, item.logSeq(), encodeBuffer, LENGTH_PREFIX_BYTES);
+            encodeBuffer[0] = (byte) (encodedLength >>> 24);
+            encodeBuffer[1] = (byte) (encodedLength >>> 16);
+            encodeBuffer[2] = (byte) (encodedLength >>> 8);
+            encodeBuffer[3] = (byte) encodedLength;
+            WalRecordCodec.encode(record, item.logSeq(), encodeBuffer, LENGTH_PREFIX_BYTES);
 
-                long segmentStart = segmentStart(record.linkSeq());
-                FileChannel channel = writable(segmentStart);
-                long position = writeSegmentSize;
-                long payloadOffset = position + LENGTH_PREFIX_BYTES;
-                // 一次写入「4 字节长度前缀 + 记录」；writeBuffer 复用，避免逐条 wrap。
-                writeBuffer.clear();
-                writeBuffer.limit(totalLength);
-                writeFully(writeBuffer, channel, position);
-                position += totalLength;
-                writeSegmentSize = position;
-                added.add(new RecordMeta(type.sender(), type, record.opSeq(),
-                        record.linkSeq(), item.logSeq(), segmentStart, payloadOffset,
-                        encodedLength));
-            }
-            pending.addAll(added);
-            return added;
+            long segmentStart = segmentStart(record.linkSeq());
+            FileChannel channel = writable(segmentStart);
+            long position = writeSegmentSize;
+            long payloadOffset = position + LENGTH_PREFIX_BYTES;
+            // 一次写入「4 字节长度前缀 + 记录」；writeBuffer 复用，避免逐条 wrap。
+            writeBuffer.clear();
+            writeBuffer.limit(totalLength);
+            writeFully(writeBuffer, channel, position);
+            position += totalLength;
+            writeSegmentSize = position;
+            RecordMeta meta = new RecordMeta(type.sender(), type, record.opSeq(),
+                    record.linkSeq(), item.logSeq(), segmentStart, payloadOffset,
+                    encodedLength);
+            pending.add(meta);
+            return meta;
         }
 
         /**
          * 刷盘本链路已写入页缓存的记录。
          *
          * <p>切段时旧段已 force 并关闭，所以这里只需刷当前段，就能覆盖所有待提交
-         * 记录。force 持有 append 锁：本类所有调用都在 seq-receiver poll 线程上，
-         * 不存在需要并行的写线程。
+         * 记录。{@code force} 不持 {@code this}（append 的监视器），只持 {@link #ioLock}：
+         * 本方法在 flusher 线程上跑，刷盘期间 append 可以继续写页缓存，只有切段
+         * （{@link #writable}）会短暂等待。
          */
         private List<RecordMeta> forcePending() throws IOException {
             synchronized (forceLock) {
@@ -645,7 +681,7 @@ public final class SeqRecordStore implements AutoCloseable {
                     pending.clear();
                 }
                 try {
-                    synchronized (this) {
+                    synchronized (ioLock) {
                         if (writeChannel != null) {
                             writeChannel.force(false);
                         }
@@ -808,18 +844,23 @@ public final class SeqRecordStore implements AutoCloseable {
             if (writeChannel != null && writeSegmentStart == segmentStart) {
                 return writeChannel;
             }
-            if (writeChannel != null) {
-                // forcePending() 只刷当前段；旧段必须在关闭前 force，否则其记录
-                // 会以未落盘状态完成 future。
-                writeChannel.force(false);
-                writeChannel.close();
-                writeChannel = null;
+            synchronized (ioLock) {
+                if (writeChannel != null && writeSegmentStart == segmentStart) {
+                    return writeChannel;
+                }
+                if (writeChannel != null) {
+                    // forcePending() 只刷当前段；旧段必须在关闭前 force，否则其记录
+                    // 会以未落盘状态完成 future。
+                    writeChannel.force(false);
+                    writeChannel.close();
+                    writeChannel = null;
+                }
+                writeChannel = FileChannel.open(segmentPath(segmentStart),
+                        StandardOpenOption.CREATE, StandardOpenOption.READ,
+                        StandardOpenOption.WRITE);
+                writeSegmentStart = segmentStart;
+                writeSegmentSize = writeChannel.size();
             }
-            writeChannel = FileChannel.open(segmentPath(segmentStart),
-                    StandardOpenOption.CREATE, StandardOpenOption.READ,
-                    StandardOpenOption.WRITE);
-            writeSegmentStart = segmentStart;
-            writeSegmentSize = writeChannel.size();
             return writeChannel;
         }
 
@@ -845,18 +886,20 @@ public final class SeqRecordStore implements AutoCloseable {
         }
 
         private void close() {
-            if (writeChannel != null) {
-                try {
-                    writeChannel.force(true);
-                } catch (IOException ignored) {
-                    // 关闭阶段尽力刷盘；失败由外部重启/恢复扫描处理。
+            synchronized (ioLock) {
+                if (writeChannel != null) {
+                    try {
+                        writeChannel.force(true);
+                    } catch (IOException ignored) {
+                        // 关闭阶段尽力刷盘；失败由外部重启/恢复扫描处理。
+                    }
+                    try {
+                        writeChannel.close();
+                    } catch (IOException ignored) {
+                        // 同上。
+                    }
+                    writeChannel = null;
                 }
-                try {
-                    writeChannel.close();
-                } catch (IOException ignored) {
-                    // 同上。
-                }
-                writeChannel = null;
             }
             for (FileChannel channel : readChannels.values()) {
                 try {
@@ -921,6 +964,8 @@ public final class SeqRecordStore implements AutoCloseable {
         private final Path dir;
         private final ModuleId module;
         private final String filePrefix;
+        /** 串行化 {@code force} 与切段 / 关闭；append 的普通写路径不持该锁。 */
+        private final Object ioLock = new Object();
         private final List<RecordMeta> pending = new ArrayList<>();
         private final Map<Long, FileChannel> readChannels = new HashMap<>();
         private FileChannel writeChannel;
@@ -935,59 +980,57 @@ public final class SeqRecordStore implements AutoCloseable {
             this.filePrefix = module.name().toLowerCase(Locale.ROOT) + "-input-";
         }
 
-        private synchronized List<RecordMeta> append(List<RoutedInput> entries)
-                throws IOException {
-            int[] encodedLengths = new int[entries.size()];
-            for (int index = 0; index < entries.size(); index++) {
-                encodedLengths[index] =
-                        WalRecordCodec.encodedLength(entries.get(index).record());
+        /** 追加一条无出站链路的输入记录；调用顺序同样由 logSeq 统一决定。 */
+        private synchronized RecordMeta append(RoutedInput item) throws IOException {
+            WalRecord record = item.record();
+            int encodedLength = WalRecordCodec.encodedLength(record);
+            int totalLength = LENGTH_PREFIX_BYTES + encodedLength;
+            if (encodeBuffer.length < totalLength) {
+                int capacity = Math.max(totalLength,
+                        Math.max(64 * 1024, encodeBuffer.length * 2));
+                encodeBuffer = new byte[capacity];
+                writeBuffer = ByteBuffer.wrap(encodeBuffer);
             }
-            List<RecordMeta> added = new ArrayList<>(entries.size());
-            for (int index = 0; index < entries.size(); index++) {
-                RoutedInput item = entries.get(index);
-                WalRecord record = item.record();
-                int encodedLength = encodedLengths[index];
-                int totalLength = LENGTH_PREFIX_BYTES + encodedLength;
-                if (encodeBuffer.length < totalLength) {
-                    int capacity = Math.max(totalLength,
-                            Math.max(64 * 1024, encodeBuffer.length * 2));
-                    encodeBuffer = new byte[capacity];
-                    writeBuffer = ByteBuffer.wrap(encodeBuffer);
-                }
-                encodeBuffer[0] = (byte) (encodedLength >>> 24);
-                encodeBuffer[1] = (byte) (encodedLength >>> 16);
-                encodeBuffer[2] = (byte) (encodedLength >>> 8);
-                encodeBuffer[3] = (byte) encodedLength;
-                WalRecordCodec.encode(record, item.logSeq(), encodeBuffer,
-                        LENGTH_PREFIX_BYTES);
+            encodeBuffer[0] = (byte) (encodedLength >>> 24);
+            encodeBuffer[1] = (byte) (encodedLength >>> 16);
+            encodeBuffer[2] = (byte) (encodedLength >>> 8);
+            encodeBuffer[3] = (byte) encodedLength;
+            WalRecordCodec.encode(record, item.logSeq(), encodeBuffer,
+                    LENGTH_PREFIX_BYTES);
 
-                long segmentStart = segmentStart(record.opSeq());
-                FileChannel channel = writable(segmentStart);
-                long position = writeSegmentSize;
-                long payloadOffset = position + LENGTH_PREFIX_BYTES;
-                writeBuffer.clear();
-                writeBuffer.limit(totalLength);
-                writeFully(writeBuffer, channel, position);
-                writeSegmentSize = position + totalLength;
-                added.add(new RecordMeta(module, null, record.opSeq(), 0L, item.logSeq(),
-                        segmentStart, payloadOffset, encodedLength));
-            }
-            pending.addAll(added);
-            return added;
+            long segmentStart = segmentStart(record.opSeq());
+            FileChannel channel = writable(segmentStart);
+            long position = writeSegmentSize;
+            long payloadOffset = position + LENGTH_PREFIX_BYTES;
+            writeBuffer.clear();
+            writeBuffer.limit(totalLength);
+            writeFully(writeBuffer, channel, position);
+            writeSegmentSize = position + totalLength;
+            RecordMeta meta = new RecordMeta(module, null, record.opSeq(), 0L, item.logSeq(),
+                    segmentStart, payloadOffset, encodedLength);
+            pending.add(meta);
+            return meta;
         }
 
-        private synchronized List<RecordMeta> forcePending() throws IOException {
-            if (pending.isEmpty()) {
-                return List.of();
+        private List<RecordMeta> forcePending() throws IOException {
+            List<RecordMeta> batch;
+            synchronized (this) {
+                if (pending.isEmpty()) {
+                    return List.of();
+                }
+                batch = new ArrayList<>(pending);
+                pending.clear();
             }
-            List<RecordMeta> batch = new ArrayList<>(pending);
-            pending.clear();
             try {
-                if (writeChannel != null) {
-                    writeChannel.force(false);
+                synchronized (ioLock) {
+                    if (writeChannel != null) {
+                        writeChannel.force(false);
+                    }
                 }
             } catch (IOException e) {
-                pending.addAll(0, batch);
+                synchronized (this) {
+                    pending.addAll(0, batch);
+                }
                 throw e;
             }
             return batch;
@@ -1091,16 +1134,21 @@ public final class SeqRecordStore implements AutoCloseable {
             if (writeChannel != null && writeSegmentStart == segmentStart) {
                 return writeChannel;
             }
-            if (writeChannel != null) {
-                writeChannel.force(false);
-                writeChannel.close();
-                writeChannel = null;
+            synchronized (ioLock) {
+                if (writeChannel != null && writeSegmentStart == segmentStart) {
+                    return writeChannel;
+                }
+                if (writeChannel != null) {
+                    writeChannel.force(false);
+                    writeChannel.close();
+                    writeChannel = null;
+                }
+                writeChannel = FileChannel.open(segmentPath(segmentStart),
+                        StandardOpenOption.CREATE, StandardOpenOption.READ,
+                        StandardOpenOption.WRITE);
+                writeSegmentStart = segmentStart;
+                writeSegmentSize = writeChannel.size();
             }
-            writeChannel = FileChannel.open(segmentPath(segmentStart),
-                    StandardOpenOption.CREATE, StandardOpenOption.READ,
-                    StandardOpenOption.WRITE);
-            writeSegmentStart = segmentStart;
-            writeSegmentSize = writeChannel.size();
             return writeChannel;
         }
 
@@ -1126,18 +1174,20 @@ public final class SeqRecordStore implements AutoCloseable {
         }
 
         private void close() {
-            if (writeChannel != null) {
-                try {
-                    writeChannel.force(true);
-                } catch (IOException ignored) {
-                    // 关闭阶段尽力刷盘；失败由重启扫描处理。
+            synchronized (ioLock) {
+                if (writeChannel != null) {
+                    try {
+                        writeChannel.force(true);
+                    } catch (IOException ignored) {
+                        // 关闭阶段尽力刷盘；失败由重启扫描处理。
+                    }
+                    try {
+                        writeChannel.close();
+                    } catch (IOException ignored) {
+                        // 同上。
+                    }
+                    writeChannel = null;
                 }
-                try {
-                    writeChannel.close();
-                } catch (IOException ignored) {
-                    // 同上。
-                }
-                writeChannel = null;
             }
             for (FileChannel channel : readChannels.values()) {
                 try {
