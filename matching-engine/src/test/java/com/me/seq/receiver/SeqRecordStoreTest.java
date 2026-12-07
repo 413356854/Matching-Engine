@@ -12,11 +12,13 @@ import com.me.seq.protocol.KafkaInputRef;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.PeerInputRef;
+import com.me.seq.protocol.RawWalRecord;
 import com.me.seq.protocol.RecordType;
 import com.me.seq.protocol.WalRecord;
 import com.me.seq.protocol.WalRecordCodec;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -398,6 +400,51 @@ class SeqRecordStoreTest {
             assertEquals(total, reopened.maxLinkSeq(ModuleId.ORDER, LinkType.FREEZE.id()));
             assertEquals(total, reopened.readRaw(ModuleId.ORDER, 0, 4 << 20, total)
                     .records().size());
+        }
+    }
+
+    @Test
+    void appendsReceivedRawFrameWithoutReencoding() throws Exception {
+        WalRecord record = record(ModuleId.ORDER, LinkType.FREEZE, 7);
+        RawWalRecord raw = RawWalRecord.of(record);
+
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
+            assertEquals(1, store.appendRawBatch(List.of(raw)));
+            // assignLogSeq 在原 frame 上 patch logSeq + CRC。
+            assertEquals(1, raw.logSeq());
+            assertEquals(1, store.forcePending());
+
+            byte[] found = store.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 7);
+            assertNotNull(found);
+            WalRecord decoded = WalRecordCodec.decode(found);
+            assertEquals(7, decoded.linkSeq());
+            assertEquals(record.opSeq(), decoded.opSeq());
+            assertEquals(record.recordType(), decoded.recordType());
+            assertEquals(record.inputRef(), decoded.inputRef());
+            assertEquals(record.outputs(), decoded.outputs());
+            assertEquals(1, decoded.logSeq());
+        }
+    }
+
+    @Test
+    void rollsSegmentAndLetsFlusherCloseRetiredChannel() throws Exception {
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
+            List<RawWalRecord> raw = new ArrayList<>();
+            for (int linkSeq = 1; linkSeq <= 1_001; linkSeq++) {
+                raw.add(RawWalRecord.of(record(ModuleId.ORDER, LinkType.FREEZE, linkSeq)));
+            }
+            // 1000 条写满第一段，第 1001 条切到第二段；切段本身不 force/close。
+            assertEquals(1_001, store.appendRawBatch(raw));
+            assertEquals(1_001, store.forcePending());
+            assertTrue(Files.exists(dir.resolve("account/order-freeze-1-1000.log")));
+            assertTrue(Files.exists(dir.resolve("account/order-freeze-1001-2000.log")));
+            assertNotNull(store.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 1));
+            assertNotNull(store.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 1_001));
+        }
+        try (SeqRecordStore reopened = new SeqRecordStore(dir)) {
+            assertEquals(1_001, reopened.maxLinkSeq(ModuleId.ORDER, LinkType.FREEZE.id()));
+            assertNotNull(reopened.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 1));
+            assertNotNull(reopened.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 1_001));
         }
     }
 

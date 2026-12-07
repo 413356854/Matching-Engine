@@ -139,7 +139,7 @@ app:
     apply:
       enabled: "${ACCOUNT_APPLY_PARALLEL:true}"
       # 每个 slot ring 的槽位数；也是同时在途批次数上限（2 的幂）。
-      # 256 用于吸收 settle 突发、避免 poller 在 ring.next() 上被慢 slot 反压；
+      # 256 是 2026-12-07 已验证的 80k 稳定点；90k+512 未能提高吞吐，已回退。
       # 每个在途批次会持有已解码的批次对象，调大时同步关注堆占用。
       ring-size: 256
       in-flight-limit: 256

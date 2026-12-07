@@ -5,7 +5,7 @@ import com.me.seq.protocol.ControlMessageCodec;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.MsgType;
-import com.me.seq.protocol.WalRecord;
+import com.me.seq.protocol.RawWalRecord;
 import com.me.seq.protocol.WalRecordCodec;
 import com.me.seq.server.ServerMessages;
 import io.aeron.FragmentAssembler;
@@ -76,9 +76,7 @@ public final class SeqReceiver implements AutoCloseable {
     private final AtomicBoolean running = new AtomicBoolean();
     private final Thread pollThread;
     private final Thread flushThread;
-    private final List<WalRecord> pendingAppends = new ArrayList<>(APPEND_FRAGMENT_LIMIT);
-    /** 无法零拷贝时的复用缓冲；只在 seq-receiver-poll 线程使用。 */
-    private byte[] appendBuffer = new byte[0];
+    private final List<RawWalRecord> pendingAppends = new ArrayList<>(APPEND_FRAGMENT_LIMIT);
 
     public SeqReceiver(io.aeron.Aeron aeron,
                        Path walDir,
@@ -144,7 +142,7 @@ public final class SeqReceiver implements AutoCloseable {
                 work += accountAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
                 work += adminAppendSubscription.poll(appendAssembler, APPEND_FRAGMENT_LIMIT);
                 if (!pendingAppends.isEmpty()) {
-                    work += store.appendBatch(pendingAppends);
+                    work += store.appendRawBatch(pendingAppends);
                     pendingAppends.clear();
                 }
                 // 刷盘已移到 seq-wal-flusher 线程：poll 线程只写页缓存，force 不再
@@ -195,22 +193,22 @@ public final class SeqReceiver implements AutoCloseable {
                         payloadLength, length);
                 return;
             }
-            ByteBuffer view = directView(buffer, offset + Integer.BYTES, payloadLength);
-            if (view != null) {
-                // 零拷贝：直接在 Aeron term buffer 上解码；decode 不保留该 buffer。
-                pendingAppends.add(WalRecordCodec.decode(view));
-            } else {
-                pendingAppends.add(WalRecordCodec.decode(copyPayload(buffer,
-                        offset + Integer.BYTES, payloadLength), payloadLength));
-            }
+            // 一次拷贝保留完整帧；写盘时只 patch logSeq + CRC，不再 decode→encode。
+            // Aeron term buffer 在 poll 返回后可能被复用，不能跨 appendBatch 持有视图。
+            byte[] frame = new byte[length];
+            buffer.getBytes(offset, frame, 0, length);
+            pendingAppends.add(RawWalRecord.parse(frame));
         } catch (RuntimeException e) {
-            log.error("failed to decode seq-receiver append frame: length={}", length, e);
+            log.error("failed to parse seq-receiver append frame: length={}", length, e);
         }
     }
 
     /**
      * 把 Aeron {@link DirectBuffer} 的 [offset, offset+length) 映射成只读 ByteBuffer 视图，
-     * 不复制。buffer 实现不支持 byteBuffer() 时返回 null，由调用方走复用缓冲。
+     * 不复制。buffer 实现不支持 byteBuffer() 时返回 null。
+     *
+     * <p>在线 append 路径现在直接拷贝整帧后走 {@link RawWalRecord#parse(byte[])}；
+     * 本方法保留给需要零拷贝解析的调用方 / 测试。
      */
     static ByteBuffer directView(DirectBuffer buffer, int offset, int length) {
         try {
@@ -228,15 +226,6 @@ public final class SeqReceiver implements AutoCloseable {
         } catch (RuntimeException e) {
             return null;
         }
-    }
-
-    private byte[] copyPayload(DirectBuffer buffer, int offset, int length) {
-        if (appendBuffer.length < length) {
-            int capacity = Math.max(length, appendBuffer.length * 2 + 16);
-            appendBuffer = new byte[capacity];
-        }
-        buffer.getBytes(offset, appendBuffer, 0, length);
-        return appendBuffer;
     }
 
     private void onQuery(DirectBuffer buffer, int offset, int length, Header header) {
@@ -382,11 +371,20 @@ public final class SeqReceiver implements AutoCloseable {
             pollThread.interrupt();
         }
         // 先停 ingest 再停刷盘：最后一批记录的持久化由 store.close() 里的 force 完成。
-        flushThread.interrupt();
+        // 不立即 interrupt：flusher 可能正在 FileChannel.force()，interrupt 会按 NIO
+        // 语义关闭通道。它每 500ms 检查一次 running，等它自然退出；超时才 interrupt。
         try {
-            flushThread.join(5000);
+            flushThread.join(2000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+        if (flushThread.isAlive()) {
+            flushThread.interrupt();
+            try {
+                flushThread.join(3000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
         orderAppendSubscription.close();
         accountAppendSubscription.close();
