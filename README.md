@@ -7,10 +7,10 @@
 > 链路分文件、原始帧直写）；下单 / 撤单命令、充值等非冻结资金命令、操作序列、资金流水、
 > 委托历史、撮合对与行情走 **Kafka**。撮合内核自研，并在委托模块冻结回执流程中
 > **进程内同步调用**（不再经 `me.orders` / `me.trades` 往返）。主链在归档关闭、
-> 单机 4C/8G 下已通过 **80k/s × 5min（受理 23.866M / 目标 24M）** 压测，0 次 503。
+> 单机 4C/8G 下已通过 **100k/s × 5min（受理 30M / 目标 30M）** 压测，0 次 503；主链尾 5.4s（broker 进程 High + 逻辑核 0/1）。
 
 > 压测报告：[`loadtest/TEST-REPORT.md`](loadtest/TEST-REPORT.md)（环境与口径、HTTP c16 / c32、
-> 批量 / WS 入口、80k/s × 5min 结果与对比）。
+> 批量 100k/s × 5min、WS 入口结果与对比）。
 
 > 系统形态：**单体（modular monolith）**——五个业务模块同进程、同 Spring 上下文，靠 `com.me.<module>` 包边界隔离，**不是微服务**。
 > 订单簿**先集合版**：`TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 订单索引，实现见 `com.me.matching.service.impl.CollectionOrderBook`。

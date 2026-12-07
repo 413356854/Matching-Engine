@@ -1,6 +1,8 @@
 package com.me.kafka;
 
+import java.util.Arrays;
 import org.apache.fory.Fory;
+import org.apache.fory.memory.MemoryBuffer;
 import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.serialization.Serializer;
 
@@ -13,7 +15,11 @@ import org.apache.kafka.common.serialization.Serializer;
  */
 public final class KafkaForySerializer implements Serializer<Object> {
 
+    private static final int INITIAL_BUFFER_BYTES = 64 * 1024;
+
     private final Fory fory;
+    private final ThreadLocal<MemoryBuffer> buffer =
+            ThreadLocal.withInitial(() -> MemoryBuffer.newHeapBuffer(INITIAL_BUFFER_BYTES));
 
     public KafkaForySerializer() {
         this(KafkaFory.newFory());
@@ -30,7 +36,11 @@ public final class KafkaForySerializer implements Serializer<Object> {
             return null;
         }
         try {
-            return fory.serialize(data);
+            MemoryBuffer payload = buffer.get();
+            payload.writerIndex(0);
+            fory.serialize(payload, data);
+            int length = payload.writerIndex();
+            return Arrays.copyOf(payload.getHeapMemory(), length);
         } catch (RuntimeException e) {
             throw new SerializationException(
                     "failed to Fory-serialize Kafka value for topic " + topic, e);

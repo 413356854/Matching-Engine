@@ -9,7 +9,7 @@ import com.me.shared.order.OrderCommand;
 import com.me.shared.order.OrderRequestLimits;
 import com.me.shared.order.OrderSide;
 import com.me.shared.order.OrderType;
-import java.util.Locale;
+import com.me.shared.order.SymbolNormalizer;
 import java.util.UUID;
 import org.springframework.stereotype.Component;
 
@@ -52,7 +52,7 @@ public class OrderCommandAssembler {
             return new Result(requestId, null, null, null, invalidReason);
         }
 
-        String symbol = request.symbol().strip().toUpperCase(Locale.ROOT);
+        String symbol = SymbolNormalizer.normalize(request.symbol());
         TradingPairView pair = configCache.pair(symbol);
         if (pair == null) {
             return new Result(requestId, null, symbol, null, "SYMBOL_NOT_FOUND");

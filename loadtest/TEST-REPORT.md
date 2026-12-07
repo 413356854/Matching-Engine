@@ -172,52 +172,62 @@ consumed / 灌入耗时）；`drain@submit` 从首笔提交计时，`drain@end` 
   3.0 / 2.9 倍）。灌入约为旧隔离上限（108k/s）的 43%，端到端瓶颈仍在冻结 / 撮合 /
   结算 / 归档。
 
-### 2.6 匀速 80k/s × 5min（目标 24M 单，归档关闭）
+### 2.6 匀速 100k/s × 5min（目标 30M 单，归档关闭）
 
 独立口径（不并入统一 100w 规格）：入口 `POST /api/v1/currency/orders/kafka-test-batch`，
-客户端 8 条 keep-alive 连接、2,000 单/请求，服务端逐单生成 orderId 后写入同一下单
-Disruptor；匀速 80,000 单/s 持续 5 分钟，目标 24,000,000 单。压测前 Kafka fresh
-format、QuestDB 7 表 TRUNCATE、MySQL offset/snapshot 清空、seq WAL 使用新目录。
+客户端 `BatchLoadTest paced 100000 2000 8`（8 条 keep-alive 连接、2,000 单/请求），
+匀速 100,000 单/s 持续 5 分钟，目标 30,000,000 单；
+`-Dpaced.maxCatchUpSeconds=2`。
 
-**归档关闭前提**：本轮以 `--app.questdb.archive.enabled=false` 运行，目的是隔离主链
-并控制磁盘。`admin-funds-flow` / `admin-order-history` / `admin-user-trade` 仍正常
-消费 Kafka（消费组 lag 归零），只是不写 QuestDB，`funds_flow` / `ord_history` /
-`user_trade` 保持 0。按归档开启口径上限 1.53KB/单外推，80k 归档开启约需 36.7G，
-且 QuestDB 归档尾部长于主链，会污染主链排空判断；因此本轮只验证主链消费能力，
-归档开启的 80k 轮需 QuestDB 独立部署后再测。
+**压测前提**
+
+- 应用为 HEAD `f93c83e` 工作区构建；2G 堆，JDK 参数：
+  `-Xms2g -Xmx2g -XX:+UseG1GC -XX:G1ReservePercent=15 -XX:InitiatingHeapOccupancyPercent=35`。
+- Kafka broker 与应用、QuestDB 同机，broker JVM `-Xms512M -Xmx1G`
+  （`start-kafka.ps1`，默认 G1）；broker 进程设置为 `PriorityClass=High` +
+  `ProcessorAffinity=0x3`（逻辑核 0/1），避免应用 GC 抢占 broker CPU。
+  该设置是 **OS 级、不在 `kraft-local.properties`**；`rerun-clean` 会重启 Kafka，
+  **每轮清场后必须重新设置**。
+- 磁盘：压测前 C 盘预留 **≥80G**；本轮主轮 81G→61G
+  （Kafka 15G + seq WAL 3.5G + QuestDB）。
+- 环境：Defender/Search/TGitCache 已排除；Kafka 为空 topic、QuestDB 7 表
+  TRUNCATE、seq WAL 使用新目录、MySQL `tb_offset_seq`/snapshot 清空。
+
+**归档关闭前提**：`--app.questdb.archive.enabled=false`；`funds_flow` /
+`ord_history` / `user_trade` 保持 0；**该开关不覆盖 marketdata**，主轮
+`md_trade` 仍写入 211,324 行。按归档开启口径上限 1.53KB/单外推，100k 归档开启
+约需 45.9G；归档开启的 100k 轮需 QuestDB 独立部署后再测。
 
 | 项目 | 结果 |
 |---|---:|
-| 目标 / 受理 | 24,000,000 / **23,866,000（99.44%）** |
-| 拒 / 503 / 丢 slot | **0 / 0 / 67**（客户端 pacer，134k 单） |
-| 受理 TPS | **79,562.0** |
-| 主链排空 / 尾巴 | **301.265s / 1.260s** |
-| 主链 E2E TPS（至 seq-info 水位） | **79,219.2** |
-| 全链 TPS（至 Kafka 消费组追平） | **79,219.2**（末响应后 1.298s） |
-| HTTP 批次延迟 p50 / p99 | 10.03 / 162.80 ms |
-| 队列最深 | 冷启动 freeze-2002 97.3% / settle-2004 99.9%（~15s）；稳态全部 <10% |
-| Kafka 峰值 lag | 235 条 record（order-command，约 4s）；其余 ≤68 |
-| 资源 | 应用 2.39 核（峰值 4.64）/ 系统 80.7% / RSS 3.41GB / 磁盘 57→43G / 0 ERROR |
-| WAL flush failed / CRC | 0 / 0 |
-| 正确性 | openOrders=0；BTC/ETH/USDT 余额零差；QuestDB 归档三表 0（符合归档关闭） |
+| 目标 / 受理 | 30,000,000 / **30,000,000（100%）** |
+| 拒 / 503 / 丢 slot | **0 / 0 / 0** |
+| 受理 TPS | **100,009.1**（accepted / 299.973s） |
+| 主链排空 / 尾巴 | 末响应 → 队列全空 = **5.4s**（5s 队列采样） |
+| 主链 E2E（队列全空口径，估算） | **≈98.2k/s**（30M / (300 + 5.4)s；未开 `paced.fullReport`） |
+| HTTP 批次延迟 p50 / p99 | 未采（未开 `paced.fullReport`） |
+| 队列最深 | account-committer **75/1024（7.3%）**；freeze-2002 **3,304,608 / ~8.39MB（~39%）**；settle-2004 **717,568（~9%）**；order-ingress-ring **12,011（9.2%）**；seq-2001 **4,137,984（12.3%）**；account-inflight 13/4；order-ack 390/355；slot ≤13；order-committer 5 |
+| Kafka 入口 topic depth | `me.order.commands-batch` 峰值 **48 条** |
+| 资源 | 应用 **3.19 核均值 / 5.53 峰值**；Kafka **0.62 / 1.03**；QuestDB **0.77 / 1.00**；系统 **74.7%**；GC **21.6%**；jstat YGC 494 / **FGC 0** / GCT 15.95s；heap used 1.36GB / 2G；RSS 3.53GB；主轮磁盘 81→61G；0 ERROR / 0 FatalState |
+| WAL flush failed / CRC | 0 ERROR（未单独计数 flush/CRC） |
+| 正确性 | openOrders(1001/1002)=0；BTC-USDT 订单簿空；1001/1002 的 BTC/ETH/USDT 余额与充值一致、frozen=0；归档三表 0；`md_trade` 211,324 |
 
-**主链消费能力**：已提交的 23.866M 单在 299.967s 内进入入口，主链 301.265s 排空，
-尾巴仅 1.260s，E2E 79,219.2/s；Kafka 入口峰值 lag 仅 235 条 record（约 4s），
-order-command / marketdata / funds / history 各组均在末响应后 ≤1.3s 追平。冷启动
-时 freeze-2002 / settle-2004 两个 8MB Aeron 窗口曾到 97–100%，约 15s 后回落；
-18:53:45 之后所有主链队列 <10%，入口 order-ingress-ring 峰值 10.7%，全程 0 次
-503。80k/s 不是靠入口或下游堆积换来的：下单 → 冻结 → 撮合 → 清算 → committer
-的主链消费全程跟住 80k/s，并留有明确余量。67 个丢 slot 是客户端 pacer 在同机
-CPU 100% 时的调度停顿（0 次服务端拒绝），用 `-Dpaced.maxCatchUpSeconds=1~2` 可
-回收至 24M 目标。
+**主链消费能力**：30.000M 单在 299.973s 内全部受理（100,009.1/s），客户端
+`paced done` 300.512s；最后响应 → 队列全空 = 5.4s。
+全程 **0 次 503、0 丢 slot、0 failed**：账户 inflight 峰值仅 13/4（5%/2%），
+account committer 75/1024（7.3%），freeze-2002 39%、settle-2004 9%、
+order-ingress 9.2%、seq-2001 12.3%；没有冷启动顶满，主链没有靠堆积换吞吐。
 
-**扩展为系统级 80k/s**：当前结果是单机 4 核 / 8GB demo 环境（应用、Kafka、QuestDB、
-压测客户端同机）且归档关闭的主链能力；90k / 100k 轮已证明继续提速会先被主机 CPU
-和同机 Kafka 饱和卡住。生产化时通过**集群化币币模块客户端**（多实例分摊入口校验、
-组装和 HTTP/Tomcat 开销）与 **QuestDB 独立部署**（归档写入移到独立主机 / 磁盘，
-不再与主链和 Kafka 争抢同一台机器的 CPU、磁盘），即可保留主链已验证的 80k/s 消费
-能力，并让归档开启时不再成为与主链争抢资源的系统瓶颈，从而扩展为系统级 80k/s
-能力。
+**CPU 抢占（4 物理核 / 8 逻辑核 / 8GB）**：压测窗口整机 74.7%，应用 3.19 核、
+Kafka 0.62 核、QuestDB 0.77 核，主链合计约 4.6 核，仍有约 2.5 核余量；GC 21.6%
+（jstat FGC=0）。broker `High + 0/1` 是避免“GC→饿死 Kafka”的关键；若清场时
+重启 Kafka，必须重新设置优先级/亲和后再开始压测。
+
+**扩展为系统级 100k/s**：本轮已把 100k 跑满（30M/30M、0 failed/0 503、尾 5.4s），
+但仍是单机 demo：应用、Kafka、QuestDB、压测客户端同机，归档关闭。生产化时
+通过**Kafka/QuestDB 独立部署**（把 CPU/磁盘从应用主机剥离）、**broker 优先级/
+cpuset 或独立节点**，以及降低应用 GC/堆压力可保留 100k
+主链能力；归档开启的 100k 轮需 QuestDB 独立部署后再测。
 
 ## 3. 限制
 
@@ -232,5 +242,7 @@ CPU 100% 时的调度停顿（0 次服务端拒绝），用 `-Dpaced.maxCatchUpS
   （未 fresh format），对比时需保留该不确定性；
 - 订单构造为同价同量全成交，匹配成本接近最小值，复杂订单簿形态下吞吐可能不同；
 - HTTP 每轮数值存在约 ±5% 的轮间波动；
-- 2.6 的 80k×5min 为**归档关闭、单轮**结果：67 个 pacer 丢 slot（0.56%）和
-  2s 低频队列采样会影响精确对比；归档开启的 80k 轮尚未验证。
+- 2.6 的 100k×5min 为**归档关闭**结果：0 failed/0 503、尾 5.4s；未开
+  `paced.fullReport`，主链排空/E2E 为 5s 队列采样口径（无 seq-info、p50/p99；
+  openOrders/余额已手工对账）；主轮 `md_trade` 仍写入 211,324 行；GC 21.6%/
+  FGC 0，主机状态敏感；归档开启的 100k 轮尚未验证。

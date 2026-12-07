@@ -27,6 +27,7 @@ import com.me.shared.order.OrderPlacedEvent;
 import com.me.shared.order.OrderRequestLimits;
 import com.me.shared.order.OrderSide;
 import com.me.shared.order.OrderStatus;
+import com.me.shared.order.SymbolNormalizer;
 import com.me.shared.time.CachedClock;
 import com.me.shared.order.OrderType;
 import java.time.Instant;
@@ -35,7 +36,6 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -89,9 +89,9 @@ public class OrderServiceImpl implements OrderService {
     private final ConcurrentHashMap<String, ConcurrentHashMap<Long, Order>> orders =
             new ConcurrentHashMap<>();
 
-    /** 交易对分片 key：去空白并大写；写入与查询使用同一约定。 */
+    /** 交易对分片 key：去空白并大写；写入与查询使用同一约定（带缓存）。 */
     private static String symbolKey(String symbol) {
-        return symbol == null ? "" : symbol.strip().toUpperCase(Locale.ROOT);
+        return SymbolNormalizer.normalize(symbol);
     }
 
     /** 返回交易对对应的内存委托分片；该交易对从未有委托时返回 {@code null}。 */
@@ -242,9 +242,9 @@ public class OrderServiceImpl implements OrderService {
             }
 
             if (order.status() == OrderStatus.ACCEPTED) {
-                Order paid = order.withStatus(OrderStatus.PAID);
-                resultRef.set(OrderFreezeApplyResult.placed(paid.toPlacedEvent()));
-                return paid;
+                order.applyStatus(OrderStatus.PAID);
+                resultRef.set(OrderFreezeApplyResult.placed(order.toPlacedEvent()));
+                return order;
             }
 
             // 成功回执只对 ACCEPTED → PAID 生效一次；已支付/已成交时的重复回执忽略，
@@ -365,13 +365,15 @@ public class OrderServiceImpl implements OrderService {
             }
 
             // 有成交量时保持 PARTIALLY_FILLED 并固定 finalAt 进入终态；完全没有成交才进入 CANCELED。
-            Order completed = order.filledQuantity() > 0
-                    ? order.withTerminalStatus(OrderStatus.PARTIALLY_FILLED)
-                    : order.withStatus(OrderStatus.CANCELED);
-            OrderHistoryEvent historyEvent = completed.toHistoryEvent();
+            if (order.filledQuantity() > 0) {
+                order.applyTerminalStatus(OrderStatus.PARTIALLY_FILLED);
+            } else {
+                order.applyStatus(OrderStatus.CANCELED);
+            }
+            OrderHistoryEvent historyEvent = order.toHistoryEvent();
             if (refund == 0) {
                 resultRef.set(OrderTradeApplyResult.of(List.of(), List.of(historyEvent)));
-                return completed;
+                return order;
             }
 
             long settlementId = tradeSettlementIdGenerator.getAndIncrement();
@@ -382,7 +384,7 @@ public class OrderServiceImpl implements OrderService {
                             FundsLogType.ORDER_UNFREEZE, refund)));
             resultRef.set(OrderTradeApplyResult.of(
                     List.of(refundCommand), List.of(historyEvent)));
-            return completed;
+            return order;
         });
         return resultRef.get();
     }
@@ -398,7 +400,7 @@ public class OrderServiceImpl implements OrderService {
         if (symbol == null || symbol.isBlank()) {
             return OrderCancelPrepareResult.rejected("SYMBOL_REQUIRED");
         }
-        String normalizedSymbol = symbol.strip().toUpperCase(Locale.ROOT);
+        String normalizedSymbol = SymbolNormalizer.normalize(symbol);
         ConcurrentHashMap<Long, Order> byOrderId = orders.get(normalizedSymbol);
         Order order = byOrderId == null ? null : byOrderId.get(orderId);
         if (order == null) {
@@ -457,7 +459,8 @@ public class OrderServiceImpl implements OrderService {
                 return order;
             }
             resultRef.set(OrderCancelBeginResult.allowed());
-            return order.withCancelRequested();
+            order.markCancelRequested();
+            return order;
         });
         OrderCancelBeginResult result = resultRef.get();
         return result == null
@@ -506,14 +509,16 @@ public class OrderServiceImpl implements OrderService {
             }
 
             // 有成交量的委托以 PARTIALLY_FILLED 终态结束，完全没有成交才进入 CANCELED。
-            Order completed = order.filledQuantity() > 0
-                    ? order.withTerminalStatus(OrderStatus.PARTIALLY_FILLED)
-                    : order.withStatus(OrderStatus.CANCELED);
-            OrderHistoryEvent historyEvent = completed.toHistoryEvent();
+            if (order.filledQuantity() > 0) {
+                order.applyTerminalStatus(OrderStatus.PARTIALLY_FILLED);
+            } else {
+                order.applyStatus(OrderStatus.CANCELED);
+            }
+            OrderHistoryEvent historyEvent = order.toHistoryEvent();
             if (refund == 0) {
                 resultRef.set(OrderCancelApplyResult.canceled(
                         0L, List.of(), historyEvent));
-                return completed;
+                return order;
             }
 
             long settlementId = tradeSettlementIdGenerator.getAndIncrement();
@@ -524,7 +529,7 @@ public class OrderServiceImpl implements OrderService {
                             FundsLogType.ORDER_UNFREEZE, refund)));
             resultRef.set(OrderCancelApplyResult.canceled(
                     refund, List.of(command), historyEvent));
-            return completed;
+            return order;
         });
         OrderCancelApplyResult result = resultRef.get();
         return result == null ? OrderCancelApplyResult.ignored("ORDER_NOT_FOUND") : result;
@@ -574,7 +579,7 @@ public class OrderServiceImpl implements OrderService {
         }
         String normalizedSymbol = symbol == null || symbol.isBlank()
                 ? null
-                : symbol.strip().toUpperCase(Locale.ROOT);
+                : SymbolNormalizer.normalize(symbol);
         int safeLimit = Math.max(1, Math.min(limit, MAX_OPEN_ORDERS));
         Stream<Order> candidates;
         if (normalizedSymbol == null) {
@@ -748,14 +753,14 @@ public class OrderServiceImpl implements OrderService {
         /** 成交推进的字段；由 fill 在所属交易对分片 map 的 compute bin 锁内原地更新。 */
         private long filledQuantity;
         private long settledQuoteAmount;
-        private OrderStatus status;
-        private long seq;
+        private volatile OrderStatus status;
+        private volatile long seq;
         private final Instant createdAt;
-        private Instant finalAt;
+        private volatile Instant finalAt;
         private final int priceScale;
         private final int baseRawScale;
         private final int quoteRawScale;
-        private final boolean cancelRequested;
+        private volatile boolean cancelRequested;
 
         private Order(String requestId, long orderId, long userId, String symbol,
                       OrderSide side, OrderType type, long price, long quantity,
@@ -865,11 +870,10 @@ public class OrderServiceImpl implements OrderService {
             return cancelRequested;
         }
 
-        private Order withStatus(OrderStatus newStatus) {
-            return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
-                    frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
-                    newStatus, seq + 1, createdAt, terminalTime(newStatus, finalAt),
-                    priceScale, baseRawScale, quoteRawScale, cancelRequested);
+        private void applyStatus(OrderStatus newStatus) {
+            this.status = newStatus;
+            this.seq = seq + 1;
+            this.finalAt = terminalTime(newStatus, finalAt);
         }
 
         /**
@@ -877,12 +881,11 @@ public class OrderServiceImpl implements OrderService {
          * 部分成交后撤单）。状态保持 {@code PARTIALLY_FILLED}，以 {@code finalAt}
          * 与仍在进行中的部分成交区分。
          */
-        private Order withTerminalStatus(OrderStatus newStatus) {
+        private void applyTerminalStatus(OrderStatus newStatus) {
             Instant finalTime = finalAt != null ? finalAt : CachedClock.now();
-            return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
-                    frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
-                    newStatus, seq + 1, createdAt, finalTime,
-                    priceScale, baseRawScale, quoteRawScale, cancelRequested);
+            this.status = newStatus;
+            this.seq = seq + 1;
+            this.finalAt = finalTime;
         }
 
         /**
@@ -890,10 +893,8 @@ public class OrderServiceImpl implements OrderService {
          * 该标记不改变对外可见状态与 seq，真正的 {@code CANCELED} 推进由
          * {@code applyCancel} 完成。
          */
-        private Order withCancelRequested() {
-            return new Order(requestId, orderId, userId, symbol, side, type, price, quantity,
-                    frozenCurrency, frozenAmount, filledQuantity, settledQuoteAmount,
-                    status, seq, createdAt, finalAt, priceScale, baseRawScale, quoteRawScale, true);
+        private void markCancelRequested() {
+            this.cancelRequested = true;
         }
 
         /**
@@ -939,7 +940,7 @@ public class OrderServiceImpl implements OrderService {
         /**
          * 进入撤销 / 全部成交终态时固定 {@code finalAt}；进行中的部分成交、已支付等
          * 中间状态保持 {@code null}。部分成交后的终态由
-         * {@link #withTerminalStatus(OrderStatus)} 固定 {@code finalAt}。
+         * {@link #applyTerminalStatus(OrderStatus)} 固定 {@code finalAt}。
          * 固定时间戳让同一委托重复投递的历史事件在 QuestDB 中可去重。
          */
         private static Instant terminalTime(OrderStatus status, Instant current) {

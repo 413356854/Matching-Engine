@@ -10,9 +10,11 @@ import com.me.seq.protocol.WalRecordCodec;
 import com.me.shared.gateway.AeronOrderAck;
 import com.me.shared.gateway.AeronOrderRequest;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import org.agrona.DirectBuffer;
 import org.agrona.MutableDirectBuffer;
 import org.apache.fory.Fory;
+import org.apache.fory.memory.MemoryBuffer;
 import org.springframework.stereotype.Component;
 
 /**
@@ -25,7 +27,15 @@ import org.springframework.stereotype.Component;
 @Component
 public class AeronCodec {
 
+    private static final int INITIAL_BUFFER_BYTES = 64 * 1024;
+
     private final ThreadLocal<Fory> fory = ThreadLocal.withInitial(AeronFory::newFory);
+    private final ThreadLocal<MemoryBuffer> serializeBuffer =
+            ThreadLocal.withInitial(() -> MemoryBuffer.newHeapBuffer(INITIAL_BUFFER_BYTES));
+    private final ThreadLocal<byte[]> readBuffer =
+            ThreadLocal.withInitial(() -> new byte[INITIAL_BUFFER_BYTES]);
+    private final ThreadLocal<byte[]> walBuffer =
+            ThreadLocal.withInitial(() -> new byte[INITIAL_BUFFER_BYTES]);
     private final int maxMessageBytes;
 
     public AeronCodec(AeronProperties properties) {
@@ -69,8 +79,8 @@ public class AeronCodec {
 
     /** 从 Aeron fragment 解码冻结账单（4 字节长度前缀 + Fory 负载）。 */
     public AeronFreezeCommandsBatch decodeFreezeBatch(DirectBuffer buffer, int offset, int length) {
-        return decodeFreezeBatch(readPayload(buffer, offset, length,
-                SeqProtocol.MAX_PAYLOAD_BYTES));
+        return decode(buffer, offset, length, SeqProtocol.MAX_PAYLOAD_BYTES,
+                AeronFreezeCommandsBatch.class);
     }
 
     /** 冻结回执负载：Fory 编码，上限 1MiB。 */
@@ -91,8 +101,8 @@ public class AeronCodec {
     /** 从 Aeron fragment 解码冻结回执（4 字节长度前缀 + Fory 负载）。 */
     public AeronFreezeResultBatch decodeFreezeResultBatch(DirectBuffer buffer, int offset,
                                                           int length) {
-        return decodeFreezeResultBatch(readPayload(buffer, offset, length,
-                SeqProtocol.MAX_PAYLOAD_BYTES));
+        return decode(buffer, offset, length, SeqProtocol.MAX_PAYLOAD_BYTES,
+                AeronFreezeResultBatch.class);
     }
 
     /** 清算账单负载：Fory 编码，上限 1MiB。 */
@@ -113,8 +123,8 @@ public class AeronCodec {
     /** 从 Aeron fragment 解码清算账单（4 字节长度前缀 + Fory 负载）。 */
     public AeronSettlementBatch decodeSettlementBatch(DirectBuffer buffer, int offset,
                                                       int length) {
-        return decodeSettlementBatch(readPayload(buffer, offset, length,
-                SeqProtocol.MAX_PAYLOAD_BYTES));
+        return decode(buffer, offset, length, SeqProtocol.MAX_PAYLOAD_BYTES,
+                AeronSettlementBatch.class);
     }
 
     /** 充值 / 提现命令负载：Fory 编码，上限 1MiB。 */
@@ -135,51 +145,69 @@ public class AeronCodec {
     /** 从 Aeron fragment 解码充值 / 提现命令（4 字节长度前缀 + Fory 负载）。 */
     public AeronDepositCommandsBatch decodeDepositBatch(DirectBuffer buffer, int offset,
                                                         int length) {
-        return decodeDepositBatch(readPayload(buffer, offset, length,
-                SeqProtocol.MAX_PAYLOAD_BYTES));
+        return decode(buffer, offset, length, SeqProtocol.MAX_PAYLOAD_BYTES,
+                AeronDepositCommandsBatch.class);
     }
 
     /**
      * 编码一条 WAL 记录（委托 → 序列号模块）；序列号模块只按字节持久化。长度上限 1MiB。
      */
     public int encodeWalRecord(WalRecord record, MutableDirectBuffer buffer, int offset) {
-        byte[] payload = WalRecordCodec.encode(record);
-        if (payload.length > SeqProtocol.MAX_RECORD_BYTES) {
-            throw new IllegalArgumentException("WAL record exceeds max size: " + payload.length
+        int recordLength = WalRecordCodec.encodedLength(record);
+        if (recordLength > SeqProtocol.MAX_RECORD_BYTES) {
+            throw new IllegalArgumentException("WAL record exceeds max size: " + recordLength
                     + " > " + SeqProtocol.MAX_RECORD_BYTES);
         }
-        buffer.putInt(offset, payload.length, ByteOrder.BIG_ENDIAN);
-        buffer.putBytes(offset + Integer.BYTES, payload);
-        return Integer.BYTES + payload.length;
+        byte[] out = walBuffer.get();
+        if (out.length < recordLength) {
+            out = new byte[Math.max(recordLength, out.length * 2)];
+            walBuffer.set(out);
+        }
+        WalRecordCodec.encode(record, out, 0);
+        buffer.putInt(offset, recordLength, ByteOrder.BIG_ENDIAN);
+        buffer.putBytes(offset + Integer.BYTES, out, 0, recordLength);
+        return Integer.BYTES + recordLength;
     }
 
     /** 解码一条 WAL 记录；长度或格式非法时抛出 {@link IllegalArgumentException}。 */
     public WalRecord decodeWalRecord(DirectBuffer buffer, int offset, int length) {
-        byte[] payload = readPayload(buffer, offset, length, SeqProtocol.MAX_RECORD_BYTES);
-        return WalRecordCodec.decode(payload);
+        int payloadLength = payloadLength(buffer, offset, length, SeqProtocol.MAX_RECORD_BYTES);
+        byte[] payload = ensureReadBuffer(payloadLength);
+        buffer.getBytes(offset + Integer.BYTES, payload, 0, payloadLength);
+        return WalRecordCodec.decode(payload, payloadLength);
     }
 
-    private int encode(Object value, MutableDirectBuffer buffer, int offset) {
-        byte[] payload = serialize(value, maxMessageBytes);
-        buffer.putInt(offset, payload.length, ByteOrder.BIG_ENDIAN);
-        buffer.putBytes(offset + Integer.BYTES, payload);
-        return Integer.BYTES + payload.length;
+    private int encode(Object value, MutableDirectBuffer target, int offset) {
+        MemoryBuffer payloadBuffer = serializeBuffer.get();
+        payloadBuffer.writerIndex(0);
+        fory.get().serialize(payloadBuffer, value);
+        int length = payloadBuffer.writerIndex();
+        if (length > maxMessageBytes) {
+            throw new IllegalArgumentException(
+                    "aeron message exceeds max size: " + length + " > " + maxMessageBytes);
+        }
+        target.putInt(offset, length, ByteOrder.BIG_ENDIAN);
+        target.putBytes(offset + Integer.BYTES, payloadBuffer.getHeapMemory(), 0, length);
+        return Integer.BYTES + length;
     }
 
     private byte[] serialize(Object value, int maxBytes) {
-        byte[] payload = fory.get().serialize(value);
-        if (payload.length > maxBytes) {
+        MemoryBuffer payloadBuffer = serializeBuffer.get();
+        payloadBuffer.writerIndex(0);
+        fory.get().serialize(payloadBuffer, value);
+        int length = payloadBuffer.writerIndex();
+        if (length > maxBytes) {
             throw new IllegalArgumentException(
-                    "aeron message exceeds max size: " + payload.length + " > " + maxBytes);
+                    "aeron message exceeds max size: " + length + " > " + maxBytes);
         }
-        return payload;
+        return Arrays.copyOf(payloadBuffer.getHeapMemory(), length);
     }
 
     private <T> T deserialize(byte[] payload, Class<T> type) {
         return fory.get().deserialize(payload, type);
     }
 
-    private static byte[] readPayload(DirectBuffer buffer, int offset, int length, int maxBytes) {
+    private static int payloadLength(DirectBuffer buffer, int offset, int length, int maxBytes) {
         if (length < Integer.BYTES) {
             throw new IllegalArgumentException("aeron message too short: " + length);
         }
@@ -191,12 +219,27 @@ public class AeronCodec {
             throw new IllegalArgumentException("aeron payload length mismatch: prefix="
                     + payloadLength + ", fragment=" + length);
         }
-        byte[] payload = new byte[payloadLength];
-        buffer.getBytes(offset + Integer.BYTES, payload);
+        return payloadLength;
+    }
+
+    private byte[] ensureReadBuffer(int length) {
+        byte[] payload = readBuffer.get();
+        if (payload.length < length) {
+            payload = new byte[Math.max(length, payload.length * 2)];
+            readBuffer.set(payload);
+        }
         return payload;
     }
 
     private <T> T decode(DirectBuffer buffer, int offset, int length, Class<T> type) {
-        return deserialize(readPayload(buffer, offset, length, maxMessageBytes), type);
+        return decode(buffer, offset, length, maxMessageBytes, type);
+    }
+
+    private <T> T decode(DirectBuffer buffer, int offset, int length, int maxBytes,
+                         Class<T> type) {
+        int payloadLength = payloadLength(buffer, offset, length, maxBytes);
+        byte[] payload = ensureReadBuffer(payloadLength);
+        buffer.getBytes(offset + Integer.BYTES, payload, 0, payloadLength);
+        return fory.get().deserialize(MemoryBuffer.fromByteArray(payload), type);
     }
 }
