@@ -23,12 +23,18 @@ public record SnapshotRecoveryProperties(
         /** 修改消费组 offset 的超时（含旧成员过期等待）。 */
         @DefaultValue("60000") long offsetTimeoutMs,
         /** Kafka admin 单次请求超时。 */
-        @DefaultValue("30000") long adminTimeoutMs) {
+        @DefaultValue("30000") long adminTimeoutMs,
+        /** 等待 admin offset-seq consumer 追上 topic 尾部的时长；0 表示不等待。 */
+        @DefaultValue("5000") long offsetSeqWaitMs,
+        /** 恢复线程自己读取 offset-seq gap 的超时。 */
+        @DefaultValue("60000") long offsetSeqReadTimeoutMs) {
 
     public SnapshotRecoveryProperties {
         file = file == null ? "" : file.strip();
         fetchTimeoutMs = Math.max(1L, fetchTimeoutMs);
         offsetTimeoutMs = Math.max(1L, offsetTimeoutMs);
         adminTimeoutMs = Math.max(1L, adminTimeoutMs);
+        offsetSeqWaitMs = Math.max(0L, offsetSeqWaitMs);
+        offsetSeqReadTimeoutMs = Math.max(1L, offsetSeqReadTimeoutMs);
     }
 }

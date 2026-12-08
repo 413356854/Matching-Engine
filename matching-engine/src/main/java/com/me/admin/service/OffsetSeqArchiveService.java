@@ -21,4 +21,20 @@ public interface OffsetSeqArchiveService {
      * <p>快照恢复用它选择「不晚于已归档 opSeq」的最近快照。
      */
     OffsetSeqWatermarkView latest(String module);
+
+    /**
+     * 恢复线程补齐 offset-seq gap 后，回写 order 行的累计输入分区 JSON 与覆盖游标。
+     *
+     * <p>只更新 {@code topic / partition_no / kafka_offset / partition_offsets_json}；
+     * 不动 {@code op_seq} 与链路水位列。row 不存在时更新 0 行。
+     */
+    void updateOrderInputOffsets(String topic, int partitionNo, long kafkaOffset,
+                                 String partitionOffsetsJson);
+
+    /**
+     * 全量重建（旧 row 没有 JSON，或 Kafka offset 空间已重置）时覆盖 order 行的
+     * 输入分区 JSON 与覆盖游标；{@code kafkaOffset} 允许下调。
+     */
+    void resetOrderInputOffsets(String topic, int partitionNo, long kafkaOffset,
+                                String partitionOffsetsJson);
 }

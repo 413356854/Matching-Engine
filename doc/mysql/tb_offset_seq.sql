@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS `tb_offset_seq` (
     `send_settle_seq`         BIGINT          NOT NULL DEFAULT 0 COMMENT '委托发送清算命令序号水位（account 写 0）',
     `recv_settle_ack_seq`     BIGINT          NOT NULL DEFAULT 0 COMMENT '委托接收清算回执序号水位（account 写 0）',
     `entry_count`             INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '记录内的映射条数',
+    `partition_offsets_json`  JSON            NULL COMMENT 'order 行：按输入 topic/partition 的已应用最大 offset',
     `created_at`              DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '首次写入时间',
     `updated_at`              DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
                                               ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '最后更新时间',
@@ -44,3 +45,9 @@ CREATE TABLE IF NOT EXISTS `tb_offset_seq` (
   DEFAULT CHARSET = utf8mb4
   COLLATE = utf8mb4_0900_ai_ci
   COMMENT = 'offset-seq 消费水位';
+
+-- 已存在的表升级（MySQL 8 不支持 ADD COLUMN IF NOT EXISTS，执行前先确认列不存在）：
+-- ALTER TABLE `tb_offset_seq`
+--     ADD COLUMN `partition_offsets_json` JSON NULL
+--     COMMENT 'order 行：按输入 topic/partition 的已应用最大 offset'
+--     AFTER `entry_count`;

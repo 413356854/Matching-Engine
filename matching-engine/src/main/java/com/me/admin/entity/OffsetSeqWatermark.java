@@ -77,6 +77,13 @@ public class OffsetSeqWatermark {
     /** 记录内的映射条数。 */
     private Integer entryCount;
 
+    /**
+     * order 行：按输入 topic/partition 累计的已应用最大 offset（JSON）。
+     *
+     * <p>结构见 {@code com.me.kafka.OrderInputOffsets}；account 行为 null。
+     */
+    private String partitionOffsetsJson;
+
     public Long getId() {
         return id;
     }
@@ -219,5 +226,13 @@ public class OffsetSeqWatermark {
 
     public void setEntryCount(Integer entryCount) {
         this.entryCount = entryCount;
+    }
+
+    public String getPartitionOffsetsJson() {
+        return partitionOffsetsJson;
+    }
+
+    public void setPartitionOffsetsJson(String partitionOffsetsJson) {
+        this.partitionOffsetsJson = partitionOffsetsJson;
     }
 }

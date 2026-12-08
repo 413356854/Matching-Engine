@@ -63,6 +63,8 @@ class SeqModuleReplayServiceWatermarkTest {
     @Mock
     private SeqQueueService seqQueueService;
     @Mock
+    private OrderInputOffsetRecovery orderInputOffsetRecovery;
+    @Mock
     private ModuleCommitPipeline orderCommitPipeline;
     @Mock
     private ModuleCommitPipeline accountCommitPipeline;
@@ -91,6 +93,7 @@ class SeqModuleReplayServiceWatermarkTest {
                 recoveryProperties,
                 new ReplayBaseline(),
                 seqQueueService,
+                orderInputOffsetRecovery,
                 orderCommitPipeline,
                 accountCommitPipeline);
     }

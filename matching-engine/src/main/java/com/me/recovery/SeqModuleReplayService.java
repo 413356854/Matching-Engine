@@ -12,6 +12,7 @@ import com.me.kafka.BatchOutput;
 import com.me.kafka.KafkaClientFactory;
 import com.me.kafka.KafkaClientProperties;
 import com.me.kafka.ModuleCommitPipeline;
+import com.me.kafka.OrderInputOffsets;
 import com.me.kafka.TopicIds;
 import com.me.order.service.OrderOperationService;
 import com.me.order.service.OrderSeqWatermarks;
@@ -113,6 +114,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
     private final SnapshotRecoveryProperties recoveryProperties;
     private final ReplayBaseline baseline;
     private final SeqQueueService seqQueueService;
+    /** 恢复 order-commands / order-cancels consumer 起点的 offset-seq 基线 + gap。 */
+    private final OrderInputOffsetRecovery orderInputOffsetRecovery;
     /** 回放输出的投递管线：Kafka 记录按队列开关 + offset_seq 归档水位过滤后发送。 */
     private final ModuleCommitPipeline orderCommitPipeline;
     private final ModuleCommitPipeline accountCommitPipeline;
@@ -135,6 +138,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             SnapshotRecoveryProperties recoveryProperties,
             ReplayBaseline baseline,
             SeqQueueService seqQueueService,
+            OrderInputOffsetRecovery orderInputOffsetRecovery,
             @Qualifier("orderCommitPipeline") ModuleCommitPipeline orderCommitPipeline,
             @Qualifier("accountCommitPipeline") ModuleCommitPipeline accountCommitPipeline) {
         this.seqClient = seqClient;
@@ -148,6 +152,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
         this.recoveryProperties = recoveryProperties;
         this.baseline = baseline;
         this.seqQueueService = seqQueueService;
+        this.orderInputOffsetRecovery = orderInputOffsetRecovery;
         this.orderCommitPipeline = orderCommitPipeline;
         this.accountCommitPipeline = accountCommitPipeline;
         this.orderCommandTopic = topic("order-commands");
@@ -185,6 +190,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
                         + "; the seq WAL was reset or belongs to another run");
             }
         }
+        // offset-seq 基线 + gap：必须在 WAL replay 之前读，最终起点在 replay 后设置。
+        OrderInputOffsets inputOffsets = orderInputOffsetRecovery.loadBaseline();
         long orderFrom = baseline.orderSeq() + 1;
         long accountFrom = baseline.accountSeq() + 1;
         List<WalRecord> orderRecords = readByOpSeq(ModuleId.ORDER, orderFrom);
@@ -205,12 +212,15 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             long ackFrom = orderSeqWatermarks.recvFreezeAckSeq() + 1;
             Map<Long, byte[]> ackPayloads = loadFreezeAckPayloads(orderRecords);
             Set<Long> appliedAcks = new HashSet<>();
-            replayOrder(orderRecords, ackPayloads, appliedAcks, inputFetcher);
+            replayOrder(orderRecords, ackPayloads, appliedAcks, inputFetcher, inputOffsets);
             // 接收水位只覆盖本段真正应用过的连续回执前缀；未应用的回执留给 step 6。
             orderSeqWatermarks.restoreRecvFreezeAckSeq(
                     contiguousAckPrefix(ackFrom, appliedAcks));
 
-            // 委托段（含全部链路水位推进）完成：最后注销 order 标记，触发队列同步。
+            // 委托段（含全部链路水位推进）完成：把最终 per-partition 起点 SET 到两个
+            // order consumer group；必须在 consumer 启动前完成，且允许下调。
+            orderInputOffsetRecovery.applyOffsets(inputOffsets);
+            // 最后注销 order 标记，触发队列同步。
             seqQueueService.synchronizeQueues(ModuleId.ORDER);
         } finally {
             inputFetcher.close();
@@ -227,6 +237,12 @@ public final class SeqModuleReplayService implements SmartLifecycle {
      */
     void replayOrder(List<WalRecord> records, Map<Long, byte[]> ackPayloads,
                      Set<Long> appliedAcks, ReplayInputFetcher inputFetcher) {
+        replayOrder(records, ackPayloads, appliedAcks, inputFetcher, new OrderInputOffsets());
+    }
+
+    void replayOrder(List<WalRecord> records, Map<Long, byte[]> ackPayloads,
+                     Set<Long> appliedAcks, ReplayInputFetcher inputFetcher,
+                     OrderInputOffsets inputOffsets) {
         long previous = Long.MIN_VALUE;
         for (WalRecord record : records) {
             if (record.opSeq() <= previous) {
@@ -246,7 +262,7 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             advanceSendWatermark(record);
 
             if (record.inputRef() instanceof KafkaInputRef kafka) {
-                replayOrderKafkaInput(kafka, record.opSeq(), inputFetcher);
+                replayOrderKafkaInput(kafka, record.opSeq(), inputFetcher, inputOffsets);
             } else if (record.inputRef() instanceof PeerInputRef peer) {
                 replayOrderAck(peer, record.opSeq(), ackPayloads, appliedAcks);
             } else {
@@ -278,7 +294,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
     }
 
     private void replayOrderKafkaInput(KafkaInputRef ref, long opSeq,
-                                       ReplayInputFetcher inputFetcher) {
+                                       ReplayInputFetcher inputFetcher,
+                                       OrderInputOffsets inputOffsets) {
         String topic;
         if (ref.topicId() == orderCommandTopicId) {
             topic = orderCommandTopic;
@@ -288,6 +305,8 @@ public final class SeqModuleReplayService implements SmartLifecycle {
             throw new IllegalStateException("unsupported order Kafka input topicId: "
                     + ref.topicId());
         }
+        // 本输入已按 WAL 重放，per-partition 起点至少推进到 offset + 1。
+        inputOffsets.merge(topic, ref.partition(), ref.offset());
         List<ConsumerRecord<String, ?>> fetched = inputFetcher.fetch(topic,
                 List.of(new ReplayMapping(topic, ref.partition(), ref.offset(), 0L)));
         if (fetched.size() != 1) {

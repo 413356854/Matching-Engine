@@ -15,6 +15,14 @@ package com.me.admin.service;
  */
 public record OffsetSeqWatermarkView(
         String module,
+        /** offset-seq topic。 */
+        String topic,
+        /** 最后一条 offset-seq 记录的 Kafka 分区。 */
+        int partitionNo,
+        /** 最后一条 offset-seq 记录的 Kafka offset（JSON 覆盖游标）。 */
+        long kafkaOffset,
+        /** 记录内的映射条数。 */
+        int entryCount,
         long opSeq,
         long flowId,
         long recvDepositSeq,
@@ -26,5 +34,7 @@ public record OffsetSeqWatermarkView(
         long sendFreezeSeq,
         long recvFreezeAckSeq,
         long sendSettleSeq,
-        long recvSettleAckSeq) {
+        long recvSettleAckSeq,
+        /** order 行：按输入 topic/partition 的已应用最大 offset（JSON）；account 行 null。 */
+        String partitionOffsetsJson) {
 }

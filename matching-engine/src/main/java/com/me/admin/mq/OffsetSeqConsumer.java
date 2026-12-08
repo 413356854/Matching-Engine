@@ -5,6 +5,8 @@ import com.me.account.dto.AccountOffsetSeqBatch;
 import com.me.account.service.AccountSeqWatermarks;
 import com.me.admin.entity.OffsetSeqWatermark;
 import com.me.admin.service.OffsetSeqArchiveService;
+import com.me.admin.service.OffsetSeqWatermarkView;
+import com.me.kafka.OrderInputOffsets;
 import com.me.order.dto.OrderOffsetSeq;
 import com.me.order.dto.OrderOffsetSeqBatch;
 import com.me.order.service.OrderSeqWatermarks;
@@ -38,6 +40,18 @@ public class OffsetSeqConsumer {
     static final String ORDER_MODULE = "order";
     static final String ACCOUNT_MODULE = "account";
 
+    /**
+     * order 行的累计输入位点：topic → partition → 最后已应用 offset。
+     *
+     * <p>只由 order-offset-seq 的单 consumer 线程访问；启动时从已有 row 的 JSON 恢复。
+     */
+    private final OrderInputOffsets orderInputOffsets = new OrderInputOffsets();
+    private boolean orderInputOffsetsLoaded;
+    /** offset-seq topic 的覆盖游标（最后一条已处理记录），只增不减。 */
+    private long orderLastOffsetSeqKafkaOffset = -1L;
+    private int orderOffsetSeqPartition = -1;
+    private String orderOffsetSeqTopic;
+
     private final OffsetSeqArchiveService archiveService;
     private final OrderSeqWatermarks orderSeqWatermarks;
     private final AccountSeqWatermarks accountSeqWatermarks;
@@ -51,24 +65,78 @@ public class OffsetSeqConsumer {
     }
 
     public void onOrderOffsetSeq(List<ConsumerRecord<String, OrderOffsetSeqBatch>> records) {
-        for (int index = records.size() - 1; index >= 0; index--) {
-            ConsumerRecord<String, OrderOffsetSeqBatch> record = records.get(index);
-            List<OrderOffsetSeq> entries = record.value() == null
-                    ? List.of()
-                    : record.value().getMsgList();
-            if (entries.isEmpty()) {
-                continue;
-            }
-            OffsetSeqWatermark watermark = base(ORDER_MODULE, record.topic(),
-                    record.partition(), record.offset(), orderSeqWatermarks.opSeq(),
-                    entries.size());
-            watermark.setSendFreezeSeq(orderSeqWatermarks.sendFreezeSeq());
-            watermark.setRecvFreezeAckSeq(orderSeqWatermarks.recvFreezeAckSeq());
-            watermark.setSendSettleSeq(orderSeqWatermarks.sendSettleSeq());
-            watermark.setRecvSettleAckSeq(orderSeqWatermarks.recvSettleAckSeq());
-            archiveService.archive(watermark);
+        if (records == null || records.isEmpty()) {
             return;
         }
+        // 旧语义：只有非空记录才推进 row 的覆盖游标 / entryCount；trailing 空记录不落库。
+        ConsumerRecord<String, OrderOffsetSeqBatch> lastNonEmpty = null;
+        for (ConsumerRecord<String, OrderOffsetSeqBatch> record : records) {
+            if (isNonEmpty(record)) {
+                lastNonEmpty = record;
+            }
+        }
+        if (lastNonEmpty == null) {
+            return;
+        }
+        ensureOrderInputOffsetsLoaded();
+        // JSON 必须聚合本 poll 批次所有记录的所有 entry，不能只取最后一条。
+        for (ConsumerRecord<String, OrderOffsetSeqBatch> record : records) {
+            if (!isNonEmpty(record)) {
+                continue;
+            }
+            for (OrderOffsetSeq entry : record.value().getMsgList()) {
+                if (entry == null) {
+                    continue;
+                }
+                // 同一 (topic, partition) 取 max；批量内的 offset 单调递增。
+                orderInputOffsets.merge(entry.topic(), entry.partition(), entry.offset());
+            }
+        }
+        // 当前方案假定 offset-seq 固定 key=batch、只落一个分区；分区/topic 变化说明
+        // 覆盖游标的语义已失效，直接失败，避免写入错误的累计 JSON。
+        if (orderOffsetSeqTopic != null && !orderOffsetSeqTopic.equals(lastNonEmpty.topic())) {
+            throw new IllegalStateException("offset-seq topic changed: "
+                    + orderOffsetSeqTopic + " -> " + lastNonEmpty.topic());
+        }
+        if (orderOffsetSeqPartition >= 0
+                && orderOffsetSeqPartition != lastNonEmpty.partition()) {
+            throw new IllegalStateException("offset-seq partition changed: "
+                    + orderOffsetSeqPartition + " -> " + lastNonEmpty.partition());
+        }
+        // coverage 游标只增不减：consumer 重试/重启从更早 offset 重读时不回退。
+        long kafkaOffset = Math.max(orderLastOffsetSeqKafkaOffset, lastNonEmpty.offset());
+        OffsetSeqWatermark watermark = base(ORDER_MODULE, lastNonEmpty.topic(),
+                lastNonEmpty.partition(), kafkaOffset, orderSeqWatermarks.opSeq(),
+                lastNonEmpty.value().getMsgList().size());
+        watermark.setSendFreezeSeq(orderSeqWatermarks.sendFreezeSeq());
+        watermark.setRecvFreezeAckSeq(orderSeqWatermarks.recvFreezeAckSeq());
+        watermark.setSendSettleSeq(orderSeqWatermarks.sendSettleSeq());
+        watermark.setRecvSettleAckSeq(orderSeqWatermarks.recvSettleAckSeq());
+        watermark.setPartitionOffsetsJson(orderInputOffsets.toJson());
+        archiveService.archive(watermark);
+        orderLastOffsetSeqKafkaOffset = kafkaOffset;
+        orderOffsetSeqTopic = lastNonEmpty.topic();
+        orderOffsetSeqPartition = lastNonEmpty.partition();
+    }
+
+    private static boolean isNonEmpty(ConsumerRecord<String, OrderOffsetSeqBatch> record) {
+        return record != null && record.value() != null
+                && !record.value().getMsgList().isEmpty();
+    }
+
+    /** 首次处理 order 消息时从已有 row 恢复累计 map 与覆盖游标。 */
+    private void ensureOrderInputOffsetsLoaded() {
+        if (orderInputOffsetsLoaded) {
+            return;
+        }
+        OffsetSeqWatermarkView row = archiveService.latest(ORDER_MODULE);
+        if (row != null) {
+            orderInputOffsets.mergeAll(OrderInputOffsets.fromJson(row.partitionOffsetsJson()));
+            orderLastOffsetSeqKafkaOffset = row.kafkaOffset();
+            orderOffsetSeqPartition = row.partitionNo();
+            orderOffsetSeqTopic = row.topic();
+        }
+        orderInputOffsetsLoaded = true;
     }
 
     public void onAccountOffsetSeq(List<ConsumerRecord<String, AccountOffsetSeqBatch>> records) {
