@@ -1368,8 +1368,7 @@ reason）；`Error(40)`；`AckTimeout(41)`；`Pong(43)`。`Order` 中 int64 字�
   和 `max-message-bytes` 共同限制，超出自动拆帧；`ack-batch-size=1` 可关闭批量用于 A/B。
 - **实测**（100 万单、128 连接、inflight=100、同机 4 核 8 线程、隔离 Kafka 下游）：
   JSON + 逐条 ack 约 **40k/s**；SBE + 逐条 ack 约 **44k/s**；SBE + 批量 ack（batch=64）
-  约 **108k/s**，平均每帧约 33~35 条 ack。详见
-  [`loadtest/TEST-REPORT-WS-SBE-1M.md`](loadtest/TEST-REPORT-WS-SBE-1M.md)。
+  约 **108k/s**，平均每帧约 33~35 条 ack。
 
 - **ack 语义**：`orderAck success=true` 只表示请求通过币币模块同步校验并写入下单 / 撤单
   Disruptor（进入 ingress ring），不代表 Kafka ack、委托受理、冻结或成交。最终状态仍通过
@@ -1404,7 +1403,7 @@ reason）；`Error(40)`；`AckTimeout(41)`；`Pong(43)`。`Order` 中 int64 字�
   - 开启下游（100 万单，128 连接，SBE + 批量 ack，全新应用 / Kafka）：全链路 e2e 约
     **29.7k/s**，100 万单 33.7s；服务端 5.5/8 核，下游单 symbol 只占一个 Kafka 分区。
     连续 1M 轮次之间必须重启应用并重置消费组（第 3 轮曾触发 Kafka 事务超时 →
-    FatalState）。详见 [`loadtest/TEST-REPORT-WS-SBE-FULLCHAIN-1M.md`](loadtest/TEST-REPORT-WS-SBE-FULLCHAIN-1M.md)。
+    FatalState）。
 - **配置**：`app.websocket.trading.*`（端点、限流、pending 上限、ack 超时、ack 批量条数、
   实例 ID）和 `app.aeron.*`（channel、stream、driver 目录、term buffer、消息上限、
   stream-count）。`stream-count` 同时决定 request/ack 分片数、接收
