@@ -158,7 +158,7 @@ public final class AccountAeronPoller implements SmartLifecycle {
         try {
             batch = codec.decodeFreezeBatch(buffer, offset, length);
         } catch (RuntimeException e) {
-            log.error("failed to decode aeron freeze batch: length={}", length, e);
+            failUndecodable("freeze", length, e);
             return;
         }
         BatchOutput output = BatchOutput.captureAeron("account-aeron-freeze", commitPipeline);
@@ -176,7 +176,7 @@ public final class AccountAeronPoller implements SmartLifecycle {
         try {
             batch = codec.decodeSettlementBatch(buffer, offset, length);
         } catch (RuntimeException e) {
-            log.error("failed to decode aeron settlement batch: length={}", length, e);
+            failUndecodable("settlement", length, e);
             return;
         }
         BatchOutput output = BatchOutput.captureAeron(
@@ -189,6 +189,21 @@ public final class AccountAeronPoller implements SmartLifecycle {
             log.error("aeron settlement batch failed: linkSeq={}", batch.linkSeq(), e);
             running = false;
         }
+    }
+
+    /**
+     * 解码失败的 2002 / 2004 帧无法补投：静默丢弃会让该链路永久缺一个 linkSeq，
+     * epilogue 再也凑不齐连续前缀，账户主链无 fatal 地停摆。直接进 fatal，
+     * 重启后由队列同步从 WAL 回补该帧。
+     */
+    private void failUndecodable(String type, int length, RuntimeException error) {
+        if (!running) {
+            // 停机阶段 poll 到的残帧不再触发 fatal。
+            return;
+        }
+        log.error("failed to decode aeron {} batch: length={}", type, length, error);
+        running = false;
+        fatalState.markFatal("account-aeron-poller", error);
     }
 
     private void onDepositFragment(DirectBuffer buffer, int offset, int length, Header header) {

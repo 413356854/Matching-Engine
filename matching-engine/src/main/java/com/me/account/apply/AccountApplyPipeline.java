@@ -280,51 +280,67 @@ public final class AccountApplyPipeline implements SmartLifecycle {
      * {@code linkSeq == sendSettleAckSeq + 1}；冻结有真实回执，优先处理。
      * 期望号的批次 8 个结果都齐了才聚合/发出；期望号缺失而同链路已有更大的在途号时
      * 直接 fatal（链路空洞，不能跳号发）；否则 sleep 50ms（完成时会 unpark）。
+     *
+     * <p>线程退出前必须让失败可见：任何未捕获异常（链路空洞、在途表/号状态异常）都会
+     * 置 {@code running=false} 并 {@link FatalState#markFatal}。少了这一步，线程静默死亡后
+     * dispatch 仍往 slot ring 里塞批次；在途名额用尽时 poller 持 {@code accountLock}
+     * 永久 park，整条主链只能表现为 ingress 503，且没有任何 fatal 可观测。
      */
     private void epilogueLoop() {
-        while (running.get()) {
-            if (Thread.currentThread().isInterrupted()) {
-                return;
-            }
-            long nextFreeze = seqWatermarks.sendFreezeAckSeq() + 1;
-            long nextSettle = seqWatermarks.sendSettleAckSeq() + 1;
-            AccountBatchContext freeze = null;
-            AccountBatchContext settle = null;
-            if (!freezeInFlight.isEmpty()) {
-                freeze = freezeInFlight.get(nextFreeze);
-                checkLinkGap(freeze, freezeInFlight, nextFreeze, "freeze");
-                if (!freeze.isComplete()) {
-                    freeze = null;
+        try {
+            while (running.get()) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                long nextFreeze = seqWatermarks.sendFreezeAckSeq() + 1;
+                long nextSettle = seqWatermarks.sendSettleAckSeq() + 1;
+                AccountBatchContext freeze = null;
+                AccountBatchContext settle = null;
+                if (!freezeInFlight.isEmpty()) {
+                    freeze = freezeInFlight.get(nextFreeze);
+                    checkLinkGap(freeze, freezeInFlight, nextFreeze, "freeze");
+                    if (!freeze.isComplete()) {
+                        freeze = null;
+                    }
+                }
+                if (!settleInFlight.isEmpty()) {
+                    settle = settleInFlight.get(nextSettle);
+                    checkLinkGap(settle, settleInFlight, nextSettle, "settle");
+                    if (!settle.isComplete()) {
+                        settle = null;
+                    }
+                }
+                if (freeze == null && settle == null) {
+                    // 没有在途批次：epilogue 空闲等 dispatch，10ms 后再看，不空转。
+                    diagFreezeSeq = Long.MIN_VALUE;
+                    diagSettleSeq = Long.MIN_VALUE;
+                    LockSupport.parkNanos(IDLE_PARK_NANOS);
+                    continue;
+                }
+                if (freeze != null && freeze.isComplete()) {
+                    completeBatch(freeze);
+                    freezeInFlight.remove(freeze.linkSeq());
+                }
+                if (settle != null && settle.isComplete()) {
+                    completeBatch(settle);
+                    settleInFlight.remove(settle.linkSeq());
                 }
             }
-            if (!settleInFlight.isEmpty()) {
-                settle = settleInFlight.get(nextSettle);
-                checkLinkGap(settle, settleInFlight, nextSettle, "settle");
-                if (!settle.isComplete()) {
-                    settle = null;
-                }
-            }
-            if (freeze == null && settle == null) {
-                // 没有在途批次：epilogue 空闲等 dispatch，10ms 后再看，不空转。
-                diagFreezeSeq = Long.MIN_VALUE;
-                diagSettleSeq = Long.MIN_VALUE;
-                LockSupport.parkNanos(IDLE_PARK_NANOS);
-                continue;
-            }
-            if (freeze != null && freeze.isComplete()) {
-                completeBatch(freeze);
-                freezeInFlight.remove(freeze.linkSeq());
-            }
-            if (settle != null && settle.isComplete()) {
-                completeBatch(settle);
-                settleInFlight.remove(settle.linkSeq());
-            }
+        } catch (Throwable error) {
+            // 先停 pipeline：acquirePermit 每 200µs 检查 running，正在等名额的 poller
+            // 会抛 IllegalStateException 退出，而不是继续分发到没人聚合的 ring。
+            running.set(false);
+            fatalState.markFatal("account-epilogue", error);
         }
     }
 
     /**
      * 取到期望批次后立刻检查：context 为 null 且该链路仍有在途批次，就是链路空洞；
      * 表为空表示该链路还没有任何后续批次，属于正常等待。
+     *
+     * <p>同一链路的批次由 accountLock 内的 dispatch 按 linkSeq 递增顺序注册，后到的帧
+     * 不可能先于缺失号出现，因此等待不能补齐空洞；异常抛到 {@link #epilogueLoop()}
+     * 的外层 catch，由它统一进入 fatal。
      */
     private void checkLinkGap(AccountBatchContext context,
                               ConcurrentSkipListMap<Long, AccountBatchContext> inFlight,
@@ -434,31 +450,35 @@ public final class AccountApplyPipeline implements SmartLifecycle {
 
     @Override
     public void stop() {
-        if (!running.compareAndSet(true, false)) {
-            return;
-        }
-        // poller 已先停（phase 60）；epilogue 继续把在途批次聚合/发完，再关 handler。
+        boolean wasRunning = running.getAndSet(false);
         Thread epilogue = epilogueThread;
         if (epilogue != null) {
             LockSupport.unpark(epilogue);
         }
-        awaitInFlightEmpty(properties.quiesceTimeoutMs());
-        if (epilogue != null) {
-            try {
-                epilogue.join(TimeUnit.SECONDS.toMillis(5));
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            if (epilogue.isAlive()) {
-                epilogue.interrupt();
+        if (wasRunning) {
+            // poller 已先停（phase 60）；epilogue 继续把在途批次聚合/发完，再关 handler。
+            awaitInFlightEmpty(properties.quiesceTimeoutMs());
+            if (epilogue != null) {
+                try {
+                    epilogue.join(TimeUnit.SECONDS.toMillis(5));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                if (epilogue.isAlive()) {
+                    epilogue.interrupt();
+                }
             }
         }
+        // fatal 路径已把 running 置 false、epilogue 线程自行退出，这里仍要释放 handler 线程。
         stopDisruptors();
     }
 
+    /** 每个 Disruptor 只 shutdown 一次；halt 之后若仍有 backlog，再次 shutdown 会死等。 */
     private void stopDisruptors() {
-        for (Disruptor<SlotEvent> disruptor : disruptors) {
+        for (int index = 0; index < SLOTS; index++) {
+            Disruptor<SlotEvent> disruptor = disruptors[index];
             if (disruptor != null) {
+                disruptors[index] = null;
                 disruptor.shutdown();
             }
         }

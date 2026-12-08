@@ -26,9 +26,12 @@ import org.slf4j.LoggerFactory;
  * {@link OrderOperationService#executeFreezeResultsOrdered}。同一 symbol 的回执始终进入
  * 同一 ring，保持顺序；不同 symbol 的撮合并行（订单簿以 OrderBook 实例为锁）。
  *
- * <p>对标序列顺序仍由 poller 保证：重复 / 跳号检查在 {@link #dispatch} 内按到达顺序执行。
- * 接收水位由连续完成序列器推进：handler 可能乱序完成，只有 [lastApplied+1..] 连续完成
- * 后才更新 {@link OrderSeqWatermarks#observeRecvFreezeAckSeq}，快照等待的水位因此不会
+ * <p>对标序列顺序仍由 poller 保证：重复检查在 {@link #dispatch} 内按到达顺序执行；
+ * 跳号（缺帧）不能再继续投递——{@link OrderSeqWatermarks#recvFreezeAckSeq} 只在连续
+ * 前缀上推进，缺一个号会让水位永久停滞、applied 无界增长。dispatch 遇到跳号直接
+ * 标记 fatal 并抛出，等待重启后的队列同步回补。接收水位由连续完成序列器推进：
+ * handler 可能乱序完成，只有 [lastApplied+1..] 连续完成后才更新
+ * {@link OrderSeqWatermarks#observeRecvFreezeAckSeq}，快照等待的水位因此不会
  * 越过尚未应用的 linkSeq。
  */
 public final class OrderFreezeAckDispatcher {
@@ -144,8 +147,16 @@ public final class OrderFreezeAckDispatcher {
             return;
         }
         if (linkSeq > lastDispatched + 1) {
-            log.warn("aeron freeze ack link gap: expected linkSeq={}, actual={}",
-                    lastDispatched + 1, linkSeq);
+            // 2003 在同一 stream 内按 linkSeq 顺序到达，缺号说明帧已丢失（解码失败 / 损坏）。
+            // 继续投递只会让 recvFreezeAckSeq 永久停在缺号前：订单停在 ACCEPTED、资金被锁、
+            // 快照永不静止，applied 无界增长。直接 fatal，重启后由队列同步从账户 WAL 回补。
+            IllegalStateException gap = new IllegalStateException(
+                    "aeron freeze ack linkSeq gap: expected=" + (lastDispatched + 1)
+                            + ", actual=" + linkSeq + ", recvFreezeAckSeq="
+                            + seqWatermarks.recvFreezeAckSeq());
+            failed = true;
+            fatalState.markFatal("order-ack-dispatcher", gap);
+            throw gap;
         }
         lastDispatched = linkSeq;
 

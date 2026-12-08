@@ -126,6 +126,26 @@ class AccountApplyPipelineTest {
     }
 
     @Test
+    void linkSeqGapMarksFatalAndStopsEpilogue() throws Exception {
+        when(accountService.apply(any())).thenAnswer(invocation -> {
+            FundsCommand command = invocation.getArgument(0);
+            return AccountApplyResult.success(flow(command.userId()));
+        });
+        pipeline.setCompleter(new RecordingCompleter(seq, 1));
+        pipeline.start();
+
+        // 期望 linkSeq=1（sendFreezeAckSeq=0），直接投 2：同链路已有在途号但缺 1。
+        pipeline.dispatchFreeze(2L, freezeBatch(2L, 2, "BTC-USDT"), output());
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!fatalState.isFatal() && System.nanoTime() < deadline) {
+            Thread.sleep(1L);
+        }
+        assertTrue(fatalState.isFatal(), "link gap must enter fatal");
+        assertFalse(pipeline.isRunning(), "epilogue must stop the pipeline on fatal");
+    }
+
+    @Test
     void multiUserSettlementIsRejectedForParallelPath() {
         TradeSettlementCommand command = new TradeSettlementCommand("s:1", List.of(new TradeSettlementCommand.SettlementLeg(
                                 1L, "USDT", FundsLogType.TRADE_SETTLE_OUT, 100L),

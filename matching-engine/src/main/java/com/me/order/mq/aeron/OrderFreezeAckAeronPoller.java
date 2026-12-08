@@ -49,6 +49,7 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
     private final AeronCodec codec;
     private final QueueBacklogStats queues;
     private final OrderQueueGate queueGate;
+    private final FatalState fatalState;
     private final OrderFreezeAckDispatcher dispatcher;
 
     private volatile Subscription subscription;
@@ -70,6 +71,7 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
         this.codec = codec;
         this.queues = queues;
         this.queueGate = queueGate;
+        this.fatalState = fatalState;
         this.dispatcher = new OrderFreezeAckDispatcher(
                 operationService, commitPipeline, queues, seqWatermarks, fatalState);
     }
@@ -122,7 +124,14 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
         try {
             batch = codec.decodeFreezeResultBatch(buffer, offset, length);
         } catch (RuntimeException e) {
-            log.error("failed to decode aeron freeze ack: length={}", length, e);
+            // 解不出来的 2003 帧无法补投：丢掉会让 recvFreezeAckSeq 永久停在缺号前
+            //（订单停在 ACCEPTED、资金被锁、快照永不静止）。直接 fatal，重启后由队列同步
+            // 从账户 WAL 回补该帧。
+            if (running) {
+                log.error("failed to decode aeron freeze ack: length={}", length, e);
+                running = false;
+                fatalState.markFatal("order-freeze-ack-poller", e);
+            }
             return;
         }
         try {
@@ -130,9 +139,11 @@ public final class OrderFreezeAckAeronPoller implements SmartLifecycle {
             dispatcher.dispatch(batch);
         } catch (RuntimeException e) {
             if (running) {
+                // 跳号时 dispatcher 已标记 fatal；其余 dispatch 失败同样不能静默停 poller。
                 log.error("order freeze ack dispatch failed: linkSeq={}", batch.linkSeq(), e);
+                running = false;
+                fatalState.markFatal("order-freeze-ack-poller", e);
             }
-            running = false;
         }
     }
 
