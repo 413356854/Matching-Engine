@@ -52,6 +52,8 @@ import com.me.shared.order.OrderCommandBatch;
 import com.me.shared.order.OrderHistoryEvent;
 import com.me.shared.order.OrderPlacedEvent;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -364,9 +366,11 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             // 3) 保存 + 校验：只有保存成功的订单才产生冻结命令；按输入 record 分组，
             //    同一 symbol 的冻结命令顺序与下单顺序一致。
             List<RecordFreezeBatch> freezeBatches = saveAndGroup(pending, records, offsets);
-            // 4) 每条有冻结账单的输入 record 分配一个发送账户冻结序列号，只编码出站消息；
-            //    真正的 Aeron offer 由单线程 sender 按 FIFO 发送。
-            long maxFreezeLinkSeq = collectFreezeOffers(freezeBatches, output, offers);
+            // 4) 每条输入 record 都写一条委托 WAL：有冻结命令的写 FREEZE 记录并分配
+            //    发送账户冻结序列号；全部被拒绝的写无输出记录（只有 KafkaInputRef），
+            //    保证 orderSeq 在 WAL 中连续。真正的 Aeron offer 由单线程 sender 按 FIFO 发送。
+            long maxFreezeLinkSeq = collectFreezeOffers(
+                    records, offsets, freezeBatches, output, offers);
             // 下单链路的冻结账单已由 sendFreeze 走 Aeron；这里只剩 offset-seq。
             // 撮合对、结算命令、委托历史属于冻结回执之后的链路，保持空。
             OrderOperationResult result = new OrderOperationResult(
@@ -374,7 +378,8 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             bufferOutputs(output, result);
             // 5) offset-seq 必须先等本批 WAL 写进序列号模块（页缓存即可，按 seq 模块定义），
             //    否则恢复时 JSON/offset 会领先 WAL，起点跳过尚未落 WAL 的输入。
-            //    gate 只覆盖有 WAL 输出的 record；全部被拒绝的批次没有状态变化，无需等待。
+            //    gate 只能用 FREEZE linkSeq 表达；无冻结输出的输入 record 仍写无输出 WAL，
+            //    但没有状态变化，offset-seq 不必等它。
             if (maxFreezeLinkSeq > 0L) {
                 output.durabilityGate(durabilityGate(
                         ModuleId.ORDER, LinkType.FREEZE.id(), maxFreezeLinkSeq));
@@ -457,20 +462,27 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     }
 
     /**
-     * 发送冻结账单：每条有冻结输出的输入 record 分配一个发送账户冻结序列号，
-     * 同一份 WAL 记录先发序列号模块再发账户模块；冻结只有 Aeron 一条路径。
-     */
-    /**
-     * 发送冻结账单，返回本批分配到的最大 freeze linkSeq（0 表示本批没有 WAL 输出）。
+     * 发送冻结账单，返回本批分配到的最大 freeze linkSeq（0 表示本批没有 FREEZE 输出）。
+     *
+     * <p>每个输入 record 必须写一条 WAL：有冻结命令的写 FREEZE 记录（带 2002 账单）；
+     * 全部命令被拒绝的写一条只有 {@code KafkaInputRef}、无输出的 INPUT_APPLIED 记录。
+     * 这样 orderSeq 在 WAL 中连续，快照可以直接用 {@code maxOpSeq >= orderSeq} 判断追平。
      *
      * <p>返回值用于给本批 Kafka 输出（offset-seq）挂 durability gate：gate 覆盖到该
      * linkSeq 后，committer 才发送 offset-seq，保证「WAL 先于 offset-seq」。
      */
-    private long collectFreezeOffers(List<RecordFreezeBatch> batches, BatchOutput output,
+    private long collectFreezeOffers(List<ConsumerRecord<String, OrderCommandBatch>> records,
+                                     List<OrderOffsetSeq> offsets,
+                                     List<RecordFreezeBatch> batches,
+                                     BatchOutput output,
                                      List<PendingOffer> offers) {
-        if (batches.isEmpty() || !output.live()) {
-            // 回放只重建状态：不分配 sendFreezeSeq、不发 2002。
+        if (!output.live() || records.isEmpty()) {
+            // 回放只重建状态：不分配 sendFreezeSeq、不发 2002、不写 WAL。
             return 0L;
+        }
+        Map<Long, RecordFreezeBatch> batchByOpSeq = new HashMap<>(batches.size() * 2);
+        for (RecordFreezeBatch batch : batches) {
+            batchByOpSeq.put(batch.input().orderSeq(), batch);
         }
         long maxLinkSeq = 0L;
         // 不同 symbol 可并行处理，但 linkSeq 分配 + 2002 FIFO 入队必须全局串行，
@@ -480,7 +492,13 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             // 队列关闭时不得分配 sendFreezeSeq / 产出 2002 账单；检查紧贴分配点，
             // 回放走 discard 不经过这里。
             requireQueueEnabled("freeze");
-            for (RecordFreezeBatch batch : batches) {
+            for (OrderOffsetSeq input : offsets) {
+                RecordFreezeBatch batch = batchByOpSeq.get(input.orderSeq());
+                if (batch == null) {
+                    // 全部命令被拒绝：没有冻结账单，但仍写一条无输出 WAL，保持 opSeq 连续。
+                    offers.add(freezeAeronPublisher.prepareInputOnly(input));
+                    continue;
+                }
                 long linkSeq = seqWatermarks.nextSendFreezeSeq();
                 maxLinkSeq = Math.max(maxLinkSeq, linkSeq);
                 // 同一份冻结账单先作为 WAL 记录发序列号模块（2001）持久化，
@@ -842,7 +860,7 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
                     settlements, historyEvents);
             bufferOutputs(output, result);
             // offset-seq / 委托历史必须晚于本批解冻结算的 WAL（P0-1）；
-            // 没有解冻输出的撤单批次没有 WAL，也不会改变状态，无需等待。
+            // 没有解冻输出的撤单输入仍写无输出 WAL，但不改状态，无需等待。
             if (maxSettleLinkSeq > 0L) {
                 output.durabilityGate(durabilityGate(
                         ModuleId.ORDER, LinkType.SETTLE.id(), maxSettleLinkSeq));
@@ -877,7 +895,9 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     @Override
     public void offerFreeze(PendingOffer offer) {
         freezeAeronPublisher.offerSeqFrame(offer.seqFrame(), offer.opSeq());
-        freezeAeronPublisher.offerFreezeFrame(offer.targetFrame(), offer.opSeq());
+        if (offer.sendsTarget()) {
+            freezeAeronPublisher.offerFreezeFrame(offer.targetFrame(), offer.opSeq());
+        }
     }
 
     /** 执行一条清算 offer：先发序列号模块的 WAL，再发账户模块的清算账单。 */
@@ -983,38 +1003,50 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
     }
 
     /**
-     * 撤单解冻清算走 Aeron：按来源撤单 record 各发一条 SETTLE WAL 记录 + 账户账单。
-     * 与冻结回执链路不同，撤单没有对应的对端输入 ack，inputRef 用原始撤单 Kafka 位置。
+     * 撤单链路的出站 WAL / 清算账单：每个撤单输入 record 写一条委托 WAL。
+     *
+     * <p>有解冻命令时写 SETTLE 记录、分配 sendSettleSeq 并发 2004 账单；全部命令不可撤
+     * 时写一条只有 {@code KafkaInputRef}、无输出的 INPUT_APPLIED 记录，保证 orderSeq
+     * 在 WAL 中连续。同一 record 的多条撤单命令合并到同一个 2004 批次 / WAL 记录，
+     * 避免同一 opSeq 出现多条 WAL。
+     *
+     * <p>与冻结回执链路不同，撤单没有对端输入 ack，inputRef 用原始撤单 Kafka 位置。
      */
     private long collectCancelOffers(List<ConsumerRecord<String, OrderCancelBatch>> records,
                                      List<OrderOffsetSeq> offsets,
                                      List<RecordSettlement> settlements,
                                      BatchOutput output) {
-        if (!output.live() || settlements.isEmpty()) {
-            // 回放只重建状态：不分配 sendSettleSeq、不发 2004 解冻账单。
+        if (!output.live() || records.isEmpty()) {
+            // 回放只重建状态：不分配 sendSettleSeq、不发 2004 解冻账单、不写 WAL。
             return 0L;
+        }
+        // 同一输入 record 的多条撤单结果合并，按 record 身份索引。
+        Map<ConsumerRecord<String, OrderCancelBatch>, List<TradeSettlementCommand>> byRecord =
+                new IdentityHashMap<>();
+        for (RecordSettlement item : settlements) {
+            byRecord.computeIfAbsent(item.source().record(), ignored -> new ArrayList<>())
+                    .addAll(item.settlements());
         }
         long maxLinkSeq = 0L;
         settleSeqLock.lock();
         try {
-            // 队列关闭时不得分配 sendSettleSeq / 产出 2004 解冻账单；检查紧贴分配点。
-            requireQueueEnabled("settle");
-            List<PendingSettlement> pendings = new ArrayList<>(settlements.size());
-            for (RecordSettlement item : settlements) {
-                int index = indexOfRecord(records, item.source().record());
-                if (index < 0) {
-                    throw new IllegalStateException(
-                            "cancel settlement source record not in batch");
-                }
+            List<PendingSettlement> pendings = new ArrayList<>(records.size());
+            for (int index = 0; index < records.size(); index++) {
+                ConsumerRecord<String, OrderCancelBatch> record = records.get(index);
                 OrderOffsetSeq input = offsets.get(index);
-                long linkSeq = seqWatermarks.nextSendSettleSeq();
+                List<TradeSettlementCommand> commands = byRecord.get(record);
+                boolean hasOutput = commands != null && !commands.isEmpty();
+                if (hasOutput) {
+                    // 队列关闭时不得分配 sendSettleSeq / 产出 2004 解冻账单；检查紧贴分配点。
+                    requireQueueEnabled("settle");
+                }
+                long linkSeq = hasOutput ? seqWatermarks.nextSendSettleSeq() : 0L;
                 maxLinkSeq = Math.max(maxLinkSeq, linkSeq);
-                String symbol = item.source().command().symbol();
                 // 锁内只分配 linkSeq；Fory / WAL / 2004 帧编码下沉到 sender 线程。
                 pendings.add(new PendingSettlement(PendingSettlement.Source.CANCEL,
-                        input.orderSeq(), 0L, symbol, linkSeq,
+                        input.orderSeq(), 0L, cancelSymbol(record), linkSeq,
                         TopicIds.topicId(input.topic()), input.partition(), input.offset(),
-                        item.settlements()));
+                        hasOutput ? commands : List.of()));
             }
             settlementOfferSender.enqueue(pendings);
         } finally {
@@ -1023,13 +1055,15 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
         return maxLinkSeq;
     }
 
-    private static int indexOfRecord(List<?> records, Object target) {
-        for (int index = 0; index < records.size(); index++) {
-            if (records.get(index) == target) {
-                return index;
-            }
+    /** 撤单输入 record 的 symbol：优先 record key，缺失时回退批内第一条命令。 */
+    private static String cancelSymbol(ConsumerRecord<String, OrderCancelBatch> record) {
+        String symbol = record.key();
+        if (symbol != null && !symbol.isBlank()) {
+            return symbol;
         }
-        return -1;
+        OrderCancelBatch batch = record.value();
+        return batch == null || batch.getMsgList().isEmpty()
+                ? "" : batch.getMsgList().get(0).symbol();
     }
 
     private static List<PendingCancel> flattenCancels(

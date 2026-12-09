@@ -10,12 +10,11 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
-import java.util.function.BooleanSupplier;
-import java.util.function.LongSupplier;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -40,11 +39,14 @@ import org.springframework.context.SmartLifecycle;
  * {@link BatchOutput#enqueue()} 触发，因此队列顺序 == seq 分配顺序 == 状态推进顺序；
  * committer 单线程取包，提交顺序与入队顺序一致。
  *
- * <p><b>回放过滤</b>：队列开关关闭（重启 / WAL 回放）时，入队包如果携带 opSeq 且
- * {@code opSeq <= tb_offset_seq 中本模块的 op_seq}，说明该输出已被归档消费，直接丢弃、
- * 不进入队列；水位之后的回放输出照常入队，等队列开关打开后投递。表里没有本模块记录
- * （取不到 / null）表示尚未消费过，放行。过滤必须在入队时判定：回放结束时开关先于
- * committer 排空打开。
+ * <p><b>两段式 offset-seq</b>：{@link SendPackage#markers()} 不随普通记录立即发送；
+ * committer 先发普通记录，等本包全部 broker-ack 后按包顺序补发 marker。因此
+ * offset-seq 出现在 Kafka 等价于同包业务输出已交付，admin 的
+ * {@code tb_offset_seq.op_seq} 才能作为“输出已归档”的可靠游标。
+ *
+ * <p><b>回放输出（at-least-once）</b>：启动回放期间 committer 照常投递全部回放输出，
+ * 不按 {@code tb_offset_seq.op_seq} 丢弃已归档的包；已经归档过的输出会重复投递，
+ * 由 QuestDB 下游按主键 / 业务键去重。回放永远不会因归档游标不精确而漏发输出。
  *
  * <p><b>背压</b>：队列有界（默认 32），满时 {@code put()} 阻塞持有模块锁的消费线程
  * （service 在锁内调用 {@link BatchOutput#enqueue()}），不拒绝、不超时；
@@ -87,13 +89,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     private final ConcurrentHashMap<TopicPartition, Long> sentOffsets = new ConcurrentHashMap<>();
     /** (module, linkType) → 最近一次查到的持久化水位；水位单调，只由 committer 线程读写。 */
     private final Map<WatermarkKey, Long> durableLinkSeqCache = new HashMap<>();
-    /** 模块队列开关（account / order 的 AccountQueueGate / OrderQueueGate）。 */
-    private final BooleanSupplier queueOpen;
-    /** 读取 tb_offset_seq 中本模块已归档的 op_seq；没有记录时返回 0。 */
-    private final LongSupplier archivedOpSeqSupplier;
-    /** 归档水位缓存；恢复期 admin consumer 尚未启动，该值不会变化。 */
-    private final Object archivedOpSeqMonitor = new Object();
-    private volatile long archivedOpSeq = Long.MIN_VALUE;
     private final AtomicBoolean running = new AtomicBoolean();
 
     /**
@@ -107,6 +102,12 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     private long enqueuedPackages;
     private long committedPackages;
     private boolean committerStalled;
+    /**
+     * 等本包普通记录全部 broker-ack 后才发送的 offset-seq 标记，按包的提交顺序排列。
+     *
+     * <p>只有 committer 线程发送 / 移除；producer 回调只更新每个元素的完成计数。
+     */
+    private final ConcurrentLinkedQueue<PendingMarkers> markerQueue = new ConcurrentLinkedQueue<>();
 
     private volatile KafkaProducer<String, Object> producer;
     private volatile Thread committerThread;
@@ -117,9 +118,7 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                                 int queueCapacity,
                                 int maxPackagesPerTransaction,
                                 DurabilityGateService gateService,
-                                QueueBacklogStats queues,
-                                BooleanSupplier queueOpen,
-                                LongSupplier archivedOpSeqSupplier) {
+                                QueueBacklogStats queues) {
         if (queueCapacity <= 0) {
             throw new IllegalArgumentException("queue capacity must be positive: " + queueCapacity);
         }
@@ -130,8 +129,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         this.name = name;
         this.clientFactory = clientFactory;
         this.fatalState = fatalState;
-        this.queueOpen = queueOpen;
-        this.archivedOpSeqSupplier = archivedOpSeqSupplier;
         this.gateService = gateService;
         this.queues = queues;
         // 非公平锁：入队顺序由 service 的模块锁串行保证，与锁的公平性无关；公平锁在
@@ -148,19 +145,15 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     /**
      * 入队；队列满时阻塞，不拒绝、不超时。
      *
-     * <p>由 {@link BatchOutput#enqueue()} 在 service 的 accountLock / orderLock 内调用：
-     * 队列顺序就是 seq 顺序和提交顺序。committer 已停止或引擎 fatal 时直接抛错，
-     * 避免把包放进一个不会再被消费的队列。
+     * <p>由 {@link BatchOutput#enqueue()} 在 service 的 accountLock / orderLock 内调用。
+     * committer 已停止或引擎 fatal 时直接抛错，避免把包放进一个不会再被消费的队列。
+     *
+     * <p>回放包也照常入队（at-least-once）：不按 {@code tb_offset_seq} 丢弃已归档输出，
+     * 重复行由下游按主键/业务键去重。
      */
     public void enqueue(SendPackage pkg) throws InterruptedException {
         if (!running.get() || fatalState.isFatal()) {
             throw new IllegalStateException("[" + name + "] committer is not running");
-        }
-        // 回放输出过滤必须在入队时判定：回放结束时 SeqQueueService 会打开队列开关，
-        // 已入队的包随后才被 committer 线程取出；若等到 send 前再读开关，回放输出
-        // 会被当成在线输出发出。
-        if (shouldFilterReplayOutput(pkg)) {
-            return;
         }
         // 先计数再 put：flush 的目标包数必须覆盖已经决定入队的包，
         // 否则 flush 可能在 put 完成前看到 queue 为空而提前返回。
@@ -177,43 +170,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                 flushMonitor.notifyAll();
             }
             throw e;
-        }
-    }
-
-    /**
-     * 回放输出过滤：队列开关关闭（重启 / WAL 回放阶段）时，已经归档的输出不再重复投递。
-     *
-     * <p>判据是包上的 {@code opSeq} 与 {@code tb_offset_seq} 中本模块已归档的
-     * {@code op_seq}：
-     * {@code opSeq <= op_seq} → 丢弃；{@code opSeq > op_seq} → 正常入队，由 committer
-     * 在队列开关打开后照常发出。表里没有本模块记录（未消费过）时返回 0，不过滤任何包。
-     *
-     * <p>在线批次不携带 opSeq（为 0），且队列开关为 true，天然不进入过滤。
-     */
-    boolean shouldFilterReplayOutput(SendPackage pkg) {
-        if (queueOpen.getAsBoolean()) {
-            return false;
-        }
-        long archived = archivedOpSeq();
-        return pkg.opSeq() > 0 && pkg.opSeq() <= archived;
-    }
-
-    /**
-     * 读取并缓存 {@code tb_offset_seq.op_seq}。
-     *
-     * <p>回放发生在 Kafka consumer 启动之前，恢复期内归档水位不会变化，因此只需要
-     * 查询一次；首次过滤（队列开关关闭）时才访问数据库，正常在线启动不增加查询。
-     */
-    private long archivedOpSeq() {
-        long cached = archivedOpSeq;
-        if (cached != Long.MIN_VALUE) {
-            return cached;
-        }
-        synchronized (archivedOpSeqMonitor) {
-            if (archivedOpSeq == Long.MIN_VALUE) {
-                archivedOpSeq = archivedOpSeqSupplier.getAsLong();
-            }
-            return archivedOpSeq;
         }
     }
 
@@ -285,6 +241,7 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             committedPackages = 0;
             committerStalled = false;
         }
+        markerQueue.clear();
         // 重启时序列号模块可能换了实现 / 恢复了更早的快照，缓存不能跨进程生命周期复用。
         durableLinkSeqCache.clear();
         // 与 REST 下单入口同款 linger / batch.size，但使用独立的 committer 缓冲区
@@ -301,12 +258,15 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         List<SendPackage> pending = new ArrayList<>();
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
+                // 普通记录 ack 完成的包，按提交顺序补发 offset-seq 标记。
+                drainReadyMarkers();
                 if (!drainQueue(pending)) {
                     continue;
                 }
                 while (!pending.isEmpty() && running.get()
                         && !Thread.currentThread().isInterrupted()) {
                     commitHead(pending, Math.min(pending.size(), maxPackagesPerTransaction));
+                    drainReadyMarkers();
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -389,6 +349,8 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                 // 持久化 gate 在 committer 线程、真正 send 之前执行；业务线程
                 // 已经释放模块锁，避免把 seq fsync 等待带进 accountLock / orderLock。
                 awaitDurable(pkg.gate());
+                // 先登记标记，再发普通记录：回调可能在 send 返回前完成。
+                PendingMarkers markers = registerMarkers(pkg);
                 for (ProducerRecord<String, Object> record : pkg.records()) {
                     // 与下单入口一致：只把 record 放入 producer 缓冲，不等待 broker ack。
                     // 异步失败时 producer 内部重试已耗尽，record 不可能再送达；继续运行
@@ -400,6 +362,11 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                             if (running.get()) {
                                 fatalState.markFatal(name, error);
                             }
+                            if (markers != null) {
+                                markers.fail();
+                            }
+                        } else if (markers != null) {
+                            markers.ackOne();
                         }
                     });
                 }
@@ -413,6 +380,55 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             fatalState.markFatal(name, e);
             clearPending();
             running.set(false);
+        }
+    }
+
+    /** 包内有 offset-seq 标记时登记，等普通记录全部 ack 后由 committer 发送。 */
+    private PendingMarkers registerMarkers(SendPackage pkg) {
+        if (pkg.markers().isEmpty()) {
+            return null;
+        }
+        PendingMarkers markers = new PendingMarkers(pkg.markers(), pkg.records().size());
+        markerQueue.add(markers);
+        return markers;
+    }
+
+    /**
+     * 按包的提交顺序补发已就绪的 offset-seq 标记；队首未 ack 时不越过它。
+     *
+     * <p>这样 offset-seq 记录只会在同包全部业务输出被 broker 确认后出现，admin 侧的
+     * {@code tb_offset_seq.op_seq} 才能作为“输出已归档”的可靠游标。
+     */
+    private void drainReadyMarkers() {
+        while (running.get() && !Thread.currentThread().isInterrupted()) {
+            if (fatalState.isFatal()) {
+                return;
+            }
+            PendingMarkers head = markerQueue.peek();
+            if (head == null || !head.ready()) {
+                return;
+            }
+            markerQueue.poll();
+            if (head.failed()) {
+                continue;
+            }
+            try {
+                for (ProducerRecord<String, Object> marker : head.markers()) {
+                    producer.send(marker, (metadata, error) -> {
+                        if (error != null) {
+                            log.error("[{}] kafka marker send failed: topic={}, key={}",
+                                    name, marker.topic(), marker.key(), error);
+                            if (running.get()) {
+                                fatalState.markFatal(name, error);
+                            }
+                        }
+                    });
+                }
+            } catch (RuntimeException e) {
+                fatalState.markFatal(name, e);
+                running.set(false);
+                return;
+            }
         }
     }
 
@@ -432,6 +448,7 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             log.warn("[{}] dropped {} queued package(s) after committer stop", name, pending.size());
         }
         pendingDepth.set(0);
+        markerQueue.clear();
         // 无论正常停机还是失败，都唤醒 flush：未提交的包不会再被提交。
         synchronized (flushMonitor) {
             committerStalled = true;
@@ -476,5 +493,49 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
 
     /** 水位缓存 key：一条链路由 (module, linkType) 唯一确定。 */
     private record WatermarkKey(ModuleId module, int linkType) {
+    }
+
+    /**
+     * 一个包待发送的 offset-seq 标记及其普通记录 ack 进度。
+     *
+     * <p>{@code remaining} 由 producer 回调递减；归零且无失败时 {@code ready} 置位，
+     * committer 按包顺序把标记发给 producer。
+     */
+    private static final class PendingMarkers {
+
+        private final List<ProducerRecord<String, Object>> markers;
+        private final AtomicInteger remaining;
+        private volatile boolean ready;
+        private volatile boolean failed;
+
+        private PendingMarkers(List<ProducerRecord<String, Object>> markers, int recordCount) {
+            this.markers = markers;
+            this.remaining = new AtomicInteger(recordCount);
+            this.ready = recordCount == 0;
+        }
+
+        private void ackOne() {
+            if (remaining.decrementAndGet() == 0 && !failed) {
+                ready = true;
+            }
+        }
+
+        private void fail() {
+            failed = true;
+            // 让 committer 直接跳过，不阻塞后续包的标记。
+            ready = true;
+        }
+
+        private boolean ready() {
+            return ready;
+        }
+
+        private boolean failed() {
+            return failed;
+        }
+
+        private List<ProducerRecord<String, Object>> markers() {
+            return markers;
+        }
     }
 }

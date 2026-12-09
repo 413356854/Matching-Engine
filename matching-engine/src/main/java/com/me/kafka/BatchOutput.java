@@ -47,6 +47,8 @@ public final class BatchOutput {
     private static final Logger log = LoggerFactory.getLogger(BatchOutput.class);
 
     private final List<ProducerRecord<String, Object>> records = new ArrayList<>();
+    /** 等普通记录全部 broker-ack 后才发送的归档游标（offset-seq）。 */
+    private final List<ProducerRecord<String, Object>> markers = new ArrayList<>();
     private final KafkaProducer<String, Object> producer;
     private final String source;
     private final Map<TopicPartition, OffsetAndMetadata> offsets;
@@ -116,8 +118,8 @@ public final class BatchOutput {
      * 委托历史 / offset-seq 等 Kafka 记录并入队；Aeron 账单、冻结回执和链路序号分配
      * 仍由 service 的 replay 分支抑制（见 {@link #replay()}）。
      *
-     * <p>队列开关关闭期间，committer 按 {@code opSeq <= tb_offset_seq.op_seq}
-     * 过滤已经归档的输出；表里没有本模块记录时不过滤。回放批次必须携带本次输入的原始 opSeq。
+     * <p>输出按 at-least-once 全部投递：committer 不再按 {@code tb_offset_seq.op_seq}
+     * 丢弃已归档的包，重复行由下游去重。回放批次仍携带本次输入的原始 opSeq 供诊断。
      */
     public static BatchOutput replay(String source, ModuleCommitPipeline pipeline, long opSeq) {
         if (opSeq <= 0) {
@@ -176,7 +178,7 @@ public final class BatchOutput {
         if (enqueued) {
             throw new IllegalStateException("batch already enqueued: " + source);
         }
-        SendPackage pkg = new SendPackage(source, records, offsets, groupMetadata,
+        SendPackage pkg = new SendPackage(source, records, markers, offsets, groupMetadata,
                 durabilityGate, opSeq);
         try {
             pipeline.enqueue(pkg);
@@ -197,6 +199,24 @@ public final class BatchOutput {
     public <T> void sendBatchMessage(String topic, List<T> values,
                                      Function<? super List<T>, Object> wrapper) {
         sendBatchMessage(topic, BATCH_KEY, values, wrapper);
+    }
+
+    /**
+     * 把一组归档游标元素封装成批量消息，等本包普通记录全部 broker-ack 后再发送。
+     *
+     * <p>当前用于 offset-seq：只有同包业务输出都确认到 broker 后，offset-seq 才写入
+     * Kafka，回放才能把它当作“输出已归档”的可靠游标。
+     */
+    public <T> void sendDeferredBatchMessage(String topic, List<T> values,
+                                             Function<? super List<T>, Object> wrapper) {
+        if (values == null || values.isEmpty()) {
+            return;
+        }
+        for (int from = 0; from < values.size(); from += BATCH_CHUNK_SIZE) {
+            int to = Math.min(from + BATCH_CHUNK_SIZE, values.size());
+            emitDeferred(new ProducerRecord<>(topic, BATCH_KEY,
+                    wrapper.apply(values.subList(from, to))));
+        }
     }
 
     /** 把一组元素按 key 封装成批量消息；超过 {@link #BATCH_CHUNK_SIZE} 时拆成多条。 */
@@ -262,6 +282,23 @@ public final class BatchOutput {
             records.add(record);
             return;
         }
+        producer.send(record, (metadata, error) -> {
+            if (error != null) {
+                log.error("Kafka send failed asynchronously: topic={}, key={}",
+                        record.topic(), record.key(), error);
+            }
+        });
+    }
+
+    private void emitDeferred(ProducerRecord<String, Object> record) {
+        if (discard) {
+            return;
+        }
+        if (producer == null) {
+            markers.add(record);
+            return;
+        }
+        // 直连模式没有 committer 的两段式通道；offset-seq 只走模块 capture 模式。
         producer.send(record, (metadata, error) -> {
             if (error != null) {
                 log.error("Kafka send failed asynchronously: topic={}, key={}",

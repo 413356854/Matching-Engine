@@ -132,6 +132,36 @@ public final class OrderFreezeAeronPublisher implements SmartLifecycle {
                 seqFrame, accountFrame);
     }
 
+    /**
+     * 编码一条“只有输入、没有出站账单”的委托 WAL 记录。
+     *
+     * <p>每个 Kafka 输入 record 都分配了 orderSeq；即使全部命令被拒绝、没有冻结账单，
+     * 也写一条无输出的 INPUT_APPLIED 记录，保证委托 orderSeq 在 WAL 中连续。记录带
+     * {@code KafkaInputRef}，回放时按原记录重执行。
+     */
+    public PendingOffer prepareInputOnly(OrderOffsetSeq input) {
+        if (!running) {
+            throw new IllegalStateException("order freeze aeron publisher is not running");
+        }
+        WalRecord record = new WalRecord(
+                ModuleId.ORDER.id(),
+                RecordType.INPUT_APPLIED.id(),
+                0,
+                input.orderSeq(),
+                0,
+                0,
+                new KafkaInputRef(TopicIds.topicId(input.topic()),
+                        input.partition(), input.offset()),
+                List.of());
+
+        ExpandableArrayBuffer buffer = buffers.get();
+        int walLength = codec.encodeWalRecord(record, buffer, 0);
+        byte[] seqFrame = new byte[walLength];
+        buffer.getBytes(0, seqFrame, 0, walLength);
+        return new PendingOffer(PendingOffer.Kind.INPUT_ONLY, input.orderSeq(), 0,
+                seqFrame, null);
+    }
+
     /** 发送冻结 WAL 帧到序列号模块；由业务 serviceImpl 在释放 orderLock 后调用。 */
     public void offerSeqFrame(byte[] frame, long opSeq) {
         ConcurrentPublication publication = seqPublication;

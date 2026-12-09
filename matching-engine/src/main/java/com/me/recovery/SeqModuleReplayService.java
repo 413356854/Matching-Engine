@@ -68,7 +68,8 @@ import org.springframework.stereotype.Component;
  *
  * <p><b>账户 opSeq 严格连续</b>：每个账户输入都会先写 APPLY_ORDER journal 再 apply，
  * 因此 journal 的 opSeq 必须从快照水位 + 1 开始逐 +1 出现；缺号说明 WAL 不完整，直接
- * 失败。委托 opSeq 允许空洞：被拒绝的下单 / 撤单不会产生状态变化，也不写 WAL。
+ * 失败。委托每个 Kafka 输入 record 也都写一条 WAL（有账单写 FREEZE/SETTLE，全部被拒绝
+ * 写无输出的 INPUT_APPLIED），正常同样连续；回放仍允许空洞以兼容旧 WAL。
  *
  * <p><b>只回放 WAL 主段</b>：本服务只处理快照 opSeq 之后已经落 WAL 的记录，不再做
  * “已读未记尾部补放” / “pending ack 补放” / “derived ack 应用”。发送方 WAL 里有、
@@ -79,9 +80,9 @@ import org.springframework.stereotype.Component;
  *
  * <p><b>输出</b>：回放使用 {@link BatchOutput#replay(String, ModuleCommitPipeline, long)}
  * 捕获模式——Aeron 账单 / 回执 / 链路序号分配全部抑制，但 Kafka 输出（资金流水、
- * 撮合对、委托历史、offset-seq、seq-info）照常进入模块 committer。此时队列开关仍关闭，
- * committer 在入队时按「{@code opSeq <= tb_offset_seq.op_seq}」过滤已归档的输出
- * （表里没有记录时放行）；水位之后的输出在队列开关打开后照常投递。
+ * 撮合对、委托历史、offset-seq、seq-info）照常进入模块 committer，并按 at-least-once
+ * 全部投递：不按 {@code tb_offset_seq.op_seq} 丢弃已归档的包，已经归档过的输出会重复
+ * 投递，由 QuestDB 下游按主键 / 业务键去重。
  * 输出链路水位不使用“回放后取 WAL 最大值”的后置恢复：快照水位就是基线，回放过程中按
  * 每条 WAL 记录头里的 linkSeq / 输入 linkSeq 推进（{@code observeSend*}，只增不减）；
  * 快照之后没有记录时计数器保持快照值。

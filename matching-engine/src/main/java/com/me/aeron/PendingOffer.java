@@ -16,7 +16,9 @@ public record PendingOffer(Kind kind, long opSeq, long linkSeq,
     public enum Kind {
         FREEZE,
         FREEZE_ACK,
-        SETTLE
+        SETTLE,
+        /** 只有输入、没有对端账单的 WAL 记录（全部命令被拒绝的输入）。 */
+        INPUT_ONLY
     }
 
     /** 是否有对端业务模块账单；没有时只发序列号模块。 */

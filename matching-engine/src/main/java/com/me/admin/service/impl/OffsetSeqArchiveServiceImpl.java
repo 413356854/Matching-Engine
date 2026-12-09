@@ -61,19 +61,7 @@ public class OffsetSeqArchiveServiceImpl implements OffsetSeqArchiveService {
                 row.getTopic(),
                 row.getPartitionNo() == null ? 0 : row.getPartitionNo(),
                 row.getKafkaOffset() == null ? -1L : row.getKafkaOffset(),
-                row.getEntryCount() == null ? 0 : row.getEntryCount(),
                 row.getOpSeq(),
-                row.getFlowId(),
-                row.getRecvDepositSeq(),
-                row.getSendDepositResultSeq(),
-                row.getRecvFreezeSeq(),
-                row.getSendFreezeAckSeq(),
-                row.getRecvSettleSeq(),
-                row.getSendSettleAckSeq(),
-                row.getSendFreezeSeq(),
-                row.getRecvFreezeAckSeq(),
-                row.getSendSettleSeq(),
-                row.getRecvSettleAckSeq(),
                 row.getPartitionOffsetsJson());
     }
 }

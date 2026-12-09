@@ -10,7 +10,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 public record SnapshotProperties(
         /** 快照输出目录；相对路径按进程工作目录解析。 */
         @DefaultValue("./snapshots") String directory,
-        /** 等待入口锁后，内部链路排空 + committer flush 的最长时间。 */
+        /** 等待入口锁后，内部链路排空 + committer flush + 序列号 WAL 追平的最长时间。 */
         @DefaultValue("120000") long drainTimeoutMs,
         /** 获取三个入口锁的最长等待时间。 */
         @DefaultValue("30000") long entryLockTimeoutMs,

@@ -148,10 +148,11 @@ public final class OrderSettlementAeronPublisher implements SmartLifecycle {
     }
 
     /**
-     * 撤单解冻清算：把一条撤单输入 record 产生的清算命令编码成 SETTLE WAL 帧和账户账单帧。
+     * 撤单输入对应的出站帧：仅有一条输入 record，可有清算输出，也可以没有。
      *
-     * <p>撤单没有对端输入 ack，inputRef 用原始撤单 Kafka 位置。没有清算输出时返回
-     * {@code null}，由调用方跳过。
+     * <p>有清算命令时写 SETTLE WAL + 账户账单；全部命令不可撤时也写一条只有
+     * {@code KafkaInputRef}、无输出的 INPUT_APPLIED WAL，保证委托 orderSeq 在 WAL 中
+     * 连续。撤单没有对端输入 ack，inputRef 用原始撤单 Kafka 位置。
      */
     public PendingOffer prepareCancel(long opSeq, long settleLinkSeq, String symbol,
                                       int kafkaTopicId, int kafkaPartition, long kafkaOffset,
@@ -159,26 +160,32 @@ public final class OrderSettlementAeronPublisher implements SmartLifecycle {
         if (!running) {
             throw new IllegalStateException("order settlement aeron publisher is not running");
         }
-        if (settleLinkSeq <= 0 || commands == null || commands.isEmpty()) {
-            return null;
-        }
-        byte[] settlePayload = codec.encodeSettlementBatch(new AeronSettlementBatch(
-                settleLinkSeq, symbol, kafkaTopicId, kafkaPartition, kafkaOffset, commands));
+        boolean hasOutput = settleLinkSeq > 0 && commands != null && !commands.isEmpty();
+        byte[] settlePayload = hasOutput
+                ? codec.encodeSettlementBatch(new AeronSettlementBatch(
+                        settleLinkSeq, symbol, kafkaTopicId, kafkaPartition, kafkaOffset,
+                        commands))
+                : null;
         WalRecord record = new WalRecord(
                 ModuleId.ORDER.id(),
                 RecordType.INPUT_APPLIED.id(),
-                LinkType.SETTLE.id(),
+                hasOutput ? LinkType.SETTLE.id() : 0,
                 opSeq,
-                settleLinkSeq,
+                hasOutput ? settleLinkSeq : 0,
                 0,
                 new KafkaInputRef(kafkaTopicId, kafkaPartition, kafkaOffset),
-                List.of(new AeronWalOutput(
-                        properties.settleStreamId(), settleLinkSeq, 0, 1, settlePayload)));
+                hasOutput
+                        ? List.of(new AeronWalOutput(properties.settleStreamId(),
+                                settleLinkSeq, 0, 1, settlePayload))
+                        : List.of());
 
         ExpandableArrayBuffer buffer = buffers.get();
         int walLength = codec.encodeWalRecord(record, buffer, 0);
         byte[] seqFrame = new byte[walLength];
         buffer.getBytes(0, seqFrame, 0, walLength);
+        if (!hasOutput) {
+            return new PendingOffer(PendingOffer.Kind.INPUT_ONLY, opSeq, 0, seqFrame, null);
+        }
 
         byte[] settleFrame = new byte[Integer.BYTES + settlePayload.length];
         UnsafeBuffer settleBuffer = new UnsafeBuffer(settleFrame);

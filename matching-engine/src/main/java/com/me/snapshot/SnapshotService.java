@@ -6,6 +6,7 @@ import com.me.account.service.AccountOperationService;
 import com.me.account.service.AccountSeqWatermarks;
 import com.me.account.service.AccountService;
 import com.me.account.vo.AccountView;
+import com.me.aeron.SeqWatermarkClient;
 import com.me.kafka.FatalState;
 import com.me.kafka.KafkaClientProperties;
 import com.me.kafka.ModuleCommitPipeline;
@@ -18,6 +19,7 @@ import com.me.order.service.OrderEntryLocks;
 import com.me.order.service.OrderOperationService;
 import com.me.order.service.OrderSeqWatermarks;
 import com.me.order.service.OrderService;
+import com.me.seq.protocol.ModuleId;
 import com.me.snapshot.dto.AccountLinkSeqSnapshot;
 import com.me.snapshot.dto.OrderLinkSeqSnapshot;
 import com.me.snapshot.dto.ReplayCheckpoint;
@@ -78,8 +80,12 @@ import org.springframework.stereotype.Service;
  * update 路径（freeze-ack / 撤单）不冻结：改为监控同一链路两端序号相等
  * （{@code order.sendFreezeSeq == account.recvFreezeSeq}、
  * {@code account.sendFreezeAckSeq == order.recvFreezeAckSeq}）且下游队列
- * （8 个 ack ring、order-committer、settle-sender）为空，此时 update 也已静止。
+ * （8 个 ack ring、order-committer、freeze-sender、settle-sender）为空，此时 update 也已静止。
  * 最后在账户锁 + insert 锁内再 flush + 复检一次，得到真正静止的切点。
+ *
+ * <p><b>WAL 追平</b>：取切点前还要确认序列号 WAL 已持久化的最大 opSeq 覆盖
+ * 委托 / 账户的当前 seq（{@code maxOpSeq >= orderSeq / accountSeq}），避免快照水位
+ * 领先 WAL 导致恢复后缺口无法补投（见 {@link #seqWalDrained()}）。
  *
  * <p><b>复制</b>：在 accountLock、全部 symbol insert 锁（以及引擎对象锁）内复制账户、
  * 委托、订单簿和 seq 水位。复制结果全部是不可变副本，释放锁后再做校验、序列化和落盘，
@@ -109,7 +115,7 @@ public class SnapshotService {
     private final AccountBatchLock accountBatchLock;
     private final AccountApplyPipeline accountApplyPipeline;
     private final OrderSymbolLocks orderSymbolLocks;
-    /** 下游队列深度：快照用 ack ring / order-committer / settle-sender 判定 update 静止。 */
+    /** 下游队列深度：快照用 ack ring / order-committer / freeze-sender / settle-sender 判定 update 静止。 */
     private final QueueBacklogStats queueBacklog;
     private final AccountService accountService;
     private final OrderService orderService;
@@ -118,6 +124,8 @@ public class SnapshotService {
     private final OrderOperationService orderOperationService;
     private final OrderSeqWatermarks orderSeqWatermarks;
     private final AccountSeqWatermarks accountSeqWatermarks;
+    /** 序列号模块 WAL 水位：快照记录的 seq 不能领先 WAL。 */
+    private final SeqWatermarkClient seqWatermarkClient;
     private final FatalState fatalState;
     private final SnapshotProperties properties;
     private final SnapshotWriter writer;
@@ -156,6 +164,7 @@ public class SnapshotService {
             OrderOperationService orderOperationService,
             OrderSeqWatermarks orderSeqWatermarks,
             AccountSeqWatermarks accountSeqWatermarks,
+            SeqWatermarkClient seqWatermarkClient,
             FatalState fatalState,
             SnapshotProperties properties,
             SnapshotWriter writer,
@@ -177,6 +186,7 @@ public class SnapshotService {
         this.orderOperationService = orderOperationService;
         this.orderSeqWatermarks = orderSeqWatermarks;
         this.accountSeqWatermarks = accountSeqWatermarks;
+        this.seqWatermarkClient = seqWatermarkClient;
         this.fatalState = fatalState;
         this.properties = properties;
         this.writer = writer;
@@ -332,7 +342,7 @@ public class SnapshotService {
             }
 
             flushPipelines(deadline);
-            if (linksDrained() && orderUpdateDrained()) {
+            if (linksDrained() && orderUpdateDrained() && seqWalDrained()) {
                 ReentrantLock accountLock = accountBatchLock.reentrantLock();
                 // 只冻结 insert 维度：新委托被挡住；update 由 orderUpdateDrained() 监控。
                 List<ReentrantLock> orderLocks = orderSymbolLocks.insertLocks();
@@ -366,9 +376,9 @@ public class SnapshotService {
                             orderAcquired.add(orderLock);
                         }
                         if (allOrderLocks) {
-                            // 两个模块都停下来后再 flush 一次：合并事务期间可能还有包在途。
+                            // 两个模块都停下来后再 flush 一次，并确认序列号 WAL 已追平。
                             flushPipelines(deadline);
-                            if (linksDrained() && orderUpdateDrained()) {
+                            if (linksDrained() && orderUpdateDrained() && seqWalDrained()) {
                                 return capture(deadline);
                             }
                         }
@@ -420,6 +430,29 @@ public class SnapshotService {
     }
 
     /**
+     * 序列号 WAL 追平判据：快照记录的当前 seq 必须已经写进序列号模块的 WAL。
+     *
+     * <p>快照恢复以序列号 WAL 为唯一重放源；快照水位不能领先 WAL，否则重启后从快照
+     * 水位继续，对应记录却不在 WAL 里，缺口无法补投。
+     *
+     * <p>两个模块的 opSeq 都是连续写入 WAL 的：委托每个 Kafka 输入 record 都写一条
+     * 记录（有账单写 FREEZE/SETTLE，全部被拒绝写无输出的 INPUT_APPLIED），账户每个
+     * 输入批次都写一条 APPLY_ORDER journal。因此直接比较 WAL 已持久化的最大 opSeq
+     * 与内存当前 seq 即可。
+     */
+    private boolean seqWalDrained() {
+        try {
+            return seqWatermarkClient.maxOpSeq(ModuleId.ORDER)
+                            >= orderOperationService.currentSeq()
+                    && seqWatermarkClient.maxOpSeq(ModuleId.ACCOUNT)
+                            >= accountOperationService.currentSeq();
+        } catch (RuntimeException e) {
+            throw new SnapshotUnavailableException(
+                    "failed to query seq WAL watermark: " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * 委托侧 update 路径静止判据（快照不冻结 update 锁，改为监控）：
      * <ol>
      *   <li><b>两个 linkSeq 相等</b>：同一链路的两端计数相等——
@@ -427,7 +460,7 @@ public class SnapshotService {
      *       {@code account.sendFreezeAckSeq == order.recvFreezeAckSeq}（回执全部收到并应用）。
      *       注意 sendFreezeSeq 与 recvFreezeAckSeq 是不同序列，不能互相比较；</li>
      *   <li><b>下游队列为空</b>：8 个 {@code order-ack-ring-*}、{@code order-committer}
-     *       与 {@code settle-sender} 深度都为 0，没有已派发未处理或待发送的输出。</li>
+     *       与 {@code freeze-sender} / {@code settle-sender} 深度都为 0，没有已派发未处理或待发送的输出。</li>
      * </ol>
      *
      * <p>此时下单已被入口锁 + insert 锁挡住、撤单被撤单入口锁挡住，freeze-ack 也已
@@ -453,6 +486,8 @@ public class SnapshotService {
     private static boolean isOrderUpdateQueue(String name) {
         return name.startsWith(QueueBacklogStats.RING_ORDER_ACK_PREFIX)
                 || QueueBacklogStats.FIFO_ORDER_COMMIT.equals(name)
+                // 冻结 / 清算 sender 里也可能有待发的“无输出输入”WAL 记录。
+                || QueueBacklogStats.FIFO_FREEZE_SENDER.equals(name)
                 || QueueBacklogStats.FIFO_SETTLE_SENDER.equals(name);
     }
 

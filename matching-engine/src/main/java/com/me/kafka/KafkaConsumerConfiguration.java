@@ -60,7 +60,7 @@ import org.springframework.context.annotation.Configuration;
  *
  * <p>offset-seq 两条链路是 admin 审计水位：每个 poll 批次最多取
  * {@code offset-seq.max-poll-records} 条、fetch 最多等
- * {@code offset-seq.fetch-max-wait-ms}，consumer 只把批次最后一条记录写入 MySQL
+ * {@code offset-seq.fetch-max-wait-ms}，consumer 只把批次最后一条有效记录写入 MySQL
  * {@code tb_offset_seq}。
  */
 @Configuration

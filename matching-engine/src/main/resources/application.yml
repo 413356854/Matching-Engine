@@ -204,9 +204,8 @@ app:
         combine-target-records: 24
         combine-max-wait-ms: 1000
       # offset-seq 水位归档：一个 poll 批次最多 1000 条 record、fetch 最多等 1000ms；
-      # consumer 只把该批最后一条记录写入 MySQL tb_offset_seq（按 module 覆盖），
-      # 同时归档该模块 AccountSeqWatermarks / OrderSeqWatermarks 的全部 seq 水位，
-      # 其余记录仅推进消费 offset。
+      # consumer 只把该批最后一条有效记录写入 MySQL tb_offset_seq（按 module 覆盖），
+      # op_seq 取记录内最后一条映射；其余记录仅推进消费 offset。
       offset-seq:
         max-poll-records: 1000
         fetch-max-wait-ms: 1000
@@ -287,12 +286,12 @@ app:
       replication-factor: 1
 
   # 备份快照：POST /api/v1/admin/snapshots 同步触发。
-  # 快照会先拿三个入口锁，等待内部链路排空和两个 committer 的队列提交完成，
+  # 快照会先拿三个入口锁，等待内部链路排空、两个 committer 队列提交和序列号 WAL 追平，
   # 然后在账户 / 委托模块锁内复制内存，校验「委托剩余冻结 == 账户冻结」后原子写文件。
   snapshot:
     # 输出目录；相对路径按进程工作目录解析
     directory: "${SNAPSHOT_DIR:./snapshots}"
-    # 等入口批次处理完 + 内部 topic 排空 + committer flush 的总超时。
+    # 等入口批次处理完 + 内部 topic 排空 + committer flush + 序列号 WAL 追平的总超时。
     # 入口 consumer 在此期间阻塞在入口锁上，本值必须明显小于
     # app.kafka.consumer.max-poll-interval-ms（默认 600000），否则会触发 rebalance。
     drain-timeout-ms: 120000

@@ -26,7 +26,7 @@ import org.springframework.stereotype.Component;
  * 调用一次 {@link SnapshotService#createSnapshot()}。
  *
  * <h2>为什么不用 {@code @Scheduled}</h2>
- * 一次快照会阻塞等待入口锁、内部链路排空和 committer flush，最长到
+ * 一次快照会阻塞等待入口锁、内部链路排空、committer flush 和序列号 WAL 追平，最长到
  * {@code app.snapshot.drain-timeout-ms}（默认 120s）。项目里的 {@code @Scheduled}
  * 共用 Spring 默认的单线程调度器（WebSocket 盘口推送每 500ms、交易 ack 扫描每 1s），
  * 快照跑在上面会让盘口推送和 ack 超时扫描一起停摆。这里使用独立的单线程

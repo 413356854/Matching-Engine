@@ -13,7 +13,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>账户输入已全部走 Aeron：映射元素里的 Kafka topic/partition/offset 留白，改为记录
  * {@code accountSeq} 与输入 {@code linkSeq}。整批映射封装成一条批量消息（固定 key
- * {@code batch}，落同一分区），与资金流水一起由模块 committer 发送。
+ * {@code batch}，落同一分区），交给模块 committer 的两段式通道：等同包资金流水等
+ * 业务输出全部 broker-ack 后再发送。
  */
 @Component
 public class AccountOffsetSeqPublisher {
@@ -35,6 +36,7 @@ public class AccountOffsetSeqPublisher {
         if (offsets == null || offsets.isEmpty()) {
             return;
         }
-        output.sendBatchMessage(topic, offsets, AccountOffsetSeqBatch::new);
+        // 两段式：等同包业务输出 broker-ack 后再发 offset-seq。
+        output.sendDeferredBatchMessage(topic, offsets, AccountOffsetSeqBatch::new);
     }
 }
