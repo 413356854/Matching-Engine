@@ -5,8 +5,12 @@ import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 
 /**
- * 独立启动入口：连接已有 Aeron driver，接收 order(2001) / account(2007) / admin(2008)
+ * 连接外部 Aeron driver 的兼容入口：接收 order(2001) / account(2007) / admin(2008)
  * 上的 WAL 记录，并回答 2005/2006 水位查询。
+ *
+ * <p>默认独立部署请使用 {@link SeqServerMain}：driver（seq.aeron）与 receiver 在
+ * 同一进程内，业务进程崩溃不会带走 driver 的 term buffer。本类只用于连接已经存在、
+ * 由其它进程托管的 driver。
  *
  * <p>参数/环境变量：
  * <pre>

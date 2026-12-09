@@ -27,7 +27,7 @@
 | 构建工具 | Maven | **3.6.3+** | Spring Boot 4.1.2 官方最低要求；本机验证 3.9.11 |
 | 接入层 | Spring MVC / Spring WebSocket / Netty | — | REST 下单、交易对/余额/行情查询、管理端充值已实现（`/api/v1`）；盘口 WebSocket 实时推送已实现（`/ws/orderbook`）；WebSocket 下单/撤单已实现（`/ws/trade`，Aeron IPC）；Netty TCP 网关（规划） |
 | 消息 / 持久化 | Apache Kafka | broker **4.4.0** / client **4.2.2** | 直接使用 `org.apache.kafka:kafka-clients`（不引入 Spring Kafka）；下单 / 撤单命令、充值等资金命令、操作序列、资金流水、委托历史、撮合对与行情事件走 Kafka；冻结 / 清算 / 冻结回执走 **Aeron + 自研序列号 WAL**，详见「自研序列号 WAL 与并行流水线」；本地单节点已装，见「本地 Kafka 环境（4.4.0）」 |
-| 模块间传输 | Aeron | — | 冻结 / 清算 / 冻结回执（2002 / 2003 / 2004）、WAL 追加（2001 order / 2007 account / 2008 admin）与水位查询（2005 / 2006）走 Aeron IPC；默认内嵌 media driver，生产可独立部署 |
+| 模块间传输 | Aeron | — | 冻结 / 清算 / 冻结回执（2002 / 2003 / 2004）、WAL 追加（2001 order / 2007 account / 2008 admin）与水位查询（2005 / 2006）走 Aeron IPC；media driver（seq.aeron）归 seq 模块：demo 内嵌在 seq，独立部署由 `SeqServerMain` 托管 driver + receiver + WAL（业务侧 `embedded-driver=false` 只连接） |
 | 查询投影 | QuestDB（当前）/ ClickHouse / PostgreSQL | — | 异步写入，不进撮合热路径 |
 | 前端 | React + Vite + lightweight-charts | — | `web/` 演示前端（已实现）：币币交易（交易对、余额、下单、多周期 K 线、最新成交）+ 后台管理（交易对、流水、委托历史、异常订单、成交记录、K 线、备份） |
 
@@ -157,8 +157,13 @@ Kafka 负责下单 / 撤单命令、资金命令、操作序列、资金流水�
 冻结 / 清算 / 冻结回执不再依赖 Kafka，而是走 **Aeron + 自研序列号模块 WAL**；
 Kafka 承载下单 / 撤单命令、资金命令、操作序列、资金流水、委托历史、撮合对与行情。
 
-**部署**：`com.me.seq` 是独立的基础设施模块，可用 `SeqReceiverMain` 单独部署；
-demo 把它内嵌在同一进程，但业务模块只通过 Aeron 通信，不读进程内水位、不直接写
+**部署**：`com.me.seq` 是独立的基础设施模块。独立部署时由 `SeqServerMain` 在一个
+进程内同时托管 **seq.aeron media driver** 与 `SeqReceiver` + WAL：
+业务进程设置 `app.aeron.embedded-driver=false` 并连接同一个 `AERON_DIR`，只做
+Aeron 客户端；业务进程崩溃不会带走 driver 的 term buffer，seq 继续把已 offer 的
+尾部帧写入 WAL。业务进程必须同时设置 `app.seq-receiver.enabled=false`，避免与
+seq 进程重复订阅同一 stream。demo 把 driver + receiver 内嵌在同一进程（`SeqAeronHost`
++ `SeqReceiverLifecycle`），但业务模块只通过 Aeron 通信，不读进程内水位、不直接写
 WAL 文件，后续拆进程不需要改业务代码：
 
 | 流 | 方向 / 用途 |
@@ -351,10 +356,10 @@ pwsh -File .\stop-kafka.ps1
 | `me.order.cancels-batch` | 8 | 撤单批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCancelBatch`；币币 REST 经**独立撤单 Disruptor** 按「单 symbol 1000 条或 20ms」聚合，委托模块消费后撤销挂单并解冻剩余资金） |
 | `me.account.commands` | 8 | 充值 / 扣账等**非冻结**资金命令（`key=userId`，`logType` 指定业务日志类型；逐条消息） |
 | `me.match-pair-batch` | 8 | 撮合对批量消息（`key=symbol`，每个 symbol 一条，body=`MatchPairBatch`；行情模块消费生成 K 线 / 成交明细，admin 以独立消费组 `admin-user-trade` 消费并归档用户成交记录 `user_trade`，建表脚本 `doc/questdb/user_trade.sql`） |
-| `me.account.offset-seq-batch` | 8 | 账户操作全局序列（固定 `key=batch`，body=`AccountOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `accountSeq` 的映射；与资金流水 / 冻结回执 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息；offset-seq 记录在同包业务输出全部 broker-ack 后发送（两段式）；admin 消费组 `admin-account-offset-seq` 每个 poll 批次只取最后一条有效记录写入 MySQL `tb_offset_seq`（`op_seq` 取该记录内最后一条映射）；链路序号水位由快照 payload 的 `AccountLinkSeqSnapshot` 在切点记录并在恢复时还原） |
+| `me.account.offset-seq-batch` | 8 | 账户操作全局序列（固定 `key=batch`，body=`AccountOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `accountSeq` 的映射；与资金流水 / 冻结回执 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息；offset-seq 记录在本包业务输出之后直接发送（不等待 broker-ack，避免堵住单线程 committer）；admin 消费组 `admin-account-offset-seq` 每个 poll 批次只取最后一条有效记录写入 MySQL `tb_offset_seq`（`op_seq` 取该记录内最后一条映射）；链路序号水位由快照 payload 的 `AccountLinkSeqSnapshot` 在切点记录并在恢复时还原） |
 | `me.funds-batch` | 8 | 资金流水批量消息（按 userId 哈希分区，每个分区每批一条，body=`FundsFlowBatch`；8 个 admin consumer 并行归档 QuestDB） |
 | `me.order.history-batch` | 8 | 委托历史批量消息（`key=symbol`，每个 symbol 一条，body=`OrderHistoryBatch`；只包含终态：撮合完成 `FILLED`、未成交撤销 `CANCELED`、部分成交终态 `PARTIALLY_FILLED`；admin 消费并归档 QuestDB `ord_history`，建表脚本 `doc/questdb/ord_history.sql`） |
-| `me.order.offset-seq-batch` | 8 | 委托操作全局序列（固定 `key=batch`，body=`OrderOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `orderSeq` 的映射；与撮合输出 / 结算命令 / 委托历史 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息；offset-seq 记录在同包业务输出全部 broker-ack 后发送（两段式）；admin 消费组 `admin-order-offset-seq` 每个 poll 批次只取最后一条有效记录写入 MySQL `tb_offset_seq`（`op_seq` 取该记录内最后一条映射，`partition_offsets_json` 作为输入回溯游标）；链路序号水位由快照 payload 的 `OrderLinkSeqSnapshot` 在切点记录并在恢复时还原） |
+| `me.order.offset-seq-batch` | 8 | 委托操作全局序列（固定 `key=batch`，body=`OrderOffsetSeqBatch`；每个元素是输入消费记录 `(topic, partition, offset)` 与自己的 `orderSeq` 的映射；与撮合输出 / 结算命令 / 委托历史 / 消费 offset 同事务提交，供备份快照恢复后按序回溯 Kafka 消息；offset-seq 记录在本包业务输出之后直接发送（不等待 broker-ack，避免堵住单线程 committer）；admin 消费组 `admin-order-offset-seq` 每个 poll 批次只取最后一条有效记录写入 MySQL `tb_offset_seq`（`op_seq` 取该记录内最后一条映射，`partition_offsets_json` 作为输入回溯游标）；链路序号水位由快照 payload 的 `OrderLinkSeqSnapshot` 在切点记录并在恢复时还原） |
 | `me.depth` | 8 | 深度 / BBO 事件（规划；当前代码未使用） |
 
 > 下单、撤单、撮合对、委托历史按 symbol 分组（`key=symbol`），同一 symbol 的批次落在同一分区并保持顺序；资金流水按 userId 哈希分区，每个分区每批聚合一条批量消息；账户 / 委托 offset-seq 映射使用固定 `key=batch`，所有批次写入同一分区。单条批量消息最多封装 2000 个元素，超过时拆成多条。冻结 / 清算 / 冻结回执已改走 Aeron；旧的 `me.account.order-freeze-commands` / `me.account.order-freeze-commands-batch` / `me.order.freeze-results-batch` / `me.account.settlements-batch` / `me.order.freeze-results` / `me.marketdata` / `me.marketdata-batch` / `me.account.settlements` / `me.funds` topic 已删除或被 `-batch` topic 取代（行情批量 topic 现为 `me.match-pair-batch`），broker 中可能保留历史消息。
@@ -1375,12 +1380,13 @@ reason）；`Error(40)`；`AckTimeout(41)`；`Pong(43)`。`Order` 中 int64 字�
 - **ack 语义**：`orderAck success=true` 只表示请求通过币币模块同步校验并写入下单 / 撤单
   Disruptor（进入 ingress ring），不代表 Kafka ack、委托受理、冻结或成交。最终状态仍通过
   `GET /api/v1/orders` 或 `GET /api/v1/orders/by-request-id` 查询。
-- **传输**：当前与 Spring Boot 同进程，使用内嵌 Aeron media driver + `aeron:ipc`；
-  WS → 币币 request stream 1001..1001+stream-count-1，币币 → WS ack stream
-  1101..1101+stream-count-1。按 connectionId 固定分片：同一连接固定落在一个 request/ack
-  stream 上，连接内顺序不变；不同连接分摊到 N 路接收/ack poller。后续 WS 独立部署时把
-  `app.aeron.embedded-driver` 改为 false 共享 driver，或把 `channel` 改为
-  `aeron:udp?endpoint=...`。
+- **传输**：media driver（seq.aeron）归 seq 模块：单 jar demo 由 `SeqAeronHost`
+  在进程内启动，独立部署由 seq 进程的 `SeqServerMain` 托管，业务侧
+  `app.aeron.embedded-driver=false` 只做客户端连接。WS → 币币 request stream
+  1001..1001+stream-count-1，币币 → WS ack stream 1101..1101+stream-count-1。
+  按 connectionId 固定分片：同一连接固定落在一个 request/ack stream 上，连接内顺序不变；
+  不同连接分摊到 N 路接收/ack poller。后续 WS 独立部署时连接同一个 seq driver，
+  或把 `channel` 改为 `aeron:udp?endpoint=...`。
 - **失败 / 丢弃**：WS JSON 非法、未登录、限流、offer 失败立即回 `error`；币币校验失败回
   `orderAck success=false`；ring 满、ring 未启动或内部异常时记录 error 并丢弃订单，
   best-effort 回 `SERVER_BUSY` / `ENGINE_UNAVAILABLE` / `INTERNAL_ERROR`，**不重试**。

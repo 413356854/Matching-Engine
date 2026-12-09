@@ -226,6 +226,13 @@ Kafka 0.54 核、QuestDB 0.70 核；free 物理最低 535MB。broker `High + 0xF
 cpuset 或独立节点可保留 100k 主链能力；归档开启的 100k 轮需 QuestDB 独立
 部署后再测。
 
+**冷启动提示**
+
+冷启动（清场后新建 JVM）直接跑 100k×5min 可能在前段 OOM 或超时。
+若冷启动失败，先以 10k/s 跑 60s 并排空，再上 100k×5min。
+实测 2G G1 下加预热后 30M/30M、0 503、0 Full GC、尾 4.1s。
+压测脚本参数：`-WarmupRate 10000 -WarmupSeconds 60`（默认 0，不预热）。
+
 ## 3. 限制
 
 - 压测客户端与服务端、Kafka、QuestDB 同机竞争 4核8G，数据不能直接外推到多机生产环境；
@@ -243,3 +250,5 @@ cpuset 或独立节点可保留 100k 主链能力；归档开启的 100k 轮需 
   accepted 前缀重试后全部受理）、尾 ≈4–5s；未开 `paced.fullReport`，主链排空/E2E
   为队列采样口径（无 p50/p99；openOrders/余额已手工对账）；jstat FGC 0 /
   YGCT 13.39s；归档开启的 100k 轮尚未验证。
+- 2.6 的 30M 结果依赖冷启动预热：复跑时先执行 10k/s×60s 预热
+  （`-WarmupRate 10000 -WarmupSeconds 60`），见 2.6 冷启动提示。

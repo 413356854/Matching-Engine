@@ -71,11 +71,14 @@ app:
       # 多 WS 实例部署时用于生成 connectionId 前缀；当前单实例保持 1
       instance-id: 1
 
-  # Aeron：WS → 币币模块的同机 IPC 通道。
-  # 当前与 Spring Boot 同进程运行，使用内嵌 media driver + aeron:ipc；
-  # 后续 WS 独立部署时可改为 standalone driver 或 aeron:udp。
+  # Aeron：同机 IPC 通道。media driver（seq.aeron）归 seq 模块所有：
+  # - 单 jar 演示：SeqAeronHost(phase 54) 在本进程启动 driver，AeronMediaDriver(55) 只连接；
+  # - 独立部署：seq 进程的 SeqServerMain 托管 driver + receiver + WAL，本进程设置
+  #   embedded-driver=false，只做客户端连接（连接到 seq 进程的同一个 AERON_DIR）。
+  # 业务进程崩溃不会带走 driver 的 term buffer；seq 崩溃时未消费的 term 帧由副本/集群覆盖。
   aeron:
-    # media driver 目录；相对路径按进程工作目录解析。开发环境启动时清空。
+    # seq.aeron driver 目录；相对路径按进程工作目录解析。
+    # 内嵌模式下启动时是否清空由 dir-delete-on-start 决定；独立模式下由 seq 进程控制。
     dir: "${AERON_DIR:./target/aeron}"
     channel: "aeron:ipc"
     # WS → 币币：下单/撤单请求；实际使用 request-stream-id .. +stream-count-1
@@ -108,8 +111,14 @@ app:
     # 而 idle-strategy=backoff 时降路数反而更慢（8 路 15~24k/s vs 4 路 8k/s）。
     # 结论：不要为了省 CPU 降 stream-count，先换 idle 策略。
     stream-count: 8
-    embedded-driver: true
-    dir-delete-on-start: true
+    # true = 本进程内嵌 seq.aeron driver（单 jar 演示 / 内嵌 seq）；
+    # false = driver 由独立 seq 进程（SeqServerMain）托管，本进程只做 Aeron 客户端。
+    # 独立部署时业务进程必须同时设置 app.seq-receiver.enabled=false，否则两个 receiver
+    # 会各自订阅同一 stream 并写两份 WAL。
+    embedded-driver: "${APP_AERON_EMBEDDED_DRIVER:true}"
+    # 仅内嵌 host 生效：启动时清空 aeron 目录。独立 seq 由 SeqServerMain 的
+    # -Daeron.dir.delete.on.start 控制（建议 false，避免误删未消费 term）。
+    dir-delete-on-start: "${APP_AERON_DIR_DELETE_ON_START:true}"
     term-buffer-length: 16777216
     # 序列号模块三条 append 流（2001 order / 2007 account / 2008 admin）的 term buffer；
     # Aeron 流控窗口 = term/2，64MiB term 对应每条流 32MiB 可积压窗口。
@@ -124,8 +133,9 @@ app:
     idle-sleep-nanos: "${AERON_IDLE_SLEEP_NANOS:50000}"
 
   # 序列号模块：演示版内嵌在同一 jar 启动（SeqReceiverLifecycle），
-  # 生产由 SeqReceiverMain 独立部署；两种形态下业务侧都只通过 Aeron
-  # 2001(order)/2007(account)/2008(admin)/2005/2006 通信。
+  # 独立部署由 SeqServerMain 在一个进程内同时托管 seq.aeron driver 与 SeqReceiver；
+  # 两种形态下业务侧都只通过 Aeron 2001(order)/2007(account)/2008(admin)/2005/2006 通信。
+  # 独立部署（app.aeron.embedded-driver=false）时必须 enabled=false，避免重复订阅。
   seq-receiver:
     enabled: "${SEQ_RECEIVER_ENABLED:true}"
     dir: "${SEQ_RECEIVER_WAL_DIR:./seq-receiver-wal}"

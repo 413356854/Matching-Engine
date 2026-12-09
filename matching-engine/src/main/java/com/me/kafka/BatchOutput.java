@@ -47,7 +47,7 @@ public final class BatchOutput {
     private static final Logger log = LoggerFactory.getLogger(BatchOutput.class);
 
     private final List<ProducerRecord<String, Object>> records = new ArrayList<>();
-    /** 等普通记录全部 broker-ack 后才发送的归档游标（offset-seq）。 */
+    /** 紧随普通记录之后直接发送的归档游标（offset-seq），不等待 broker-ack。 */
     private final List<ProducerRecord<String, Object>> markers = new ArrayList<>();
     private final KafkaProducer<String, Object> producer;
     private final String source;
@@ -202,10 +202,11 @@ public final class BatchOutput {
     }
 
     /**
-     * 把一组归档游标元素封装成批量消息，等本包普通记录全部 broker-ack 后再发送。
+     * 把一组归档游标元素封装成批量消息，committer 在本包普通记录之后立即发送。
      *
-     * <p>当前用于 offset-seq：只有同包业务输出都确认到 broker 后，offset-seq 才写入
-     * Kafka，回放才能把它当作“输出已归档”的可靠游标。
+     * <p>当前用于 offset-seq。发送<b>不等待</b>普通记录的 broker-ack：committer 是
+     * 单线程，按包等 ack 会被 broker 往返回合堵住，拖慢后续 history / funds-flow /
+     * offset-seq。admin 侧水位只作归档提示，恢复以 WAL + 快照为准。
      */
     public <T> void sendDeferredBatchMessage(String topic, List<T> values,
                                              Function<? super List<T>, Object> wrapper) {
@@ -298,7 +299,7 @@ public final class BatchOutput {
             markers.add(record);
             return;
         }
-        // 直连模式没有 committer 的两段式通道；offset-seq 只走模块 capture 模式。
+        // 直连模式没有 committer 的包顺序通道；offset-seq 只走模块 capture 模式。
         producer.send(record, (metadata, error) -> {
             if (error != null) {
                 log.error("Kafka send failed asynchronously: topic={}, key={}",

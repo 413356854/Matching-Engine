@@ -62,6 +62,13 @@ public final class SeqReceiver implements AutoCloseable {
     private static final int QUERY_FRAGMENT_LIMIT = 8;
     /** 两次刷盘之间的最小间隔；只影响读取可见性，用于减少刷盘次数。 */
     private static final long FORCE_INTERVAL_MILLIS = 500;
+    /** 关闭前排空 append 订阅的最长时间（把已 publish、未被 poll 的尾部帧写进 WAL）。 */
+    private static final long DRAIN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(2);
+    /**
+     * 排空的静默窗口：Aeron 投递是异步的，一次 poll 返回 0 不代表没有后续帧。
+     * 连续这么长时间没有新 fragment 才认为排空完成。
+     */
+    private static final long DRAIN_QUIET_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
     private static final int MAX_READ_RESPONSE_BYTES = 2 * 1024 * 1024;
     private static final int DEFAULT_READ_RECORDS = 1_000;
     private static final long QUERY_OFFER_TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
@@ -74,6 +81,8 @@ public final class SeqReceiver implements AutoCloseable {
     private final Subscription querySubscription;
     private final Publication responsePublication;
     private final AtomicBoolean running = new AtomicBoolean();
+    /** close 幂等：shutdown hook 与显式 stop 可能都会调用 close()。 */
+    private final AtomicBoolean closed = new AtomicBoolean();
     private final Thread pollThread;
     private final Thread flushThread;
     private final List<RawWalRecord> pendingAppends = new ArrayList<>(APPEND_FRAGMENT_LIMIT);
@@ -360,15 +369,33 @@ public final class SeqReceiver implements AutoCloseable {
 
     @Override
     public void close() {
-        running.set(false);
-        pollThread.interrupt();
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        boolean wasRunning = running.getAndSet(false);
+        // 不立即 interrupt poll 线程：它可能正在 appendRawBatch 写 WAL，interrupt 会按
+        // NIO 语义关闭 FileChannel，让已经 poll 出来的帧写盘失败（且无法再 drain 回来）。
+        // poll 是非阻塞的，running=false 后最多再完成当前一轮 append 就会退出。
         try {
             pollThread.join(5000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         if (pollThread.isAlive()) {
+            log.warn("seq-receiver poll thread did not stop in 5s; interrupting");
             pollThread.interrupt();
+            try {
+                pollThread.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        // 优雅停机：把已 publish、但还没被 poll 的尾部帧排空写进 WAL。
+        // 业务进程崩溃时由 driver 存活 + receiver 继续 poll 覆盖；这里覆盖 seq 自身
+        // 优雅停止的路径。使用有界 drain，避免上游仍在发送时无限等待。
+        int drained = wasRunning ? drainAppendSubscriptions() : 0;
+        if (drained > 0) {
+            log.debug("seq-receiver drained {} append frame(s) before close", drained);
         }
         // 先停 ingest 再停刷盘：最后一批记录的持久化由 store.close() 里的 force 完成。
         // 不立即 interrupt：flusher 可能正在 FileChannel.force()，interrupt 会按 NIO
@@ -388,8 +415,55 @@ public final class SeqReceiver implements AutoCloseable {
         }
         orderAppendSubscription.close();
         accountAppendSubscription.close();
+        adminAppendSubscription.close();
         querySubscription.close();
         responsePublication.close();
         store.close();
+    }
+
+    /**
+     * 关闭前排空三条 append 订阅：把 subscription 中已到达的 fragment 全部 poll 出来，
+     * 按原 {@link #onAppend} 路径写入 {@link SeqRecordStore}。
+     *
+     * <p>必须在 poll 线程 join 之后调用（同一 {@link #pendingAppends} 只允许单线程访问）。
+     * 有界：最多 {@link #DRAIN_TIMEOUT_NANOS}；连续 {@link #DRAIN_QUIET_NANOS} 没有
+     * 新 fragment 才认为排空完成（Aeron 投递是异步的，一次 poll 为空不代表没有后续帧）。
+     * 上游仍在持续发送时超时退出并告警，剩余帧由业务侧重发 / 重连机制处理。
+     *
+     * @return 本次补写的记录数
+     */
+    private int drainAppendSubscriptions() {
+        FragmentAssembler assembler = new FragmentAssembler(this::onAppend);
+        long deadline = System.nanoTime() + DRAIN_TIMEOUT_NANOS;
+        long lastActivity = System.nanoTime();
+        int total = 0;
+        while (System.nanoTime() < deadline) {
+            pendingAppends.clear();
+            int fragments = 0;
+            fragments += orderAppendSubscription.poll(assembler, APPEND_FRAGMENT_LIMIT);
+            fragments += accountAppendSubscription.poll(assembler, APPEND_FRAGMENT_LIMIT);
+            fragments += adminAppendSubscription.poll(assembler, APPEND_FRAGMENT_LIMIT);
+            if (!pendingAppends.isEmpty()) {
+                try {
+                    store.appendRawBatch(pendingAppends);
+                    total += pendingAppends.size();
+                } catch (IOException e) {
+                    log.error("seq-receiver drain append failed", e);
+                    return total;
+                }
+            }
+            long now = System.nanoTime();
+            if (fragments > 0) {
+                lastActivity = now;
+                continue;
+            }
+            if (now - lastActivity >= DRAIN_QUIET_NANOS) {
+                return total;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+        log.warn("seq-receiver drain timed out after {}ms; frames still in Aeron are not persisted",
+                TimeUnit.NANOSECONDS.toMillis(DRAIN_TIMEOUT_NANOS));
+        return total;
     }
 }

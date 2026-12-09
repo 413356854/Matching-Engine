@@ -8,9 +8,12 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 /**
  * Aeron IPC 通道配置（{@code app.aeron.*}）。
  *
- * <p>当前 WS 交易端点和币币模块在同一个 Spring Boot 进程内，使用内嵌 media driver 和
- * {@code aeron:ipc}。后续 WS 独立部署时，把 {@code embedded-driver} 改为 false 并在
- * 两个进程间共享 {@code dir}，或把 {@code channel} 换成 {@code aeron:udp?...}。
+ * <p>media driver（seq.aeron）归 seq 模块所有：单 jar 演示由
+ * {@link SeqAeronHost} 在本进程启动 driver；独立部署由 seq 进程的
+ * {@code SeqServerMain} 托管 driver + receiver + WAL，业务进程设置
+ * {@code embedded-driver=false} 并连接同一个 {@code dir}。两种形态下业务模块都只
+ * 作为 Aeron 客户端使用 {@code aeron:ipc}。后续 WS 独立部署时把 {@code channel}
+ * 换成 {@code aeron:udp?...}。
  *
  * @param dir             media driver 目录；相对路径按进程工作目录解析
  * @param channel         Aeron channel；同机 IPC 为 {@code aeron:ipc}
@@ -25,8 +28,10 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * @param settleStreamId  委托 → 账户的清算账单 stream
  * @param seqQueryStreamId 模块 → 序列号模块的水位查询 stream
  * @param seqQueryResponseStreamId 序列号模块 → 模块的水位查询响应 stream
- * @param embeddedDriver  是否由本进程启动 media driver；false 表示连接已有 driver
- * @param dirDeleteOnStart 启动内嵌 driver 时是否清空目录；共享 driver 时必须为 false
+ * @param embeddedDriver  是否由本进程托管 seq.aeron driver（单 jar / 内嵌 seq）；
+ *                        false 表示 driver 由独立 seq 进程托管，本进程只连接
+ * @param dirDeleteOnStart 仅内嵌 host 生效：启动 driver 时是否清空目录；
+ *                         独立 seq 由 SeqServerMain 的 {@code -Daeron.dir.delete.on.start} 控制
  * @param termBufferLength term buffer 长度，必须是 2 的幂
  * @param seqTermBufferLength 序列号 append 流（2001/2007）的 term buffer 长度；
  *                           必须是 2 的幂，流控窗口 = term/2

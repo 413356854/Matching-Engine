@@ -18,9 +18,9 @@ import org.apache.kafka.common.TopicPartition;
  *
  * <p>包内保存的是尚未序列化的 Java 对象，构造后不再修改；committer 是唯一的发送方。
  *
- * <p><b>两段式 offset-seq</b>：{@link #markers()} 里的记录（offset-seq 等归档游标）
- * 不随 {@link #records()} 一起发送；committer 必须等本包全部普通记录被 broker ack
- * 之后才发送它们，保证「offset-seq 出现在 Kafka」等价于「同包业务输出已交付」。
+ * <p><b>offset-seq 直发</b>：{@link #markers()} 里的记录（offset-seq 等归档游标）
+ * 由 committer 在本包 {@link #records()} 之后立即发送，<b>不等待 broker-ack</b>。
+ * 单线程 committer 若按包等 ack，会被 broker 往返回合堵住，拖垮后续所有包的吞吐。
  */
 public final class SendPackage {
 
@@ -68,9 +68,10 @@ public final class SendPackage {
     }
 
     /**
-     * 需要等 {@link #records()} 全部 broker-ack 后才发送的归档游标记录。
+     * 紧随 {@link #records()} 之后直接发送的归档游标记录（当前是 offset-seq）。
      *
-     * <p>当前是 offset-seq；committer 按包顺序延迟发送，失败时整包进入 fatal。
+     * <p>committer 不等待普通记录的 broker-ack：等待会占住单线程 committer、阻塞
+     * 后续包；marker 发送失败同样进入 fatal。
      */
     public List<ProducerRecord<String, Object>> markers() {
         return markers;

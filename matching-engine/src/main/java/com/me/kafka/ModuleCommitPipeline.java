@@ -10,7 +10,6 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,10 +38,12 @@ import org.springframework.context.SmartLifecycle;
  * {@link BatchOutput#enqueue()} 触发，因此队列顺序 == seq 分配顺序 == 状态推进顺序；
  * committer 单线程取包，提交顺序与入队顺序一致。
  *
- * <p><b>两段式 offset-seq</b>：{@link SendPackage#markers()} 不随普通记录立即发送；
- * committer 先发普通记录，等本包全部 broker-ack 后按包顺序补发 marker。因此
- * offset-seq 出现在 Kafka 等价于同包业务输出已交付，admin 的
- * {@code tb_offset_seq.op_seq} 才能作为“输出已归档”的可靠游标。
+ * <p><b>offset-seq 直发</b>：{@link SendPackage#markers()}（offset-seq 归档游标）在
+ * 同一包的普通记录之后立即 {@code send}，<b>不等待普通记录的 broker-ack</b>。
+ * 单线程 committer 若按包等 ack，broker 往返（攒批 / 重试 / 网络抖动时可达数十毫秒）
+ * 会把后续所有委托历史、资金流水和 offset-seq 包堵在队列里，直接压低主链吞吐；
+ * 因此这里只保证同一 producer 的调用顺序（records 先、offset-seq 后），不保证跨
+ * topic 的 ack 顺序。admin 侧水位只作归档提示，恢复以 WAL + 快照为准。
  *
  * <p><b>回放输出（at-least-once）</b>：启动回放期间 committer 照常投递全部回放输出，
  * 不按 {@code tb_offset_seq.op_seq} 丢弃已归档的包；已经归档过的输出会重复投递，
@@ -102,12 +103,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
     private long enqueuedPackages;
     private long committedPackages;
     private boolean committerStalled;
-    /**
-     * 等本包普通记录全部 broker-ack 后才发送的 offset-seq 标记，按包的提交顺序排列。
-     *
-     * <p>只有 committer 线程发送 / 移除；producer 回调只更新每个元素的完成计数。
-     */
-    private final ConcurrentLinkedQueue<PendingMarkers> markerQueue = new ConcurrentLinkedQueue<>();
 
     private volatile KafkaProducer<String, Object> producer;
     private volatile Thread committerThread;
@@ -241,7 +236,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             committedPackages = 0;
             committerStalled = false;
         }
-        markerQueue.clear();
         // 重启时序列号模块可能换了实现 / 恢复了更早的快照，缓存不能跨进程生命周期复用。
         durableLinkSeqCache.clear();
         // 与 REST 下单入口同款 linger / batch.size，但使用独立的 committer 缓冲区
@@ -258,15 +252,12 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
         List<SendPackage> pending = new ArrayList<>();
         while (running.get() && !Thread.currentThread().isInterrupted()) {
             try {
-                // 普通记录 ack 完成的包，按提交顺序补发 offset-seq 标记。
-                drainReadyMarkers();
                 if (!drainQueue(pending)) {
                     continue;
                 }
                 while (!pending.isEmpty() && running.get()
                         && !Thread.currentThread().isInterrupted()) {
                     commitHead(pending, Math.min(pending.size(), maxPackagesPerTransaction));
-                    drainReadyMarkers();
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -349,8 +340,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                 // 持久化 gate 在 committer 线程、真正 send 之前执行；业务线程
                 // 已经释放模块锁，避免把 seq fsync 等待带进 accountLock / orderLock。
                 awaitDurable(pkg.gate());
-                // 先登记标记，再发普通记录：回调可能在 send 返回前完成。
-                PendingMarkers markers = registerMarkers(pkg);
                 for (ProducerRecord<String, Object> record : pkg.records()) {
                     // 与下单入口一致：只把 record 放入 producer 缓冲，不等待 broker ack。
                     // 异步失败时 producer 内部重试已耗尽，record 不可能再送达；继续运行
@@ -362,11 +351,22 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
                             if (running.get()) {
                                 fatalState.markFatal(name, error);
                             }
-                            if (markers != null) {
-                                markers.fail();
+                        }
+                    });
+                }
+                // offset-seq（归档游标）紧随本包 records 直接发送，不等待它们的 broker-ack：
+                // committer 是单线程，按包等 ack 会被 broker 往返（攒批 / 重试 / 网络抖动）
+                // 占住，堵死后续 history / funds-flow / offset-seq 包，直接压低吞吐。
+                // 代价是「offset-seq 可见」不再等价于「同包记录已 ack」，admin 水位只作
+                // 归档提示；崩溃恢复仍以 WAL + 快照为准。
+                for (ProducerRecord<String, Object> marker : pkg.markers()) {
+                    producer.send(marker, (metadata, error) -> {
+                        if (error != null) {
+                            log.error("[{}] kafka marker send failed: topic={}, key={}",
+                                    name, marker.topic(), marker.key(), error);
+                            if (running.get()) {
+                                fatalState.markFatal(name, error);
                             }
-                        } else if (markers != null) {
-                            markers.ackOne();
                         }
                     });
                 }
@@ -380,55 +380,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             fatalState.markFatal(name, e);
             clearPending();
             running.set(false);
-        }
-    }
-
-    /** 包内有 offset-seq 标记时登记，等普通记录全部 ack 后由 committer 发送。 */
-    private PendingMarkers registerMarkers(SendPackage pkg) {
-        if (pkg.markers().isEmpty()) {
-            return null;
-        }
-        PendingMarkers markers = new PendingMarkers(pkg.markers(), pkg.records().size());
-        markerQueue.add(markers);
-        return markers;
-    }
-
-    /**
-     * 按包的提交顺序补发已就绪的 offset-seq 标记；队首未 ack 时不越过它。
-     *
-     * <p>这样 offset-seq 记录只会在同包全部业务输出被 broker 确认后出现，admin 侧的
-     * {@code tb_offset_seq.op_seq} 才能作为“输出已归档”的可靠游标。
-     */
-    private void drainReadyMarkers() {
-        while (running.get() && !Thread.currentThread().isInterrupted()) {
-            if (fatalState.isFatal()) {
-                return;
-            }
-            PendingMarkers head = markerQueue.peek();
-            if (head == null || !head.ready()) {
-                return;
-            }
-            markerQueue.poll();
-            if (head.failed()) {
-                continue;
-            }
-            try {
-                for (ProducerRecord<String, Object> marker : head.markers()) {
-                    producer.send(marker, (metadata, error) -> {
-                        if (error != null) {
-                            log.error("[{}] kafka marker send failed: topic={}, key={}",
-                                    name, marker.topic(), marker.key(), error);
-                            if (running.get()) {
-                                fatalState.markFatal(name, error);
-                            }
-                        }
-                    });
-                }
-            } catch (RuntimeException e) {
-                fatalState.markFatal(name, e);
-                running.set(false);
-                return;
-            }
         }
     }
 
@@ -448,7 +399,6 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
             log.warn("[{}] dropped {} queued package(s) after committer stop", name, pending.size());
         }
         pendingDepth.set(0);
-        markerQueue.clear();
         // 无论正常停机还是失败，都唤醒 flush：未提交的包不会再被提交。
         synchronized (flushMonitor) {
             committerStalled = true;
@@ -493,49 +443,5 @@ public final class ModuleCommitPipeline implements SmartLifecycle {
 
     /** 水位缓存 key：一条链路由 (module, linkType) 唯一确定。 */
     private record WatermarkKey(ModuleId module, int linkType) {
-    }
-
-    /**
-     * 一个包待发送的 offset-seq 标记及其普通记录 ack 进度。
-     *
-     * <p>{@code remaining} 由 producer 回调递减；归零且无失败时 {@code ready} 置位，
-     * committer 按包顺序把标记发给 producer。
-     */
-    private static final class PendingMarkers {
-
-        private final List<ProducerRecord<String, Object>> markers;
-        private final AtomicInteger remaining;
-        private volatile boolean ready;
-        private volatile boolean failed;
-
-        private PendingMarkers(List<ProducerRecord<String, Object>> markers, int recordCount) {
-            this.markers = markers;
-            this.remaining = new AtomicInteger(recordCount);
-            this.ready = recordCount == 0;
-        }
-
-        private void ackOne() {
-            if (remaining.decrementAndGet() == 0 && !failed) {
-                ready = true;
-            }
-        }
-
-        private void fail() {
-            failed = true;
-            // 让 committer 直接跳过，不阻塞后续包的标记。
-            ready = true;
-        }
-
-        private boolean ready() {
-            return ready;
-        }
-
-        private boolean failed() {
-            return failed;
-        }
-
-        private List<ProducerRecord<String, Object>> markers() {
-            return markers;
-        }
     }
 }

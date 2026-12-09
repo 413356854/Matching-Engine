@@ -19,8 +19,9 @@ import com.baomidou.mybatisplus.annotation.TableName;
  * <p>链路序号水位不落本表：快照 payload 的 {@code OrderLinkSeqSnapshot} /
  * {@code AccountLinkSeqSnapshot} 在快照切点记录，并在快照恢复时还原。
  *
- * <p>offset-seq 由模块 committer 两段式发送（同包业务输出全部 broker-ack 后才写），
- * 因此 {@code op_seq} 表示该序号之前的业务输出已经到达 Kafka。
+ * <p>offset-seq 由模块 committer 在本包业务输出之后直接发送，<b>不等待</b> broker-ack
+ * （按包等 ack 会堵住单线程 committer、压低吞吐）。因此 {@code op_seq} 只是归档提示，
+ * 不保证该序号之前的业务输出都已被 broker 确认；恢复以 WAL + 快照为准。
  */
 @TableName("tb_offset_seq")
 public class OffsetSeqWatermark {

@@ -45,6 +45,14 @@ public final class SeqReceiverLifecycle implements SmartLifecycle {
         if (running) {
             return;
         }
+        if (!properties.embeddedDriver()) {
+            // 独立部署时 driver 与 receiver 都在 seq 进程（SeqServerMain）里；业务进程
+            // 再启动内嵌 receiver 会让两个订阅者各自收到同一 stream 的全量副本并写两份
+            // WAL，2005/2006 查询也会互相串扰。这里只告警，不强制失败，便于隔离测试。
+            log.warn("embedded seq receiver is enabled while the seq aeron driver is hosted "
+                    + "externally; set app.seq-receiver.enabled=false when running the "
+                    + "standalone seq process (SeqServerMain)");
+        }
         try {
             receiver = new SeqReceiver(mediaDriver.aeron(), walDir, properties.channel(),
                     properties.seqStreamId(), properties.seqAccountStreamId(),

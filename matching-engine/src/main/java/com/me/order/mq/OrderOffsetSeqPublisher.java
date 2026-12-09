@@ -11,8 +11,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>{@link com.me.order.service.OrderOperationService} 按输入顺序为每条 Kafka 输入记录
  * 分配独立序号，并把（topic / partition / offset）与该序号配对；这里把整批映射封装成
- * <b>一条</b>批量消息（固定 key {@code batch}，落同一分区），交给模块 committer 的
- * 两段式通道：等同包业务输出全部 broker-ack 后再发送。
+ * <b>一条</b>批量消息（固定 key {@code batch}，落同一分区），交给模块 committer 在本包
+ * 业务输出之后直接发送（不等待 broker-ack；按包等 ack 会堵住单线程 committer）。
  *
  * <p>备份快照恢复后回溯 Kafka 消息时，按 {@code orderSeq} 顺序重放输入消息，
  * 并用快照水位过滤已经执行过的记录。
@@ -35,7 +35,7 @@ public class OrderOffsetSeqPublisher {
         if (result.offsets().isEmpty()) {
             return;
         }
-        // 两段式：等同包业务输出 broker-ack 后再发 offset-seq。
+        // 紧随本包业务输出直接发送；不等 broker-ack（等待会堵住单线程 committer）。
         output.sendDeferredBatchMessage(topic, result.offsets(), OrderOffsetSeqBatch::new);
     }
 }
