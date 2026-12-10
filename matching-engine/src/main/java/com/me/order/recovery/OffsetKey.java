@@ -1,4 +1,4 @@
-package com.me.snapshot.recovery;
+package com.me.order.recovery;
 
 /**
  * 状态机输入 topic 的一个分区，带消费组维度。

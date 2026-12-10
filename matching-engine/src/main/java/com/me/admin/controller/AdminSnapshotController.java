@@ -11,7 +11,7 @@ import com.me.snapshot.SnapshotService;
 import com.me.snapshot.SnapshotUnavailableException;
 import com.me.snapshot.dto.SnapshotBackupDetail;
 import com.me.snapshot.dto.SnapshotResult;
-import com.me.snapshot.recovery.RecoveryState;
+import com.me.snapshot.RecoveryState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;

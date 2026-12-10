@@ -638,7 +638,6 @@ curl -G http://localhost:9000/exec `
 
 ```bash
 SNAPSHOT_RECOVERY_ENABLED=true \
-SNAPSHOT_RECOVERY_BACKUP_ID=0 \   # 0 = 按 tb_offset_seq 水位选择；>0 = 指定 backup id
 java -jar matching-engine.jar
 ```
 
@@ -653,7 +652,7 @@ java -jar matching-engine.jar
    实现留在 account / order 的 serviceImpl；
 2. 从 MySQL `tb_offset_seq` 读取 order / account 最新 opSeq 水位，选择满足
    `snapshot.account_seq <= account.op_seq` 且 `snapshot.order_seq <= order.op_seq` 的最新
-   快照；`SNAPSHOT_RECOVERY_FILE` / `SNAPSHOT_RECOVERY_BACKUP_ID` 可显式覆盖；
+   快照；
 3. 校验格式版本、SHA-256、topic 分区 / 消费组拓扑，恢复账户、委托、订单簿、两个
    主序列号和全部链路水位；
 4. 序列号 WAL 主段回放：account 从 `accountSeq + 1`、order 从 `orderSeq + 1` 开始，按 opSeq

@@ -1,4 +1,4 @@
-package com.me.snapshot.recovery;
+package com.me.order.recovery;
 
 import java.util.List;
 

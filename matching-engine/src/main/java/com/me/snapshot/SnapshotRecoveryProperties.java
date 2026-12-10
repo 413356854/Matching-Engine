@@ -12,10 +12,6 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 public record SnapshotRecoveryProperties(
         /** 是否在启动阶段执行快照恢复。 */
         @DefaultValue("false") boolean enabled,
-        /** 指定 snapshot_backup.id；0 表示按 tb_offset_seq 水位选择最新可用快照。 */
-        @DefaultValue("0") long backupId,
-        /** 非空时直接读取该文件，优先于 backupId，用于 MySQL 元数据丢失的灾备场景。 */
-        @DefaultValue("") String file,
         /** 开启恢复但找不到可用快照时是否阻止启动。 */
         @DefaultValue("true") boolean failIfMissing,
         /** 单次抓取原始输入记录的 Kafka 超时。 */
@@ -30,7 +26,6 @@ public record SnapshotRecoveryProperties(
         @DefaultValue("60000") long offsetSeqReadTimeoutMs) {
 
     public SnapshotRecoveryProperties {
-        file = file == null ? "" : file.strip();
         fetchTimeoutMs = Math.max(1L, fetchTimeoutMs);
         offsetTimeoutMs = Math.max(1L, offsetTimeoutMs);
         adminTimeoutMs = Math.max(1L, adminTimeoutMs);

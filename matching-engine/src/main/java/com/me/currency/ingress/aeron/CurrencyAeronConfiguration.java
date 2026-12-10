@@ -8,7 +8,7 @@ import com.me.currency.mq.OrderCommandPublisher;
 import com.me.currency.service.OrderCancelAssembler;
 import com.me.currency.service.OrderCommandAssembler;
 import com.me.kafka.FatalState;
-import com.me.snapshot.recovery.RecoveryState;
+import com.me.snapshot.RecoveryState;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;

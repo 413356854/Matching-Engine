@@ -1,4 +1,4 @@
-package com.me.snapshot.recovery;
+package com.me.order.recovery;
 
 /**
  * 一条 Kafka 输入记录的定位信息 (topic/partition/offset)。

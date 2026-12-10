@@ -7,6 +7,7 @@ import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.MsgType;
 import com.me.seq.protocol.WalRecordCodec;
+import com.me.seq.protocol.WalRecordPage;
 import com.me.seq.server.ServerMessages;
 import io.aeron.FragmentAssembler;
 import io.aeron.Publication;
@@ -91,7 +92,7 @@ public final class SeqWatermarkClient implements SmartLifecycle {
     /**
      * 等待一条链路记录进入序列号模块的**读索引**（fsync 完成后由 flusher 建立）。
      *
-     * <p>按 linkSeq 区间读取（{@code readLinkRange} / {@code readByOpSeq}）走的是
+     * <p>按 linkSeq 区间读取（{@code readLinkRange} / {@code readByOpSeqPage}）走的是
      * 刷盘后建立的索引。恢复期需要「刚补写的记录立刻可被队列同步读到」时用本方法，
      * 等待粒度由 flusher 的 500ms 周期决定。
      */
@@ -176,43 +177,35 @@ public final class SeqWatermarkClient implements SmartLifecycle {
     }
 
     /**
-     * 按 opSeq 升序读取模块 WAL 中 {@code opSeq >= fromOpSeq} 的记录。
+     * 按 opSeq 升序读取模块 WAL 中 {@code opSeq >= fromOpSeq} 的**一页**记录。
      *
-     * <p>同一 opSeq 的多条记录（例如账户的 APPLY_ORDER journal + 冻结回执）由序列号
-     * 模块整组返回，翻页游标用最后一条记录的 opSeq + 1，不会把同组记录拆到两页。
+     * <p>单次最多返回 {@code maxRecords} 条 / {@code maxBytes} 字节；同一 opSeq 的
+     * 多条记录（例如账户的 APPLY_ORDER journal + 冻结回执）由序列号模块整组返回，
+     * 不会拆到两页。调用方按 {@link WalRecordPage#hasMore()} 用
+     * {@code lastOpSeq + 1} 继续读下一页，逐页回放，不堆积整段 WAL。
      * 快照恢复从 {@code snapshotSeq + 1} 开始调用，不传入 0 做全量加载。
      */
-    public List<byte[]> readByOpSeq(ModuleId module, long fromOpSeq, int maxBytes,
-                                    int maxRecords) {
-        List<byte[]> records = new ArrayList<>();
-        long from = fromOpSeq;
-        while (true) {
-            ControlMessage response = request(MsgType.READ_REQ,
-                    ServerMessages.readReq((byte) module.id(), from, maxBytes, maxRecords));
-            if (response == null) {
-                throw new IllegalStateException("sequence module opSeq read failed: module="
-                        + module + ", fromOpSeq=" + from);
-            }
-            byte[] data = response.body();
-            int offset = 0;
-            long lastOpSeq = from - 1;
-            while (offset < data.length) {
-                byte[] remaining = Arrays.copyOfRange(data, offset, data.length);
-                int total = WalRecordCodec.totalLength(remaining);
-                byte[] record = Arrays.copyOf(remaining, total);
-                records.add(record);
-                lastOpSeq = WalRecordCodec.decode(record).opSeq();
-                offset += total;
-            }
-            if ((response.flags() & 1) == 0) {
-                break;
-            }
-            if (lastOpSeq < from) {
-                break;
-            }
-            from = lastOpSeq + 1;
+    public WalRecordPage readByOpSeqPage(ModuleId module, long fromOpSeq, int maxBytes,
+                                         int maxRecords) {
+        ControlMessage response = request(MsgType.READ_REQ,
+                ServerMessages.readReq((byte) module.id(), fromOpSeq, maxBytes, maxRecords));
+        if (response == null) {
+            throw new IllegalStateException("sequence module opSeq read failed: module="
+                    + module + ", fromOpSeq=" + fromOpSeq);
         }
-        return records;
+        byte[] data = response.body();
+        List<byte[]> records = new ArrayList<>();
+        int offset = 0;
+        long lastOpSeq = fromOpSeq - 1;
+        while (offset < data.length) {
+            byte[] remaining = Arrays.copyOfRange(data, offset, data.length);
+            int total = WalRecordCodec.totalLength(remaining);
+            byte[] record = Arrays.copyOf(remaining, total);
+            records.add(record);
+            lastOpSeq = WalRecordCodec.decode(record).opSeq();
+            offset += total;
+        }
+        return new WalRecordPage(records, (response.flags() & 1) != 0, lastOpSeq);
     }
 
     /**

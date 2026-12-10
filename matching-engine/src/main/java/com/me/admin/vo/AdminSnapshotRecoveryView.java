@@ -1,6 +1,6 @@
 package com.me.admin.vo;
 
-import com.me.snapshot.recovery.RecoveryStatus;
+import com.me.snapshot.RecoveryStatus;
 
 /**
  * 管理端启动恢复状态。

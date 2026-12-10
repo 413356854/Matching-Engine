@@ -1,4 +1,4 @@
-package com.me.recovery;
+package com.me.order.recovery;
 
 import com.me.admin.service.OffsetSeqArchiveService;
 import com.me.admin.service.OffsetSeqWatermarkView;

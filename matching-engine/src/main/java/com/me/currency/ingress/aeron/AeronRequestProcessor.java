@@ -12,7 +12,7 @@ import com.me.shared.gateway.AeronAction;
 import com.me.shared.gateway.AeronOrderAck;
 import com.me.shared.gateway.AeronOrderRequest;
 import com.me.shared.order.OrderRequestLimits;
-import com.me.snapshot.recovery.RecoveryState;
+import com.me.snapshot.RecoveryState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

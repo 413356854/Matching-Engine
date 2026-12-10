@@ -329,10 +329,6 @@ app:
     # 默认关闭；开启后恢复失败会阻止 consumer 启动。
     recovery:
       enabled: "${SNAPSHOT_RECOVERY_ENABLED:false}"
-      # >0 指定 backup id；0 表示按 tb_offset_seq 水位选择最新可用快照
-      backup-id: "${SNAPSHOT_RECOVERY_BACKUP_ID:0}"
-      # 非空时直接读文件，优先于 backup-id（MySQL 元数据丢失的灾备场景）
-      file: "${SNAPSHOT_RECOVERY_FILE:}"
       # 开启恢复但找不到可用快照时是否阻止启动
       fail-if-missing: true
       fetch-timeout-ms: 60000

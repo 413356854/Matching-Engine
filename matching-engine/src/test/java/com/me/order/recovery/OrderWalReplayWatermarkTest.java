@@ -1,12 +1,10 @@
-package com.me.recovery;
+package com.me.order.recovery;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
-import com.me.account.service.AccountOperationService;
-import com.me.account.service.AccountSeqWatermarks;
 import com.me.aeron.AeronCodec;
 import com.me.aeron.SeqWatermarkClient;
 import com.me.kafka.KafkaClientFactory;
@@ -21,11 +19,8 @@ import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.RecordType;
 import com.me.seq.protocol.WalRecord;
-import com.me.seq.service.SeqQueueService;
 import com.me.shared.order.OrderCommandBatch;
 import com.me.snapshot.SnapshotRecoveryProperties;
-import com.me.snapshot.recovery.ReplayBaseline;
-import com.me.snapshot.recovery.ReplayInputFetcher;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -42,7 +37,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
  * 不存在“回放后取 WAL 最大值回写”的后置恢复。
  */
 @ExtendWith(MockitoExtension.class)
-class SeqModuleReplayServiceWatermarkTest {
+class OrderWalReplayWatermarkTest {
 
     private static final String COMMANDS_TOPIC = "me.order.commands-batch";
 
@@ -50,8 +45,6 @@ class SeqModuleReplayServiceWatermarkTest {
     private SeqWatermarkClient seqClient;
     @Mock
     private OrderOperationService orderOperationService;
-    @Mock
-    private AccountOperationService accountOperationService;
     @Mock
     private AeronCodec codec;
     @Mock
@@ -61,41 +54,29 @@ class SeqModuleReplayServiceWatermarkTest {
     @Mock
     private SnapshotRecoveryProperties recoveryProperties;
     @Mock
-    private SeqQueueService seqQueueService;
-    @Mock
-    private OrderInputOffsetRecovery orderInputOffsetRecovery;
-    @Mock
     private ModuleCommitPipeline orderCommitPipeline;
-    @Mock
-    private ModuleCommitPipeline accountCommitPipeline;
     @Mock
     private ReplayInputFetcher inputFetcher;
 
     private final OrderSeqWatermarks orderSeqWatermarks = new OrderSeqWatermarks();
-    private final AccountSeqWatermarks accountSeqWatermarks = new AccountSeqWatermarks();
 
-    private SeqModuleReplayService service;
+    private OrderWalReplay service;
 
     @BeforeEach
     void setUp() {
         when(kafkaProperties.topics()).thenReturn(Map.of(
                 "order-commands", COMMANDS_TOPIC,
                 "order-cancels", "me.order.cancels-batch"));
-        service = new SeqModuleReplayService(
+        service = new OrderWalReplay(
                 seqClient,
                 orderOperationService,
-                accountOperationService,
                 orderSeqWatermarks,
-                accountSeqWatermarks,
                 codec,
                 clientFactory,
                 kafkaProperties,
                 recoveryProperties,
-                new ReplayBaseline(),
-                seqQueueService,
-                orderInputOffsetRecovery,
                 orderCommitPipeline,
-                accountCommitPipeline);
+                new OrderReplayBaseline());
     }
 
     @Test

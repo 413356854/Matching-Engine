@@ -1,4 +1,4 @@
-package com.me.snapshot.recovery;
+package com.me.snapshot;
 
 import java.time.Instant;
 

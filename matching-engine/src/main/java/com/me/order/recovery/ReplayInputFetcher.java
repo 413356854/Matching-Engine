@@ -1,4 +1,4 @@
-package com.me.snapshot.recovery;
+package com.me.order.recovery;
 
 import com.me.kafka.KafkaClientFactory;
 import com.me.kafka.KafkaClientProperties;

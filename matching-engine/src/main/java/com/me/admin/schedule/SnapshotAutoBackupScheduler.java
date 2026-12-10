@@ -5,7 +5,7 @@ import com.me.snapshot.SnapshotScheduleProperties;
 import com.me.snapshot.SnapshotService;
 import com.me.snapshot.SnapshotUnavailableException;
 import com.me.snapshot.dto.SnapshotResult;
-import com.me.snapshot.recovery.RecoveryState;
+import com.me.snapshot.RecoveryState;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.Executors;

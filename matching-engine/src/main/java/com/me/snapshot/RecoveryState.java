@@ -1,7 +1,6 @@
-package com.me.snapshot.recovery;
+package com.me.snapshot;
 
 import com.me.kafka.KafkaClientProperties;
-import com.me.snapshot.SnapshotRecoveryProperties;
 import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.stereotype.Component;
 

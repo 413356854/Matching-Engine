@@ -31,7 +31,6 @@ import com.me.snapshot.dto.SnapshotResult;
 import com.me.snapshot.dto.TopicPartitionOffset;
 import com.me.snapshot.entity.SnapshotBackup;
 import com.me.snapshot.entity.SnapshotBackupOffset;
-import com.me.snapshot.recovery.RecoveryState;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;

@@ -1,7 +1,7 @@
 package com.me.config;
 
 import com.me.kafka.FatalState;
-import com.me.snapshot.recovery.RecoveryState;
+import com.me.snapshot.RecoveryState;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;

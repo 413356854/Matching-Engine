@@ -1,6 +1,5 @@
-package com.me.snapshot.recovery;
+package com.me.snapshot;
 
-import com.me.snapshot.SnapshotRecoveryProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 
