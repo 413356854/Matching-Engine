@@ -23,7 +23,9 @@ public enum MsgType {
     /** 按 logSeq（而不是 opSeq）续读；同一 opSeq 可能对应多条 WAL 记录。 */
     READ_LOG_REQ(20),
     /** 按 (linkType, linkSeq) 区间读取链路参数块；文件名由 linkSeq 区间决定。 */
-    READ_LINK_REQ(21);
+    READ_LINK_REQ(21),
+    /** 读取 ORDER 模块 order/order-opseq-* 输入索引（opSeq → Kafka/Peer 定位）。 */
+    READ_ORDER_INDEX_REQ(22);
 
     private final int id;
 

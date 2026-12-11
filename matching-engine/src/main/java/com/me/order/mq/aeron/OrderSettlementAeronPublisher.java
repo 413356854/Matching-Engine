@@ -148,6 +148,39 @@ public final class OrderSettlementAeronPublisher implements SmartLifecycle {
     }
 
     /**
+     * 冻结回执输入的 opSeq journal：加锁并分配 opSeq 后、修改委托内存状态之前同步写入。
+     *
+     * <p>只记录 {@code (opSeq, 输入 PeerRef)}，不携带撮合 / 清算参数与 Aeron 输出；
+     * 与批次末尾 {@link #prepareAckInput} 写的完成记录（同 opSeq，带 2004 payload）
+     * 共同构成一次完整输入：journal + 完成记录。只有 journal 没有完成记录，说明原始
+     * 执行在写完成记录前中断，回放侧不得把它当作已应用，应留给队列缺口回补走 live
+     * 路径完整重做（含清算输出）。
+     *
+     * <p>调用方必须在持有 symbol update 锁、分配 opSeq 之后立即调用，保证
+     * 「加锁 → next opSeq → opSeq WAL → 操作委托」的顺序；回放路径不得调用。
+     */
+    public void offerAckInputJournal(long opSeq, long ackLinkSeq) {
+        if (!running) {
+            throw new IllegalStateException("order settlement aeron publisher is not running");
+        }
+        WalRecord record = new WalRecord(
+                ModuleId.ORDER.id(),
+                RecordType.INPUT_APPLIED.id(),
+                0,
+                opSeq,
+                0,
+                0,
+                new PeerInputRef(ModuleId.ACCOUNT.id(), LinkType.FREEZE_ACK.id(),
+                        ackLinkSeq, 0, 1),
+                List.of());
+        ExpandableArrayBuffer buffer = buffers.get();
+        int walLength = codec.encodeWalRecord(record, buffer, 0);
+        byte[] seqFrame = new byte[walLength];
+        buffer.getBytes(0, seqFrame, 0, walLength);
+        offerSeqFrame(seqFrame, opSeq);
+    }
+
+    /**
      * 撤单输入对应的出站帧：仅有一条输入 record，可有清算输出，也可以没有。
      *
      * <p>有清算命令时写 SETTLE WAL + 账户账单；全部命令不可撤时也写一条只有

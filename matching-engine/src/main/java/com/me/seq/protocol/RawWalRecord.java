@@ -33,9 +33,18 @@ public final class RawWalRecord {
     private final long linkSeq;
     private final int bodyLength;
     private long logSeq;
+    /** body 首字节的 inputRef kind：1=Kafka，2=Peer，3=Admin。 */
+    private final int inputKind;
+    private final int kafkaTopicId;
+    private final int kafkaPartition;
+    private final long kafkaOffset;
+    private final int peerFromModule;
+    private final int peerFromLinkType;
+    private final long peerFromLinkSeq;
 
     private RawWalRecord(byte[] frame, int payloadLength, int module, int recordType,
-                         int linkType, long opSeq, long linkSeq, int bodyLength, long logSeq) {
+                         int linkType, long opSeq, long linkSeq, int bodyLength, long logSeq,
+                         InputRefFields input) {
         this.frame = frame;
         this.payloadLength = payloadLength;
         this.module = module;
@@ -45,6 +54,20 @@ public final class RawWalRecord {
         this.linkSeq = linkSeq;
         this.bodyLength = bodyLength;
         this.logSeq = logSeq;
+        this.inputKind = input.kind;
+        this.kafkaTopicId = input.topicId;
+        this.kafkaPartition = input.partition;
+        this.kafkaOffset = input.offset;
+        this.peerFromModule = input.fromModule;
+        this.peerFromLinkType = input.fromLinkType;
+        this.peerFromLinkSeq = input.fromLinkSeq;
+    }
+
+    /** body 里 inputRef 的定位字段；ORDER 索引只依赖这些值。 */
+    private record InputRefFields(int kind, int topicId, int partition, long offset,
+                                  int fromModule, int fromLinkType, long fromLinkSeq) {
+
+        static final InputRefFields EMPTY = new InputRefFields(0, 0, 0, 0L, 0, 0, 0L);
     }
 
     /**
@@ -106,8 +129,56 @@ public final class RawWalRecord {
         long opSeq = buffer.getLong(base + 12);
         long linkSeq = buffer.getLong(base + 20);
         long logSeq = buffer.getLong(base + 36);
+        InputRefFields input = parseInputRef(buffer, base + SeqProtocol.WAL_HEADER_LEN,
+                bodyLength);
         return new RawWalRecord(frame, payloadLength, module, recordType, linkType,
-                opSeq, linkSeq, bodyLength, logSeq);
+                opSeq, linkSeq, bodyLength, logSeq, input);
+    }
+
+    /**
+     * 解析 body 首部 inputRef 的定位字段（不解析 outputs）。
+     *
+     * <p>与 {@link WalRecordCodec} 的 body 布局一致：kind(1) + 字段。Kafka 需要
+     * topicId(4)/partition(4)/offset(8)，Peer 需要 fromModule(1)/fromLinkType(1)/
+     * fromLinkSeq(8)/elementIndex(4)/elementCount(4)，Admin 为 recordId(8)+linkSeq(8)。
+     */
+    private static InputRefFields parseInputRef(ByteBuffer buffer, int bodyStart,
+                                                int bodyLength) {
+        if (bodyLength < 1) {
+            throw new IllegalArgumentException("WAL body has no inputRef: bodyLength=0");
+        }
+        int kind = buffer.get(bodyStart) & 0xFF;
+        return switch (kind) {
+            case 1 -> {
+                if (bodyLength < 1 + 4 + 4 + 8) {
+                    throw new IllegalArgumentException(
+                            "kafka inputRef truncated: bodyLength=" + bodyLength);
+                }
+                yield new InputRefFields(kind,
+                        buffer.getInt(bodyStart + 1),
+                        buffer.getInt(bodyStart + 5),
+                        buffer.getLong(bodyStart + 9),
+                        0, 0, 0L);
+            }
+            case 2 -> {
+                if (bodyLength < 1 + 1 + 1 + 8 + 4 + 4) {
+                    throw new IllegalArgumentException(
+                            "peer inputRef truncated: bodyLength=" + bodyLength);
+                }
+                yield new InputRefFields(kind, 0, 0, 0L,
+                        buffer.get(bodyStart + 1) & 0xFF,
+                        buffer.get(bodyStart + 2) & 0xFF,
+                        buffer.getLong(bodyStart + 3));
+            }
+            case 3 -> {
+                if (bodyLength < 1 + 8 + 8) {
+                    throw new IllegalArgumentException(
+                            "admin inputRef truncated: bodyLength=" + bodyLength);
+                }
+                yield new InputRefFields(kind, 0, 0, 0L, 0, 0, 0L);
+            }
+            default -> throw new IllegalArgumentException("unknown inputRef kind: " + kind);
+        };
     }
 
     /**
@@ -184,5 +255,39 @@ public final class RawWalRecord {
 
     public long logSeq() {
         return logSeq;
+    }
+
+    /**
+     * 转成 ORDER 模块 WAL 索引项；不支持的 inputRef（Admin）返回 {@code null}。
+     *
+     * <p>Kafka 输入使用 {@link OrderWalIndexEntry#LINK_KAFKA} + topic/partition/offset；
+     * 对端输入使用冻结回执 linkType，源记录带 Aeron 输出时用 {@code ..._DONE} 变体
+     * （单行即可判定完成），不再需要额外的 flags 字段。
+     */
+    public OrderWalIndexEntry toOrderIndexEntry() {
+        return switch (inputKind) {
+            case 1 -> new OrderWalIndexEntry(opSeq, OrderWalIndexEntry.LINK_KAFKA, 0L,
+                    kafkaTopicId, kafkaPartition, kafkaOffset);
+            case 2 -> new OrderWalIndexEntry(opSeq, peerIndexLinkType(), peerFromLinkSeq,
+                    0, 0, 0L);
+            default -> null;
+        };
+    }
+
+    /**
+     * 对端输入的索引 linkType：基础类型 + 完成变体。
+     * 源 WAL 记录带 Aeron 输出（linkType != 0）时使用 {@code ..._DONE}。
+     */
+    private int peerIndexLinkType() {
+        boolean completed = linkType != 0;
+        if (peerFromLinkType == LinkType.FREEZE_ACK.id()) {
+            return completed ? OrderWalIndexEntry.LINK_FREEZE_ACK_DONE
+                    : OrderWalIndexEntry.LINK_FREEZE_ACK;
+        }
+        if (peerFromLinkType == LinkType.SETTLE_ACK.id()) {
+            return completed ? OrderWalIndexEntry.LINK_SETTLE_ACK_DONE
+                    : OrderWalIndexEntry.LINK_SETTLE_ACK;
+        }
+        return peerFromLinkType;
     }
 }

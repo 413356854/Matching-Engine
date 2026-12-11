@@ -11,14 +11,13 @@ import com.me.kafka.TopicIds;
 import com.me.order.service.OrderOperationService;
 import com.me.order.service.OrderSeqWatermarks;
 import com.me.seq.protocol.AeronWalOutput;
-import com.me.seq.protocol.KafkaInputRef;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
-import com.me.seq.protocol.PeerInputRef;
+import com.me.seq.protocol.OrderIndexPage;
+import com.me.seq.protocol.OrderWalIndexEntry;
 import com.me.seq.protocol.WalOutput;
 import com.me.seq.protocol.WalRecord;
 import com.me.seq.protocol.WalRecordCodec;
-import com.me.seq.protocol.WalRecordPage;
 import com.me.shared.event.AeronFreezeResultBatch;
 import com.me.shared.order.OrderCancelBatch;
 import com.me.shared.order.OrderCommandBatch;
@@ -26,6 +25,7 @@ import com.me.snapshot.SnapshotRecoveryProperties;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,25 +35,31 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.stereotype.Component;
 
 /**
- * 委托模块自己的序列号 WAL 回放（phase 70，委托主段）。
+ * 委托模块的 WAL 回放（phase 70，委托主段）。
  *
- * <p>按 order opSeq 升序回放：每个 opSeq 对应一条输入——下单 / 撤单的 Kafka 原记录，
- * 或账户冻结回执（参数来自账户 FREEZE_ACK 链路文件）。回放允许 opSeq 空洞以兼容
- * 旧 WAL；每条记录必须让 service 重新分配出与原始运行相同的 orderSeq。
+ * <p>输入源是 {@code order/order-opseq-<start>-<end>.log}（{@link OrderWalIndexEntry}）：
+ * 每个 opSeq 对应一次输入，索引只保留定位信息，参数按 linkType 分别读取：
+ * <ul>
+ *   <li>{@link OrderWalIndexEntry#LINK_KAFKA}：按 topicId/partition/offset 到 Kafka
+ *       取回原始下单 / 撤单记录（{@link ReplayInputFetcher}）；</li>
+ *   <li>{@code ACCOUNT/FREEZE_ACK}：按 linkSeq 到账户链路文件
+ *       {@code order/account-freeze-ack-<start>-<end>.log} 取回执参数块。</li>
+ * </ul>
  *
- * <p>序列号 WAL 是重启恢复的唯一输入源；本组件只处理快照切点之后已经落 WAL 的
- * 记录，未落 WAL 的回执由 {@code SeqQueueService} 的队列缺口回补统一处理。
+ * <p>同一 opSeq 的 journal + 完成记录会写两行索引：只有 journal、没有完成记录说明
+ * 原始执行在写完成记录前中断，该回执不进入连续水位、也不在这里应用，留给队列缺口
+ * 回补走 live 路径完整重做（含清算输出）。
  *
- * <p>WAL 按页读取（每页 ≤100 条），读一页回放一页；每页只按页内
- * {@code PeerInputRef(FREEZE_ACK)} 聚合 linkSeq 区间到序列号模块取回执参数，
- * 不把整段 WAL / 整个链路文件加载进内存。
+ * <p>索引按页读取（每页 ≤100 个 opSeq），只把当前页的 Kafka 记录 / 回执参数加载进内存。
+ * 发送链路水位不再逐条从 WAL 头推进，而是直接取链路文件的最后 linkSeq
+ * （{@code WATERMARK_REQ}），保证回放后 live 分配从正确位置继续。
  */
 @Component
 @ConditionalOnExpression("${app.kafka.enabled:true} and ${app.seq-receiver.replay-on-start:true}")
 public final class OrderWalReplay {
 
     private static final int READ_MAX_BYTES = 256 * 1024;
-    /** 每页 opSeq 记录数：读一页回放一页，不堆积整段 WAL。 */
+    /** 每页 opSeq 组数：读一页回放一页，不堆积整段索引。 */
     private static final int READ_MAX_RECORDS = 100;
 
     private final SeqWatermarkClient seqClient;
@@ -96,7 +102,7 @@ public final class OrderWalReplay {
     }
 
     /**
-     * 从快照 orderSeq + 1 开始回放委托 WAL 主段。
+     * 从快照 orderSeq + 1 开始回放 ORDER 输入索引。
      *
      * <p>必须晚于账户段：账户回放可能补写 FREEZE_ACK WAL，这里读取回执参数时要能看到。
      */
@@ -107,18 +113,14 @@ public final class OrderWalReplay {
         try (ReplayInputFetcher inputFetcher =
                      new ReplayInputFetcher(clientFactory, kafkaProperties, recoveryProperties)) {
             while (true) {
-                // 读一页（≤100 条）回放一页：页内按 FREEZE_ACK linkSeq 聚合出区间，
-                // 只到序列号模块读取这些区间的回执参数，不加载整个链路文件。
-                WalRecordPage page = seqClient.readByOpSeqPage(ModuleId.ORDER, cursor,
+                OrderIndexPage page = seqClient.readOrderIndexPage(cursor,
                         READ_MAX_BYTES, READ_MAX_RECORDS);
-                List<WalRecord> records = decode(page.records());
-                if (records.isEmpty()) {
+                List<OrderWalIndexEntry> entries = page.entries();
+                if (entries.isEmpty()) {
                     break;
                 }
-                Map<Long, byte[]> ackPayloads = loadFreezeAckPayloads(records);
-                replayOrder(records, ackPayloads, appliedAcks, inputFetcher, inputOffsets);
-                // 每页推进一次连续回执前缀，及时丢弃已经连续的回执号，
-                // 集合只保留缺口附近的应用结果，不随回放总量增长。
+                replayPage(entries, inputFetcher, inputOffsets, appliedAcks);
+                // 每页推进一次连续回执前缀，集合只保留缺口附近的应用结果。
                 while (appliedAcks.remove(ackNext)) {
                     ackNext++;
                 }
@@ -129,7 +131,7 @@ public final class OrderWalReplay {
                 }
                 long next = page.lastOpSeq() + 1;
                 if (next <= cursor) {
-                    throw new IllegalStateException("order WAL page did not advance: cursor="
+                    throw new IllegalStateException("order index page did not advance: cursor="
                             + cursor + ", lastOpSeq=" + page.lastOpSeq());
                 }
                 cursor = next;
@@ -137,164 +139,191 @@ public final class OrderWalReplay {
         }
         // 接收水位只覆盖本段真正应用过的连续回执前缀；未应用的回执留给队列缺口回补。
         orderSeqWatermarks.restoreRecvFreezeAckSeq(ackNext - 1);
+        // 前缀之上、回放已经应用过的回执：队列回补会从缺口开始整段重发，dispatcher
+        // 必须跳过这些 linkSeq，否则会二次撮合（新 fatal 策略下就是启动即 fatal）。
+        orderSeqWatermarks.seedReplayedAcks(appliedAcks);
+        // 索引不再携带出站 linkSeq：发送水位直接跟随链路文件的最后序号。
+        orderSeqWatermarks.observeSendFreezeSeq(
+                seqClient.durableLinkSeqStrict(ModuleId.ORDER, LinkType.FREEZE.id()));
+        orderSeqWatermarks.observeSendSettleSeq(
+                seqClient.durableLinkSeqStrict(ModuleId.ORDER, LinkType.SETTLE.id()));
     }
 
     /**
-     * 按 order opSeq 升序回放。每个 opSeq 对应一条输入：
-     * 下单 / 撤单的 Kafka 原记录，或账户冻结回执（参数来自账户链路文件）。
+     * 回放一页索引：先按 opSeq 分组，再按 linkType 取输入参数。
      */
-    void replayOrder(List<WalRecord> records, Map<Long, byte[]> ackPayloads,
-                     Set<Long> appliedAcks, ReplayInputFetcher inputFetcher) {
-        replayOrder(records, ackPayloads, appliedAcks, inputFetcher, new OrderInputOffsets());
-    }
+    void replayPage(List<OrderWalIndexEntry> entries, ReplayInputFetcher inputFetcher,
+                    OrderInputOffsets inputOffsets, Set<Long> appliedAcks) {
+        Map<Long, List<OrderWalIndexEntry>> groups = new LinkedHashMap<>();
+        for (OrderWalIndexEntry entry : entries) {
+            groups.computeIfAbsent(entry.opSeq(), ignored -> new ArrayList<>()).add(entry);
+        }
+        Map<KafkaPosition, ConsumerRecord<String, ?>> kafkaRecords =
+                fetchKafkaRecords(groups, inputFetcher);
+        Map<Long, AeronFreezeResultBatch> ackBatches = loadAckPayloads(groups);
 
-    void replayOrder(List<WalRecord> records, Map<Long, byte[]> ackPayloads,
-                     Set<Long> appliedAcks, ReplayInputFetcher inputFetcher,
-                     OrderInputOffsets inputOffsets) {
-        long previous = Long.MIN_VALUE;
-        for (WalRecord record : records) {
-            if (record.opSeq() <= previous) {
-                throw new IllegalStateException("order WAL is not strictly ordered by opSeq: "
-                        + "previous=" + previous + ", actual=" + record.opSeq());
-            }
-            previous = record.opSeq();
-            long current = orderOperationService.currentSeq();
-            if (record.opSeq() <= current) {
-                throw new IllegalStateException("order replay opSeq " + record.opSeq()
-                        + " is not after current orderSeq " + current);
-            }
-            // 让 service 在本次输入上重新分配出与原始运行相同的 orderSeq。
-            orderOperationService.restoreSeq(record.opSeq() - 1);
-            // 发送链路水位跟随 WAL 原始 linkSeq：回放不重新分配 freeze / settle 序号，
-            // 但快照之后已经发出的账单必须把计数推进到记录头里的 linkSeq。
-            advanceSendWatermark(record);
-
-            if (record.inputRef() instanceof KafkaInputRef kafka) {
-                replayOrderKafkaInput(kafka, record.opSeq(), inputFetcher, inputOffsets);
-            } else if (record.inputRef() instanceof PeerInputRef peer) {
-                replayOrderAck(peer, record.opSeq(), ackPayloads, appliedAcks);
+        for (Map.Entry<Long, List<OrderWalIndexEntry>> group : groups.entrySet()) {
+            long opSeq = group.getKey();
+            List<OrderWalIndexEntry> items = group.getValue();
+            OrderWalIndexEntry input = items.get(0);
+            if (input.kafka()) {
+                replayKafkaInput(input, opSeq, kafkaRecords, inputOffsets);
+            } else if (input.linkSeq() > 0) {
+                if (!input.freezeAck()) {
+                    throw new IllegalStateException("unsupported order index peer linkType="
+                            + input.linkType() + ", opSeq=" + opSeq);
+                }
+                if (!ackCompleted(items)) {
+                    // journal-only：不推进连续水位、不应用，交给队列缺口回补走 live 重做。
+                    // 必须消耗该 opSeq，避免下一条 live 输入复用序号后与残留 journal 混组。
+                    orderOperationService.restoreSeq(opSeq);
+                    continue;
+                }
+                AeronFreezeResultBatch batch = ackBatches.get(input.linkSeq());
+                if (batch == null) {
+                    throw new IllegalStateException("missing FREEZE_ACK for linkSeq "
+                            + input.linkSeq() + ": not found in account WAL");
+                }
+                replayAck(batch, opSeq, appliedAcks);
             } else {
-                throw new IllegalStateException("unsupported order replay inputRef: opSeq="
-                        + record.opSeq() + ", inputRef=" + record.inputRef());
-            }
-
-            long applied = orderOperationService.currentSeq();
-            if (applied != record.opSeq()) {
-                throw new IllegalStateException("order replay allocated opSeq " + applied
-                        + " but WAL expects " + record.opSeq());
+                throw new IllegalStateException("unsupported order index linkType="
+                        + input.linkType() + ", opSeq=" + opSeq);
             }
         }
     }
 
-    /**
-     * 委托发送链路水位：按 WAL 记录头推进。
-     *
-     * <p>回放不重新分配 freeze / settle 序号；但快照之后已发出的账单在 WAL 里带有原始
-     * linkSeq，必须把内存计数器推进到该值，后续 live 分配才能从正确位置继续。
-     * 同一 opSeq 区间的 linkSeq 可能因多 symbol 并发分配而乱序，{@code observe*} 取 max。
-     */
-    private void advanceSendWatermark(WalRecord record) {
-        if (record.linkType() == LinkType.FREEZE.id()) {
-            orderSeqWatermarks.observeSendFreezeSeq(record.linkSeq());
-        } else if (record.linkType() == LinkType.SETTLE.id()) {
-            orderSeqWatermarks.observeSendSettleSeq(record.linkSeq());
+    /** 按 topic 批量取回本页的 Kafka 输入；返回 (topicId, partition, offset) → record。 */
+    private Map<KafkaPosition, ConsumerRecord<String, ?>> fetchKafkaRecords(
+            Map<Long, List<OrderWalIndexEntry>> groups, ReplayInputFetcher inputFetcher) {
+        Map<Integer, List<OrderWalIndexEntry>> byTopic = new LinkedHashMap<>();
+        for (List<OrderWalIndexEntry> group : groups.values()) {
+            OrderWalIndexEntry input = group.get(0);
+            if (input.kafka()) {
+                byTopic.computeIfAbsent(input.topicId(), ignored -> new ArrayList<>())
+                        .add(input);
+            }
         }
+        Map<KafkaPosition, ConsumerRecord<String, ?>> result = new HashMap<>();
+        for (Map.Entry<Integer, List<OrderWalIndexEntry>> entry : byTopic.entrySet()) {
+            String topic = kafkaTopic(entry.getKey());
+            List<ReplayMapping> mappings = new ArrayList<>(entry.getValue().size());
+            for (OrderWalIndexEntry indexEntry : entry.getValue()) {
+                mappings.add(new ReplayMapping(topic, indexEntry.partition(),
+                        indexEntry.offset(), indexEntry.opSeq()));
+            }
+            List<ConsumerRecord<String, ?>> fetched = inputFetcher.fetch(topic, mappings);
+            for (int index = 0; index < mappings.size(); index++) {
+                ReplayMapping mapping = mappings.get(index);
+                result.put(new KafkaPosition(entry.getKey(), mapping.partition(),
+                        mapping.offset()), fetched.get(index));
+            }
+        }
+        return result;
     }
 
-    private void replayOrderKafkaInput(KafkaInputRef ref, long opSeq,
-                                       ReplayInputFetcher inputFetcher,
-                                       OrderInputOffsets inputOffsets) {
-        String topic;
-        if (ref.topicId() == orderCommandTopicId) {
-            topic = orderCommandTopic;
-        } else if (ref.topicId() == orderCancelTopicId) {
-            topic = orderCancelTopic;
-        } else {
-            throw new IllegalStateException("unsupported order Kafka input topicId: "
-                    + ref.topicId());
-        }
-        // 本输入已按 WAL 重放，per-partition 起点至少推进到 offset + 1。
-        inputOffsets.merge(topic, ref.partition(), ref.offset());
-        List<ConsumerRecord<String, ?>> fetched = inputFetcher.fetch(topic,
-                List.of(new ReplayMapping(topic, ref.partition(), ref.offset(), 0L)));
-        if (fetched.size() != 1) {
-            throw new IllegalStateException("failed to fetch order input: topic=" + topic
-                    + ", partition=" + ref.partition() + ", offset=" + ref.offset());
-        }
-        BatchOutput output = BatchOutput.replay("seq-replay-order", orderCommitPipeline, opSeq);
-        if (topic.equals(orderCommandTopic)) {
-            orderOperationService.executeCommands(
-                    cast(fetched, OrderCommandBatch.class), output);
-        } else {
-            orderOperationService.executeCancels(
-                    cast(fetched, OrderCancelBatch.class), output);
-        }
-    }
-
-    /**
-     * 委托回执输入：WAL 记录只带 {@code PeerInputRef(ACCOUNT, FREEZE_ACK, linkSeq)}，
-     * 回执报文参数从账户 FREEZE_ACK 链路文件按 linkSeq 取回。
-     */
-    private void replayOrderAck(PeerInputRef peer, long opSeq, Map<Long, byte[]> ackPayloads,
-                                Set<Long> appliedAcks) {
-        if (peer.fromModule() != ModuleId.ACCOUNT.id()
-                || peer.fromLinkType() != LinkType.FREEZE_ACK.id()) {
-            throw new IllegalStateException("unsupported order peer input: " + peer);
-        }
-        AeronFreezeResultBatch batch = resolveAck(peer.fromLinkSeq(), ackPayloads);
-        // 并行回执 handler 的完成顺序不等于 linkSeq 顺序；ordered 版本不做水位检查 /
-        // 推进，接收水位在全部回执重放后按连续前缀统一恢复。
-        BatchOutput output = BatchOutput.replay("seq-replay-order", orderCommitPipeline, opSeq);
-        orderOperationService.executeFreezeResultsOrdered(batch, output);
-        appliedAcks.add(peer.fromLinkSeq());
-    }
-
-    /** 回执参数只取账户 WAL 中已持久化的记录；缺失说明 WAL 不完整，直接失败。 */
-    private AeronFreezeResultBatch resolveAck(long linkSeq, Map<Long, byte[]> ackPayloads) {
-        byte[] payload = ackPayloads.get(linkSeq);
-        if (payload == null) {
-            throw new IllegalStateException("missing FREEZE_ACK for linkSeq " + linkSeq
-                    + ": not found in account WAL");
-        }
-        return codec.decodeFreezeResultBatch(payload);
-    }
-
-    /**
-     * 从账户链路文件批量读取委托 WAL 中引用到的 FREEZE_ACK 参数块。
-     *
-     * <p>区间只取委托 WAL 中 {@code PeerInputRef(FREEZE_ACK)} 的 linkSeq 最小/最大范围；
-     * 没有引用时不读。未记录在委托 WAL 的回执不在这里补放，由队列缺口回补处理。
-     */
-    private Map<Long, byte[]> loadFreezeAckPayloads(List<WalRecord> orderRecords) {
+    /** 本页完整回执的参数块：按 linkSeq 从账户 FREEZE_ACK 链路文件读取。 */
+    private Map<Long, AeronFreezeResultBatch> loadAckPayloads(
+            Map<Long, List<OrderWalIndexEntry>> groups) {
         long min = Long.MAX_VALUE;
         long max = 0;
-        for (WalRecord record : orderRecords) {
-            if (record.inputRef() instanceof PeerInputRef peer
-                    && peer.fromModule() == ModuleId.ACCOUNT.id()
-                    && peer.fromLinkType() == LinkType.FREEZE_ACK.id()) {
-                min = Math.min(min, peer.fromLinkSeq());
-                max = Math.max(max, peer.fromLinkSeq());
+        for (List<OrderWalIndexEntry> group : groups.values()) {
+            OrderWalIndexEntry input = group.get(0);
+            if (!input.kafka() && input.linkSeq() > 0 && input.freezeAck()
+                    && ackCompleted(group)) {
+                min = Math.min(min, input.linkSeq());
+                max = Math.max(max, input.linkSeq());
             }
         }
         if (max < min) {
             return Map.of();
         }
-        Map<Long, byte[]> payloads = new HashMap<>();
+        Map<Long, AeronFreezeResultBatch> payloads = new HashMap<>();
         List<byte[]> raw = seqClient.readLinkRange(ModuleId.ACCOUNT, LinkType.FREEZE_ACK,
                 min, max, READ_MAX_BYTES, READ_MAX_RECORDS);
         for (byte[] bytes : raw) {
             WalRecord record = WalRecordCodec.decode(bytes);
-            payloads.put(record.linkSeq(), aeronPayload(record));
+            payloads.put(record.linkSeq(), codec.decodeFreezeResultBatch(aeronPayload(record)));
         }
         return payloads;
     }
 
-    private static List<WalRecord> decode(List<byte[]> raw) {
-        List<WalRecord> records = new ArrayList<>(raw.size());
-        for (byte[] bytes : raw) {
-            records.add(WalRecordCodec.decode(bytes));
+    private void replayKafkaInput(OrderWalIndexEntry input, long opSeq,
+                                  Map<KafkaPosition, ConsumerRecord<String, ?>> kafkaRecords,
+                                  OrderInputOffsets inputOffsets) {
+        String topic = kafkaTopic(input.topicId());
+        ConsumerRecord<String, ?> record = kafkaRecords.get(new KafkaPosition(
+                input.topicId(), input.partition(), input.offset()));
+        if (record == null) {
+            throw new IllegalStateException("failed to fetch order input: topic=" + topic
+                    + ", partition=" + input.partition() + ", offset=" + input.offset());
         }
-        return records;
+        long current = orderOperationService.currentSeq();
+        if (opSeq <= current) {
+            throw new IllegalStateException("order replay opSeq " + opSeq
+                    + " is not after current orderSeq " + current);
+        }
+        orderOperationService.restoreSeq(opSeq - 1);
+        // 本输入已按索引重放，per-partition 起点至少推进到 offset。
+        inputOffsets.merge(topic, input.partition(), input.offset());
+        List<ConsumerRecord<String, ?>> single = List.of(record);
+        BatchOutput output = BatchOutput.replay("seq-replay-order", orderCommitPipeline, opSeq);
+        if (topic.equals(orderCommandTopic)) {
+            orderOperationService.executeCommands(
+                    cast(single, OrderCommandBatch.class), output);
+        } else {
+            orderOperationService.executeCancels(
+                    cast(single, OrderCancelBatch.class), output);
+        }
+        long applied = orderOperationService.currentSeq();
+        if (applied != opSeq) {
+            throw new IllegalStateException("order replay allocated opSeq " + applied
+                    + " but index expects " + opSeq);
+        }
+    }
+
+    private void replayAck(AeronFreezeResultBatch batch, long opSeq, Set<Long> appliedAcks) {
+        long current = orderOperationService.currentSeq();
+        if (opSeq <= current) {
+            throw new IllegalStateException("order replay opSeq " + opSeq
+                    + " is not after current orderSeq " + current);
+        }
+        orderOperationService.restoreSeq(opSeq - 1);
+        BatchOutput output = BatchOutput.replay("seq-replay-order", orderCommitPipeline, opSeq);
+        // 并行回执 handler 的完成顺序不等于 linkSeq 顺序；ordered 版本不做水位检查 /
+        // 推进，接收水位在全部回执重放后按连续前缀统一恢复。
+        orderOperationService.executeFreezeResultsOrdered(batch, output);
+        appliedAcks.add(batch.linkSeq());
+        long applied = orderOperationService.currentSeq();
+        if (applied != opSeq) {
+            throw new IllegalStateException("order replay allocated opSeq " + applied
+                    + " but index expects " + opSeq);
+        }
+    }
+
+    /**
+     * 回执输入是否完整：journal 之外还有完成记录（同 opSeq 两行），或单行的
+     * {@code ..._DONE} 完成记录（源 WAL 记录带 Aeron 输出）。
+     */
+    private static boolean ackCompleted(List<OrderWalIndexEntry> group) {
+        if (group.size() > 1) {
+            return true;
+        }
+        for (OrderWalIndexEntry entry : group) {
+            if (entry.done()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String kafkaTopic(int topicId) {
+        if (topicId == orderCommandTopicId) {
+            return orderCommandTopic;
+        }
+        if (topicId == orderCancelTopicId) {
+            return orderCancelTopic;
+        }
+        throw new IllegalStateException("unsupported order Kafka input topicId: " + topicId);
     }
 
     private static byte[] aeronPayload(WalRecord record) {
@@ -325,5 +354,9 @@ public final class OrderWalReplay {
             throw new IllegalStateException("missing app.kafka.topics." + key);
         }
         return value;
+    }
+
+    /** (topicId, partition, offset) → 原始 Kafka 记录。 */
+    private record KafkaPosition(int topicId, int partition, long offset) {
     }
 }

@@ -89,6 +89,17 @@ public final class ServerMessages {
         return buffer.array();
     }
 
+    /** 读取 ORDER 模块 order-opseq-* 索引：fromOpSeq + 限额。 */
+    public static byte[] readOrderIndexReq(byte module, long fromOpSeq, int maxBytes,
+                                           int maxRecords) {
+        ByteBuffer buffer = buffer(17);
+        buffer.put(module);
+        buffer.putLong(fromOpSeq);
+        buffer.putInt(maxBytes);
+        buffer.putInt(maxRecords);
+        return buffer.array();
+    }
+
     /** 按 logSeq 续读；字段布局与 {@link #readReq} 相同，游标语义不同。 */
     public static byte[] readLogReq(byte module, long fromLogSeq, int maxBytes, int maxRecords) {
         ByteBuffer buffer = buffer(17);

@@ -11,6 +11,8 @@ import com.me.seq.protocol.AeronWalOutput;
 import com.me.seq.protocol.KafkaInputRef;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
+import com.me.seq.protocol.OrderIndexPage;
+import com.me.seq.protocol.OrderWalIndexEntry;
 import com.me.seq.protocol.PeerInputRef;
 import com.me.seq.protocol.RawWalRecord;
 import com.me.seq.protocol.RecordType;
@@ -18,6 +20,7 @@ import com.me.seq.protocol.WalRecord;
 import com.me.seq.protocol.WalRecordCodec;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -129,52 +132,190 @@ class SeqRecordStoreTest {
     }
 
     @Test
-    void persistsRecordsWithoutRecipientInOpSeqLog() throws Exception {
-        WalRecord noOutput = new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), 0, 1, 0, 0, new KafkaInputRef(1, 0, 1), List.of());
-        WalRecord depositAck = new WalRecord(ModuleId.ACCOUNT.id(), RecordType.INPUT_APPLIED.id(), LinkType.DEPOSIT_ACK.id(), 1, 1, 0, new KafkaInputRef(1, 0, 1), List.of(new AeronWalOutput(2003, 1, 0, 1, new byte[]{1})));
+    void ordersNoOutputInputsGoToOrderIndexInsteadOfInputLog() throws Exception {
+        WalRecord journal = new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(),
+                0, 1, 0, 0,
+                new PeerInputRef(ModuleId.ACCOUNT.id(), LinkType.FREEZE_ACK.id(), 5, 0, 1),
+                List.of());
+        WalRecord depositAck = new WalRecord(ModuleId.ACCOUNT.id(), RecordType.INPUT_APPLIED.id(),
+                LinkType.DEPOSIT_ACK.id(), 1, 1, 0, new KafkaInputRef(1, 0, 1),
+                List.of(new AeronWalOutput(2003, 1, 0, 1, new byte[]{1})));
 
         try (SeqRecordStore store = new SeqRecordStore(dir)) {
-            // linkType=0 的输入必须保留：它没有 linkSeq，但会推进委托状态；
-            // DEPOSIT_ACK 没有归属目录，仍然跳过。
-            assertEquals(1, store.appendBatch(List.of(noOutput, depositAck)));
-            assertEquals(1, store.forcePending());
+            // ORDER linkType=0 的输入只写 order/order-opseq-* 索引；
+            // DEPOSIT_ACK 没有归属目录，仍然跳过。两者都不占用目录 logSeq。
+            assertEquals(0, store.appendBatch(List.of(journal, depositAck)));
+            assertEquals(0, store.forcePending());
             assertEquals(1, store.maxOpSeq(ModuleId.ORDER));
-            assertEquals(1, store.accountLogSeq());
+            assertEquals(0, store.accountLogSeq());
             assertEquals(0, store.orderLogSeq());
-            assertTrue(Files.exists(dir.resolve("opseq/order-input-1-1000.log")));
-            assertFalse(hasLogFiles(dir.resolve("account")));
-            assertFalse(hasLogFiles(dir.resolve("order")));
+            assertFalse(Files.exists(dir.resolve("opseq/order-input-1-1000.log")));
+            assertTrue(Files.exists(dir.resolve("order/order-opseq-1-1000.log")));
+            assertTrue(store.readRaw(ModuleId.ORDER, 1, 1 << 20, 100).records().isEmpty());
 
-            SeqRecordStore.ReadResult read = store.readRaw(ModuleId.ORDER, 1,
-                    1 << 20, 100);
-            assertEquals(1, read.records().size());
-            assertFalse(read.hasMore());
-            WalRecord decoded = WalRecordCodec.decode(read.records().get(0));
-            assertEquals(1, decoded.opSeq());
-            assertEquals(0, decoded.linkType());
+            OrderIndexPage page = store.readOrderIndex(1, 1 << 20, 100);
+            assertEquals(1, page.entries().size());
+            OrderWalIndexEntry entry = page.entries().get(0);
+            assertEquals(1, entry.opSeq());
+            assertEquals(OrderWalIndexEntry.LINK_FREEZE_ACK, entry.linkType());
+            assertEquals(5, entry.linkSeq());
+            assertFalse(entry.done());
+            assertFalse(page.hasMore());
 
-            // 链路记录照常落盘，logSeq 继续递增。
+            // 链路记录照常落盘，logSeq 从 1 开始。
             assertEquals(1, store.appendBatch(List.of(
                     record(ModuleId.ORDER, LinkType.FREEZE, 9))));
             assertEquals(1, store.forcePending());
-            assertEquals(2, store.accountLogSeq());
+            assertEquals(1, store.accountLogSeq());
             assertNotNull(store.lookup(ModuleId.ORDER, LinkType.FREEZE.id(), 9));
+            assertEquals(1, store.readRaw(ModuleId.ORDER, 1, 1 << 20, 100)
+                    .records().size());
         }
 
         assertTrue(hasLogFiles(dir.resolve("account")));
-        assertFalse(hasLogFiles(dir.resolve("order")));
+        assertFalse(hasLinkFiles(dir.resolve("order")));
 
         try (SeqRecordStore reopened = new SeqRecordStore(dir)) {
             assertEquals(9, reopened.maxOpSeq(ModuleId.ORDER));
-            assertEquals(2, reopened.accountLogSeq());
-            assertEquals(2, reopened.readRaw(ModuleId.ORDER, 1, 1 << 20, 100)
+            assertEquals(1, reopened.accountLogSeq());
+            assertEquals(1, reopened.readRaw(ModuleId.ORDER, 1, 1 << 20, 100)
                     .records().size());
+            // 索引恢复：opSeq 1 的 journal + opSeq 9 的命令都在。
+            OrderIndexPage page = reopened.readOrderIndex(1, 1 << 20, 100);
+            assertEquals(2, page.entries().size());
             // 重启后新记录不能复用已有 logSeq。
             assertEquals(1, reopened.appendBatch(List.of(
                     record(ModuleId.ORDER, LinkType.FREEZE, 10))));
             assertEquals(1, reopened.forcePending());
-            assertEquals(3, reopened.accountLogSeq());
+            assertEquals(2, reopened.accountLogSeq());
         }
+    }
+
+    @Test
+    void orderIndexGroupsJournalAndCompletionRecords() throws Exception {
+        WalRecord journal = new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(),
+                0, 1, 0, 0,
+                new PeerInputRef(ModuleId.ACCOUNT.id(), LinkType.FREEZE_ACK.id(), 5, 0, 1),
+                List.of());
+        WalRecord completion = new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(),
+                LinkType.SETTLE.id(), 1, 3, 0,
+                new PeerInputRef(ModuleId.ACCOUNT.id(), LinkType.FREEZE_ACK.id(), 5, 0, 1),
+                List.of(new AeronWalOutput(2004, 3, 0, 1, new byte[]{1})));
+
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
+            assertEquals(1, store.appendBatch(List.of(journal, completion)));
+            assertEquals(1, store.forcePending());
+
+            // maxRecords=1 也不能把同一 opSeq 的 journal + 完成记录拆开。
+            OrderIndexPage page = store.readOrderIndex(1, 1 << 20, 1);
+            assertEquals(2, page.entries().size());
+            assertFalse(page.hasMore());
+            assertEquals(OrderWalIndexEntry.LINK_FREEZE_ACK,
+                    page.entries().get(0).linkType());
+            assertEquals(OrderWalIndexEntry.LINK_FREEZE_ACK_DONE,
+                    page.entries().get(1).linkType());
+            assertEquals(5, page.entries().get(0).linkSeq());
+            assertFalse(page.entries().get(0).done());
+            assertTrue(page.entries().get(1).done());
+            assertTrue(Files.exists(dir.resolve("account/order-settle-1-1000.log")));
+        }
+    }
+
+    @Test
+    void orderIndexReadStopsWhenPageIsFullAndResumesAtLastOpSeq() throws Exception {
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
+            // 2500 个 opSeq 跨 3 个段；opSeq 100 有 journal + 完成两行，验证组不拆页。
+            List<WalRecord> records = new ArrayList<>();
+            for (int opSeq = 1; opSeq <= 2_500; opSeq++) {
+                records.add(orderJournal(opSeq));
+                if (opSeq == 100) {
+                    records.add(orderJournal(opSeq));
+                }
+            }
+            assertEquals(0, store.appendBatch(records));
+
+            // 第一页在 100 组（2 行）后满：101 行、停到 opSeq 100。
+            OrderIndexPage first = store.readOrderIndex(1, 1 << 20, 100);
+            assertEquals(101, first.entries().size());
+            assertEquals(100, first.lastOpSeq());
+            assertTrue(first.hasMore());
+            int doubleRows = 0;
+            for (OrderWalIndexEntry entry : first.entries()) {
+                if (entry.opSeq() == 100) {
+                    doubleRows++;
+                }
+            }
+            assertEquals(2, doubleRows);
+
+            // 第二页从 lastOpSeq + 1 继续，只读需要的段（段内排序后按 opSeq 输出）。
+            OrderIndexPage second = store.readOrderIndex(first.lastOpSeq() + 1,
+                    1 << 20, 100);
+            assertEquals(101, second.entries().get(0).opSeq());
+            assertEquals(200, second.lastOpSeq());
+            assertTrue(second.hasMore());
+
+            // 逐页读完：2501 行 / 25 页，页内 opSeq 单调，最后一页 hasMore=false。
+            List<OrderWalIndexEntry> all = new ArrayList<>();
+            int pages = 0;
+            long cursor = 1;
+            while (true) {
+                OrderIndexPage page = store.readOrderIndex(cursor, 1 << 20, 100);
+                assertFalse(page.entries().isEmpty());
+                // 页满后即停：最多超出限额一个整组，不会一次返回多页数据。
+                assertTrue(page.entries().size() <= 101);
+                all.addAll(page.entries());
+                pages++;
+                for (int index = 1; index < page.entries().size(); index++) {
+                    assertTrue(page.entries().get(index - 1).opSeq()
+                            <= page.entries().get(index).opSeq());
+                }
+                if (!page.hasMore()) {
+                    break;
+                }
+                cursor = page.lastOpSeq() + 1;
+            }
+            assertEquals(2_501, all.size());
+            assertEquals(25, pages);
+            assertEquals(2_500, all.get(all.size() - 1).opSeq());
+        }
+    }
+
+    private static WalRecord orderJournal(long opSeq) {
+        return new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), 0,
+                opSeq, 0, 0,
+                new PeerInputRef(ModuleId.ACCOUNT.id(), LinkType.FREEZE_ACK.id(),
+                        opSeq, 0, 1),
+                List.of());
+    }
+
+    @Test
+    void orderIndexRecoveryTruncatesTornTail() throws Exception {
+        Path file = dir.resolve("order/order-opseq-1-1000.log");
+        try (SeqRecordStore store = new SeqRecordStore(dir)) {
+            assertEquals(0, store.appendBatch(List.of(
+                    orderJournal(1), orderJournal(2), orderJournal(3))));
+            store.forcePending();
+            assertEquals(3, store.maxOpSeq(ModuleId.ORDER));
+        }
+        long validSize = 3L * OrderWalIndexEntry.ENTRY_BYTES;
+        assertEquals(validSize, Files.size(file));
+
+        // 半条记录：启动扫描截断回最后一个完整条目。
+        Files.write(file, new byte[17], StandardOpenOption.APPEND);
+        try (SeqRecordStore reopened = new SeqRecordStore(dir)) {
+            assertEquals(3, reopened.readOrderIndex(1, 1 << 20, 100).entries().size());
+            assertEquals(3, reopened.maxOpSeq(ModuleId.ORDER));
+        }
+        assertEquals(validSize, Files.size(file));
+
+        // 完整 48B 但 magic 损坏：同样截断到损坏条目前。
+        Files.write(file, new byte[OrderWalIndexEntry.ENTRY_BYTES],
+                StandardOpenOption.APPEND);
+        try (SeqRecordStore reopened = new SeqRecordStore(dir)) {
+            assertEquals(3, reopened.readOrderIndex(1, 1 << 20, 100).entries().size());
+            assertEquals(3, reopened.maxOpSeq(ModuleId.ORDER));
+        }
+        assertEquals(validSize, Files.size(file));
     }
 
     @Test
@@ -461,6 +602,19 @@ class SeqRecordStoreTest {
         }
         try (Stream<Path> stream = Files.list(folder)) {
             return stream.anyMatch(path -> path.getFileName().toString().endsWith(".log"));
+        }
+    }
+
+    /** order/ 下除 order-opseq-* 索引外是否还有链路文件。 */
+    private static boolean hasLinkFiles(Path folder) throws Exception {
+        if (!Files.isDirectory(folder)) {
+            return false;
+        }
+        try (Stream<Path> stream = Files.list(folder)) {
+            return stream.anyMatch(path -> {
+                String name = path.getFileName().toString();
+                return name.endsWith(".log") && !name.startsWith("order-opseq-");
+            });
         }
     }
 

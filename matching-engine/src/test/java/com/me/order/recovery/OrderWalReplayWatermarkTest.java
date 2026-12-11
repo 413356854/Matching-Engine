@@ -1,8 +1,14 @@
 package com.me.order.recovery;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.me.aeron.AeronCodec;
@@ -10,6 +16,7 @@ import com.me.aeron.SeqWatermarkClient;
 import com.me.kafka.KafkaClientFactory;
 import com.me.kafka.KafkaClientProperties;
 import com.me.kafka.ModuleCommitPipeline;
+import com.me.kafka.OrderInputOffsets;
 import com.me.kafka.TopicIds;
 import com.me.order.service.OrderOperationService;
 import com.me.order.service.OrderSeqWatermarks;
@@ -17,14 +24,18 @@ import com.me.seq.protocol.AeronWalOutput;
 import com.me.seq.protocol.KafkaInputRef;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
+import com.me.seq.protocol.OrderWalIndexEntry;
 import com.me.seq.protocol.RecordType;
 import com.me.seq.protocol.WalRecord;
+import com.me.seq.protocol.WalRecordCodec;
+import com.me.shared.event.AeronFreezeResultBatch;
+import com.me.shared.event.OrderFreezeResultEvent;
 import com.me.shared.order.OrderCommandBatch;
 import com.me.snapshot.SnapshotRecoveryProperties;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -33,8 +44,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 /**
- * 回放内水位推进：发送链路计数器按 WAL 记录头里的 linkSeq 推进，快照值就是基线，
- * 不存在“回放后取 WAL 最大值回写”的后置恢复。
+ * ORDER WAL 索引回放：按 opSeq 分组，按 linkType 取 Kafka 记录 / 账户 FREEZE_ACK 参数。
  */
 @ExtendWith(MockitoExtension.class)
 class OrderWalReplayWatermarkTest {
@@ -80,40 +90,72 @@ class OrderWalReplayWatermarkTest {
     }
 
     @Test
-    void advancesSendWatermarksFromWalRecords() {
-        when(orderOperationService.currentSeq()).thenReturn(0L, 1L, 1L, 2L);
-        stubKafkaInput();
-        List<WalRecord> records = List.of(
-                freezeRecord(1, 5),
-                freezeRecord(2, 3));
+    void leavesJournalOnlyAckForQueueBackfill() {
+        Set<Long> applied = new HashSet<>();
 
-        service.replayOrder(records, Map.of(), new HashSet<>(), inputFetcher);
+        service.replayPage(List.of(ackEntry(1, OrderWalIndexEntry.LINK_FREEZE_ACK, 5)),
+                inputFetcher, new OrderInputOffsets(), applied);
 
-        // 第二条 linkSeq=3 小于第一条 5：推进只增不减。
-        assertEquals(5, orderSeqWatermarks.sendFreezeSeq());
+        // 只有输入 journal、没有完成记录：不能在回放里应用，留给队列回补 live 重做。
+        verify(orderOperationService, never()).executeFreezeResultsOrdered(any(), any());
+        verify(orderOperationService).restoreSeq(1);
+        assertTrue(applied.isEmpty());
     }
 
     @Test
-    void keepsSnapshotSendWatermarkWhenNoPostSnapshotRecords() {
-        // 快照切点水位，WAL 里没有后续 freeze / settle。
-        orderSeqWatermarks.restoreSendFreezeSeq(5);
-        orderSeqWatermarks.restoreSendSettleSeq(3);
+    void replaysCompletedAckGroupOnceFromFreezeAckFile() {
+        long ackLinkSeq = 5L;
+        byte[] payload = new byte[]{1, 2, 3};
+        AeronFreezeResultBatch ackBatch = new AeronFreezeResultBatch(ackLinkSeq, "BTC-USDT",
+                123, 0, 0L,
+                List.of(new OrderFreezeResultEvent("freeze:1", 99L, true, null)));
+        when(seqClient.readLinkRange(eq(ModuleId.ACCOUNT), eq(LinkType.FREEZE_ACK),
+                eq(ackLinkSeq), eq(ackLinkSeq), anyInt(), anyInt()))
+                .thenReturn(List.of(WalRecordCodec.encode(ackRecord(ackLinkSeq, payload))));
+        when(codec.decodeFreezeResultBatch(payload)).thenReturn(ackBatch);
+        when(orderOperationService.currentSeq()).thenReturn(0L, 1L);
+        Set<Long> applied = new HashSet<>();
 
-        service.replayOrder(List.of(), Map.of(), new HashSet<>(), inputFetcher);
+        service.replayPage(List.of(
+                        ackEntry(1, OrderWalIndexEntry.LINK_FREEZE_ACK, ackLinkSeq),
+                        ackEntry(1, OrderWalIndexEntry.LINK_FREEZE_ACK_DONE, ackLinkSeq)),
+                inputFetcher, new OrderInputOffsets(), applied);
 
-        assertEquals(5, orderSeqWatermarks.sendFreezeSeq());
-        assertEquals(3, orderSeqWatermarks.sendSettleSeq());
+        // 同一 opSeq 的 journal + 完成记录只应用一次。
+        verify(orderOperationService, times(1))
+                .executeFreezeResultsOrdered(eq(ackBatch), any());
+        assertEquals(Set.of(ackLinkSeq), applied);
     }
 
-    private void stubKafkaInput() {
+    @Test
+    void replaysKafkaInputFromIndexOffset() {
+        int topicId = TopicIds.topicId(COMMANDS_TOPIC);
+        OrderCommandBatch commandBatch = new OrderCommandBatch(List.of());
         ConsumerRecord<String, OrderCommandBatch> record = new ConsumerRecord<>(
-                COMMANDS_TOPIC, 0, 0L, "BTC-USDT", new OrderCommandBatch(List.of()));
-        List<ConsumerRecord<String, ?>> fetched = new ArrayList<>();
-        fetched.add(record);
-        when(inputFetcher.fetch(eq(COMMANDS_TOPIC), anyList())).thenReturn(fetched);
+                COMMANDS_TOPIC, 0, 7L, "BTC-USDT", commandBatch);
+        when(inputFetcher.fetch(eq(COMMANDS_TOPIC), anyList()))
+                .thenReturn(List.of(record));
+        when(orderOperationService.currentSeq()).thenReturn(0L, 1L);
+
+        service.replayPage(List.of(new OrderWalIndexEntry(1,
+                        OrderWalIndexEntry.LINK_KAFKA, 0L, topicId, 0, 7L)),
+                inputFetcher, new OrderInputOffsets(), new HashSet<>());
+
+        verify(orderOperationService, times(1)).executeCommands(anyList(), any());
     }
 
-    private static WalRecord freezeRecord(long opSeq, long linkSeq) {
-        return new WalRecord(ModuleId.ORDER.id(), RecordType.INPUT_APPLIED.id(), LinkType.FREEZE.id(), opSeq, linkSeq, 0, new KafkaInputRef(TopicIds.topicId(COMMANDS_TOPIC), 0, 0L), List.of(new AeronWalOutput(2002, linkSeq, 0, 1, new byte[]{1, 2, 3})));
+    private static OrderWalIndexEntry ackEntry(long opSeq, int linkType, long ackLinkSeq) {
+        return new OrderWalIndexEntry(opSeq, linkType, ackLinkSeq, 0, 0, 0L);
+    }
+
+    private static WalRecord ackRecord(long ackLinkSeq, byte[] payload) {
+        return new WalRecord(ModuleId.ACCOUNT.id(),
+                RecordType.INPUT_APPLIED.id(),
+                LinkType.FREEZE_ACK.id(),
+                1L,
+                ackLinkSeq,
+                0,
+                new KafkaInputRef(TopicIds.topicId(COMMANDS_TOPIC), 0, 0L),
+                List.of(new AeronWalOutput(2003, ackLinkSeq, 0, 1, payload)));
     }
 }

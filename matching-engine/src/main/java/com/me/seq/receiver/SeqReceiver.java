@@ -5,6 +5,8 @@ import com.me.seq.protocol.ControlMessageCodec;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.MsgType;
+import com.me.seq.protocol.OrderIndexPage;
+import com.me.seq.protocol.OrderWalIndexEntry;
 import com.me.seq.protocol.RawWalRecord;
 import com.me.seq.protocol.WalRecordCodec;
 import com.me.seq.server.ServerMessages;
@@ -247,6 +249,7 @@ public final class SeqReceiver implements AutoCloseable {
                 case READ_REQ -> handleRead(message);
                 case READ_LOG_REQ -> handleReadByLogSeq(message);
                 case READ_LINK_REQ -> handleReadByLinkSeq(message);
+                case READ_ORDER_INDEX_REQ -> handleReadOrderIndex(message);
                 case LOOKUP_REQ -> handleLookup(message);
                 case HEALTH_REQ -> handleHealth(message);
                 default -> log.error("unexpected seq-receiver query type: {}",
@@ -266,6 +269,29 @@ public final class SeqReceiver implements AutoCloseable {
         byte[] responseBody = ServerMessages.watermarkResp(durableLinkSeq, 0, 0, 3);
         offerResponse(ControlMessageCodec.encode(ServerMessages.control(
                 MsgType.WATERMARK_RESP, 0, message.correlationId(), responseBody)));
+    }
+
+    /** 读取 ORDER 输入索引：order/order-opseq-*，一页按 opSeq 分组返回。 */
+    private void handleReadOrderIndex(ControlMessage message) {
+        ByteBuffer body = ServerMessages.wrap(message.body());
+        ModuleId module = ModuleId.fromId(body.get() & 0xFF);
+        long fromOpSeq = body.getLong();
+        int maxBytes = body.getInt();
+        int maxRecords = body.getInt();
+        if (module != ModuleId.ORDER) {
+            sendReadResponse(message.correlationId(), new byte[0], false);
+            return;
+        }
+        int byteLimit = maxBytes <= 0 ? MAX_READ_RESPONSE_BYTES
+                : Math.min(maxBytes, MAX_READ_RESPONSE_BYTES);
+        int recordLimit = maxRecords <= 0 ? DEFAULT_READ_RECORDS : maxRecords;
+        OrderIndexPage page = store.readOrderIndex(fromOpSeq, byteLimit, recordLimit);
+        ByteArrayOutputStream payload = new ByteArrayOutputStream(
+                page.entries().size() * OrderWalIndexEntry.ENTRY_BYTES);
+        for (OrderWalIndexEntry entry : page.entries()) {
+            payload.writeBytes(entry.encode());
+        }
+        sendReadResponse(message.correlationId(), payload.toByteArray(), page.hasMore());
     }
 
     private void handleRead(ControlMessage message) {

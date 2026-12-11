@@ -666,6 +666,13 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             }
             // 这条冻结回执作为一次委托操作，分配主序列号；清算 WAL 会带上它。
             long opSeq = seqWatermarks.nextOpSeq();
+            // 写前日志：加锁 → next opSeq → opSeq WAL → 操作委托。
+            // journal 只带 opSeq + 输入 Peer(ACCOUNT/FREEZE_ACK)，不携带撮合/清算参数；
+            // 清算输出仍在 collectSettlementOffers 里写第二条（同 opSeq）完成记录。
+            // 回放路径（replay/discard）不重写 WAL。
+            if (output.live()) {
+                settlementAeronPublisher.offerAckInputJournal(opSeq, batch.linkSeq());
+            }
 
             List<OrderFreezeResultEvent> events = batch.msgList();
             List<PendingFreeze> pending = new ArrayList<>(events.size());
@@ -717,8 +724,12 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
 
     /**
      * 把冻结回执逐条落到内存委托：成功冻结的委托 ACCEPTED → PAID，失败的从内存移除。
-     * 只返回本次由 ACCEPTED 推进为 PAID 的委托；重复成功回执按委托状态忽略，
-     * 不会重复产生撮合对 / 清算输出。
+     * 只返回本次由 ACCEPTED 推进为 PAID 的委托。
+     *
+     * <p><b>回执必须被执行</b>：冻结回执代表账户侧已经动了账（冻结成功或拒绝），
+     * 任何一条回执落不到委托上（委托不存在、requestId 不匹配、状态不是 ACCEPTED）
+     * 都是账实不一致，直接抛异常，由调用方进入 fatal；重复回执由 Aeron 链路的 linkSeq
+     * 去重负责，不在本方法里忽略。
      *
      * <p><b>顺序执行</b>：A/B 实测逐事件线程池版本 5.62µs/event → 顺序 1.34µs/event，
      * submit/Future/await 的固定开销大于并行收益；逐事件计时保留（{@code applyTaskSum}），
@@ -737,10 +748,14 @@ public class OrderOperationServiceImpl implements OrderOperationService, OrderFr
             PendingFreeze source = pending.get(index);
             OrderFreezeApplyResult result = applied.get(index);
             if (!result.handled()) {
-                log.warn("order freeze result ignored: index={}, key={}, reason={}, event={}",
-                        source.source().index(), source.source().symbol(),
-                        result.reason(), source.event());
-                continue;
+                // 冻结回执代表账户侧已经执行（资金已冻结 / 已拒绝），必须落到内存委托上：
+                // 成功回执把委托推进到 PAID，失败回执把委托移除。落不到说明回执与委托状态
+                // 已经不一致（例如资金已锁但委托不可见、委托停在 ACCEPTED 永不撮合），
+                // 继续运行只会放大账实差异，按 fatal 中止，等待重启后从快照 / WAL 重放。
+                throw new IllegalStateException("order freeze result not applied: index="
+                        + source.source().index() + ", symbol=" + source.source().symbol()
+                        + ", orderId=" + source.event().orderId()
+                        + ", reason=" + result.reason() + ", event=" + source.event());
             }
             if (result.placedEvent() == null) {
                 continue;

@@ -158,6 +158,13 @@ public final class OrderFreezeAckDispatcher {
             fatalState.markFatal("order-ack-dispatcher", gap);
             throw gap;
         }
+        if (seqWatermarks.isReplayedAck(linkSeq)) {
+            // WAL 回放已应用、但连续水位尚未越过：队列缺口回补把后缀重发到这里。
+            // 只推进分发水位，不再入 ring / 二次撮合；连续水位由 applied 集合统一推进。
+            lastDispatched = linkSeq;
+            log.debug("replayed aeron freeze ack skipped: linkSeq={}", linkSeq);
+            return;
+        }
         lastDispatched = linkSeq;
 
         String symbol = batch.symbol() == null ? "" : batch.symbol();
@@ -182,6 +189,9 @@ public final class OrderFreezeAckDispatcher {
             }
             nextApplied = seqWatermarks.recvFreezeAckSeq() + 1;
             lastDispatched = nextApplied - 1;
+            // 回放已经应用过的后缀回执：放进连续完成集合，缺口回执 live 完成后
+            // 水位可一次越过它们；dispatch 侧另用 isReplayedAck 跳过去重投。
+            applied.addAll(seqWatermarks.replayedAcks());
             initialized = true;
         }
     }

@@ -1,5 +1,8 @@
 package com.me.order.service;
 
+import java.util.Collection;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.stereotype.Component;
 
@@ -32,6 +35,16 @@ public final class OrderSeqWatermarks {
 
     /** 接收账户结算序列号：最后完整应用的结算回执链路序号。 */
     private final AtomicLong recvSettleAckSeq = new AtomicLong();
+
+    /**
+     * WAL 回放已应用、但位于连续接收水位之上的冻结回执 linkSeq。
+     *
+     * <p>回放按 opSeq 顺序应用回执，完成顺序可能与 linkSeq 顺序交叉；连续水位只能
+     * 停在第一个缺口前。队列缺口回补会从水位 + 1 重发整段后缀，dispatcher 必须跳过
+     * 这些已经应用过的回执，否则会重复撮合（严格 fatal 下就是启动即 fatal）。
+     * 集合只覆盖启动时的在途窗口；linkSeq 全生命周期唯一，进程内保留即可。
+     */
+    private final Set<Long> replayedAckAbovePrefix = ConcurrentHashMap.newKeySet();
 
     public long opSeq() {
         return opSeq.get();
@@ -79,6 +92,40 @@ public final class OrderSeqWatermarks {
 
     public void restoreRecvFreezeAckSeq(long value) {
         restore(recvFreezeAckSeq, "recvFreezeAckSeq", value);
+    }
+
+    /**
+     * 回放结束后登记「已应用、但在连续水位之上」的冻结回执。
+     *
+     * <p>必须在 {@link #restoreRecvFreezeAckSeq(long)} 之后调用：只保留严格高于当前
+     * 连续水位的 linkSeq。dispatcher 初始化时把它们放进连续完成集合，回补重发时跳过
+     * 并推进分发水位；缺口回执 live 应用完成后，连续水位会一次性越过这些序号。
+     */
+    public void seedReplayedAcks(Collection<Long> linkSeqs) {
+        if (linkSeqs == null || linkSeqs.isEmpty()) {
+            return;
+        }
+        long prefix = recvFreezeAckSeq.get();
+        for (Long linkSeq : linkSeqs) {
+            if (linkSeq != null && linkSeq > prefix) {
+                replayedAckAbovePrefix.add(linkSeq);
+            }
+        }
+    }
+
+    /** dispatcher 初始化时拷贝的回放已应用集合；只读快照。 */
+    public Set<Long> replayedAcks() {
+        return Set.copyOf(replayedAckAbovePrefix);
+    }
+
+    /**
+     * 该 linkSeq 是否在回放中已经应用过。
+     *
+     * <p>集合不会被连续水位推进清空：队列回补可能在缺口回执 live 完成之后才把后缀帧
+     * 送达，此时必须仍能识别并跳过。linkSeq 全生命周期唯一，长期保留无副作用。
+     */
+    public boolean isReplayedAck(long linkSeq) {
+        return replayedAckAbovePrefix.contains(linkSeq);
     }
 
     public long sendSettleSeq() {

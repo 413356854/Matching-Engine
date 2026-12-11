@@ -146,7 +146,7 @@ Kafka 负责下单 / 撤单命令、资金命令、操作序列、资金流水�
 2. 撮合在冻结回执的 ring 线程内同步完成；冻结回执 / 清算走 Aeron + 自研 WAL，账户 apply 按 userId slot 并行；行情、资金流水、委托历史与 K 线通过 Kafka 异步解耦
 3. 订单簿**先集合版、后数组化**：M0 用 `TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 索引，先把正确性与确定性跑通；数组化（分页价格梯 + 两级位图 + 64B 订单槽 + 侵入式 FIFO，全 O(1)、零分配）列为 M3，换实现不动 `OrderBook` 接口
 4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水由账户模块分配全局流水号、QuestDB 按 poll 批次批量写入
-5. 确定性：冻结回执由单个 Aeron poller 按 linkSeq 收取，再按 symbol 首次出现顺序稳定分配到 8 个 Disruptor（同一 symbol 固定同一 ring / update 锁），不同 symbol 并行、同 symbol 串行；撮合使用整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复成功回执按委托状态忽略，不再产生行情/结算；充值的 Kafka 输入由 `AccountOperationService` 在 `accountLock` 内按输入顺序分配 `accountSeq` 并拆 8 个 userId slot 并行 apply，跨链路执行先后由该序号确定，余额正确性由账户分片锁保证；委托侧下单按 Kafka 分区入口锁 + symbol insert 锁并行，冻结回执 / 撤单只取 symbol update 锁，并按输入分配 `orderSeq`；快照 + 序列号 WAL 回放见「备份消息 + 内存状态恢复」
+5. 确定性：冻结回执由单个 Aeron poller 按 linkSeq 收取，再按 symbol 首次出现顺序稳定分配到 8 个 Disruptor（同一 symbol 固定同一 ring / update 锁），不同 symbol 并行、同 symbol 串行；撮合使用整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复 linkSeq 在 Aeron 收取侧去重，回执一旦落不到委托（不存在 / requestId 不匹配 / 状态不是 `ACCEPTED`）即按 fatal 中止，不再静默忽略；充值的 Kafka 输入由 `AccountOperationService` 在 `accountLock` 内按输入顺序分配 `accountSeq` 并拆 8 个 userId slot 并行 apply，跨链路执行先后由该序号确定，余额正确性由账户分片锁保证；委托侧下单按 Kafka 分区入口锁 + symbol insert 锁并行，冻结回执 / 撤单只取 symbol update 锁，并按输入分配 `orderSeq`；快照 + 序列号 WAL 回放见「备份消息 + 内存状态恢复」
 6. 资金预占前置，撮合器只接收已冻结订单
 7. 背压快速失败（Kafka buffer / consumer lag 水位），绝不无限排队
 
@@ -193,12 +193,22 @@ seq-receiver-wal/
   order/account-freeze-ack-<start>-<end>.log
   order/account-settle-ack-<start>-<end>.log
   order/account-account-applied-<start>-<end>.log
-  opseq/<module>-input-<start>-<end>.log     # 无接收方的输入，只按 opSeq 分段
+  order/order-opseq-<start>-<end>.log        # ORDER 输入索引：opSeq → Kafka/Peer 定位
+  opseq/<account|admin>-input-<start>-<end>.log  # 账户 / admin 的无接收方输入，按 opSeq 分段
 ```
 
 记录头包含 module / recordType / linkType / opSeq / linkSeq / bodyLen / CRC32C /
 logSeq；每个目录一个单调 `logSeq`，启动扫描目录恢复最大值，尾部半写 / CRC 损坏
 截断到最后一条完整记录。
+
+`order/order-opseq-<start>-<end>.log` 是 ORDER 模块的正式 WAL 索引：每次输入一行
+`OrderWalIndexEntry`（opSeq + linkType + linkSeq + topic/partition/offset）。
+`linkType` 是索引语义枚举：`8 = Kafka`（用 offset 取原记录）、`2 = FREEZE_ACK`
+（journal / 无输出完成，按 linkSeq 取参数）、`9 = FREEZE_ACK_DONE`（带清算输出的完成
+记录，单行即完成）；`4/10` 预留给 SETTLE_ACK。同一 opSeq 的 journal + 无输出完成
+记录写两行（两行 `2`），回放按组大小识别完成。原 `opseq/order-input-*` 不再写入；
+委托→账户的 `FREEZE`/`SETTLE` 参数块仍保存在 `account/order-freeze-*` /
+`account/order-settle-*`，供账户回放和 2004 缺口回补读取。
 
 **恢复**：快照 + WAL 回放。先从 MySQL `tb_offset_seq` 选快照并恢复内存状态与两个
 主序列号；再按 `accountSeq + 1` / `orderSeq + 1` 逐条回放——Aeron 输出抑制，Kafka 输出
@@ -440,7 +450,7 @@ pwsh -File .\stop-kafka.ps1
   有状态 stage 配置到豁免列表会在 runner 构造时 fail-fast，避免把交易链路误配成本地重试。
 - `AccountOperationService`（三条账户输入链路共用）：不按记录身份缓存拒绝结果。整批回滚后的重投会按当时的余额重新执行，可能出现“先拒绝、后入账”被重算成成功；结算被拒绝时直接抛错进入 fatal，等待重启与恢复。
 - `FundsFlowConsumer`：整批展开后按 `INSERT_BATCH_SIZE` 切块写入 QuestDB；`funds_flow` 无 DEDUP，Kafka 事务回滚重投可能重复写入已写入的前缀行。
-- `OrderOperationService`（下单 / 冻结回执 / 撤单三条链路共用）：业务执行迁到 service 后保持原有幂等语义；演示版不缓存撮合输出，冻结成功回执只允许推进 `ACCEPTED → PAID` 一次，重复成功回执按委托状态忽略，不会重复产生行情/结算；若上一次事务未提交，重投可能丢输出（后续由备份消息/内存恢复解决）。
+- `OrderOperationService`（下单 / 冻结回执 / 撤单三条链路共用）：业务执行迁到 service 后保持原有幂等语义；演示版不缓存撮合输出，冻结成功回执只允许推进 `ACCEPTED → PAID` 一次，重复 linkSeq 在 Aeron 收取侧去重；回执落不到委托（不存在 / requestId 不匹配 / 状态不是 `ACCEPTED`）即按 fatal 中止，不会静默丢弃或重复产生行情/结算；若上一次事务未提交，重投可能丢输出（后续由备份消息/内存恢复解决）。
 - `MarketDataListener`：`md_trade` DEDUP 与 K 线 offset 水位保证批量重投幂等。
 - `OrderCommandListener`：每个批次只查一次币种表，并按 symbol 在批内缓存交易对，消除逐条 2 次 MySQL 查询。
 
@@ -779,9 +789,10 @@ curl "http://localhost:8080/api/v1/currency/user-trades?userId=1001&limit=50"
    `me.match-pair-batch` 并经 Aeron（2004）发送清算账单。不再写 `me.orders`，
    也不再由 matching 模块消费 Kafka。OrderBook 锁覆盖该 symbol 的撮合与清算两个阶段，
    同一 symbol 的撤单引擎阶段会等待，避免与清算交错；不同 symbol 并行。
-   - 冻结回执重复是正常路径：账户模块对重复 `requestId` 会再次发布回执，并可能再次执行冻结
-     （演示版不做 requestId 防重）。只有处于 `ACCEPTED` 的委托会推进为 `PAID`；委托已是
-     `PAID` / `PARTIALLY_FILLED` / `FILLED` 时，重复成功回执按状态忽略，**不再产生行情/结算**。
+   - 冻结回执重复由 Aeron 收取侧按 linkSeq 去重，同一 linkSeq 只应用一次（账户模块对重复
+     `requestId` 会再次发布回执，且 ack linkSeq 与冻结输入 linkSeq 同号）。回执必须落到委托上：
+     成功推进 `ACCEPTED → PAID`，失败移除委托；落不到（找不到 / requestId 不匹配 / 状态不是
+     `ACCEPTED`）即按 fatal 中止，**不再静默忽略或重复产生行情/结算**。
    - 回滚重投若上一次撮合输出未提交，可能丢失该输出；后续用备份消息 + 内存状态恢复解决。
 
 - **命令字段**：`requestId`（命令标识；演示版不做 requestId 级防重）、`orderId`、`userId`、`symbol`（`BASE-QUOTE`）、
@@ -978,8 +989,8 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
   - `OrderServiceImpl` 不再缓存 `appliedRequests` / `appliedTrades`；
   - `AccountServiceImpl` 不再缓存 `appliedRequests` / `appliedSettlements`；
   - `OrderMatchingServiceImpl` 不再缓存 `MatchResult` / 行情 / 结算输出；
-  - 冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次；重复成功回执按委托状态
-    忽略，不重复发行情/结算；
+  - 冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次；重复 linkSeq 在 Aeron
+    收取侧去重，回执落不到委托即按 fatal 中止，不重复发行情/结算；
   - 成交重复调用由订单状态拒绝。
 - Kafka 事务仍保证：已提交事务内的输出与 offset 原子提交；事务回滚后的重投可能丢失上一次
   未提交的撮合输出，这是演示版的取舍。
@@ -1104,7 +1115,7 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 ### 幂等与事务
 
 - 成交对（演示版）：委托模块不缓存清算结果；冻结成功回执只推进 `ACCEPTED → PAID` 一次，
-  重复成功回执按委托状态忽略；重复成交由订单状态拒绝。
+  重复 linkSeq 在 Aeron 收取侧去重，回执落不到委托即按 fatal 中止；重复成交由订单状态拒绝。
 - 结算消息：`requestId` 由委托模块的进程内 `AtomicLong` 计数器生成（当前毫秒时间戳起步，避免每笔成交做两次 Long 转字符串 + 拼接），仅用于日志/审计/资金流水；演示版账户模块不做 requestId 防重，重投会再次执行。计数器后续随内存状态持久化/恢复。
 - `me.match-pair-batch` 撮合对由模块 committer 发送；清算账单经 Aeron，发送失败进入 fatal。
 - 账户结算成功时每条资金腿生成一条 `me.funds-batch` 流水（4~5 条/成交），由模块 committer 发送。

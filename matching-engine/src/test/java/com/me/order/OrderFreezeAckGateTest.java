@@ -1,7 +1,10 @@
 package com.me.order;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -34,6 +37,7 @@ import java.time.Instant;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 /** 委托冻结回执的 Aeron 批次：Kafka 出站前核对 ACCOUNT/FREEZE_ACK 对标序列号。 */
 class OrderFreezeAckGateTest {
@@ -45,6 +49,7 @@ class OrderFreezeAckGateTest {
     private final OrderSettlementAeronPublisher settlementAeronPublisher =
             mock(OrderSettlementAeronPublisher.class);
     private final ModuleCommitPipeline commitPipeline = mock(ModuleCommitPipeline.class);
+    private final FatalState fatalState = new FatalState();
     private final OrderOperationServiceImpl service = new OrderOperationServiceImpl(
             orderService,
             mock(OrderConfigCache.class),
@@ -58,13 +63,13 @@ class OrderFreezeAckGateTest {
             mock(MatchPairEventPublisher.class),
             mock(OrderHistoryPublisher.class),
             mock(OrderOffsetSeqPublisher.class),
-            new FatalState(),
+            fatalState,
             new OrderSeqWatermarks());
 
     @Test
     void enqueuesWithGateThatWaitsForFreezeAckLink() throws Exception {
         when(orderService.onFreezeResult(any(), any()))
-                .thenReturn(OrderFreezeApplyResult.ignored("no order"));
+                .thenReturn(OrderFreezeApplyResult.rejected("freeze rejected"));
         BatchOutput output = BatchOutput.captureAeron("test-order-gate", commitPipeline);
 
         service.executeFreezeResults(batch(1), output);
@@ -75,6 +80,31 @@ class OrderFreezeAckGateTest {
         assertEquals(ModuleId.ACCOUNT, gate.module());
         assertEquals(LinkType.FREEZE_ACK.id(), gate.linkType());
         assertEquals(1L, gate.linkSeq());
+    }
+
+    @Test
+    void writesAckInputJournalBeforeApplyingFreezeResult() throws Exception {
+        when(orderService.onFreezeResult(any(), any()))
+                .thenReturn(OrderFreezeApplyResult.rejected("freeze rejected"));
+        BatchOutput output = BatchOutput.captureAeron("test-order-gate", commitPipeline);
+
+        service.executeFreezeResults(batch(1), output);
+
+        // 原定义顺序：加锁 → next opSeq → 写 opSeq WAL → 操作委托。
+        InOrder order = inOrder(settlementAeronPublisher, orderService);
+        order.verify(settlementAeronPublisher).offerAckInputJournal(1L, 1L);
+        order.verify(orderService).onFreezeResult(any(), any());
+    }
+
+    @Test
+    void failsFatalWhenFreezeAckCannotBeApplied() {
+        when(orderService.onFreezeResult(any(), any()))
+                .thenReturn(OrderFreezeApplyResult.ignored("ORDER_NOT_FOUND"));
+        BatchOutput output = BatchOutput.captureAeron("test-order-gate", commitPipeline);
+
+        assertThrows(IllegalStateException.class,
+                () -> service.executeFreezeResults(batch(1), output));
+        assertTrue(fatalState.isFatal());
     }
 
     private static AeronFreezeResultBatch batch(long linkSeq) {

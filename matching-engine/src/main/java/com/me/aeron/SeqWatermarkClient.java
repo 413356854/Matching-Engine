@@ -6,6 +6,8 @@ import com.me.seq.protocol.ControlMessageCodec;
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
 import com.me.seq.protocol.MsgType;
+import com.me.seq.protocol.OrderIndexPage;
+import com.me.seq.protocol.OrderWalIndexEntry;
 import com.me.seq.protocol.WalRecordCodec;
 import com.me.seq.protocol.WalRecordPage;
 import com.me.seq.server.ServerMessages;
@@ -247,6 +249,36 @@ public final class SeqWatermarkClient implements SmartLifecycle {
             from = lastLinkSeq + 1;
         }
         return records;
+    }
+
+    /**
+     * 按 opSeq 读取 ORDER 输入索引（order/order-opseq-*）的一页。
+     *
+     * <p>同一 opSeq 的多行（journal + 完成记录）整组返回，分页不拆组；调用方用
+     * {@code lastOpSeq + 1} 续读。
+     */
+    public OrderIndexPage readOrderIndexPage(long fromOpSeq, int maxBytes, int maxRecords) {
+        ControlMessage response = request(MsgType.READ_ORDER_INDEX_REQ,
+                ServerMessages.readOrderIndexReq((byte) ModuleId.ORDER.id(), fromOpSeq,
+                        maxBytes, maxRecords));
+        if (response == null) {
+            throw new IllegalStateException(
+                    "sequence module order index read failed: fromOpSeq=" + fromOpSeq);
+        }
+        byte[] data = response.body();
+        if (data.length % OrderWalIndexEntry.ENTRY_BYTES != 0) {
+            throw new IllegalStateException(
+                    "order index response length invalid: " + data.length);
+        }
+        List<OrderWalIndexEntry> entries = new ArrayList<>(
+                data.length / OrderWalIndexEntry.ENTRY_BYTES);
+        for (int offset = 0; offset < data.length; offset += OrderWalIndexEntry.ENTRY_BYTES) {
+            entries.add(OrderWalIndexEntry.decode(data, offset));
+        }
+        boolean hasMore = (response.flags() & 1) != 0;
+        long lastOpSeq = entries.isEmpty() ? fromOpSeq - 1
+                : entries.get(entries.size() - 1).opSeq();
+        return new OrderIndexPage(entries, hasMore, lastOpSeq);
     }
 
     /**

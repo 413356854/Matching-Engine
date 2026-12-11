@@ -2,6 +2,8 @@ package com.me.seq.receiver;
 
 import com.me.seq.protocol.LinkType;
 import com.me.seq.protocol.ModuleId;
+import com.me.seq.protocol.OrderIndexPage;
+import com.me.seq.protocol.OrderWalIndexEntry;
 import com.me.seq.protocol.RawWalRecord;
 import com.me.seq.protocol.WalRecord;
 import com.me.seq.protocol.WalRecordCodec;
@@ -40,14 +42,17 @@ import org.slf4j.LoggerFactory;
  *   order/account-freeze-ack-1-1000.log
  *   order/account-settle-ack-1-1000.log
  *   order/account-account-applied-1-1000.log
- *   opseq/order-input-1-1000.log
+ *   order/order-opseq-1-1000.log
+ *   opseq/account-input-1-1000.log
  * </pre>
  * 链路文件名上的区间是接收方侧链路序号（recvSeq，即记录头里的 linkSeq），每段覆盖
  * {@link #RECV_SEQ_PER_FILE} 个序号，恢复时按 linkSeq 区间定位参数块文件。
  *
- * <p>没有接收方的输入记录（linkType=0，例如无清算命令的冻结回执）写入
- * {@code opseq/<module>-input-<start>-<end>.log}，按模块 opSeq 分段。它没有 linkSeq
- * 可供链路文件定位，但会推进委托状态；WAL 作为唯一重放源时必须保留。
+ * <p>ORDER 模块的每一次输入（Kafka 命令 / 撤单、ACCOUNT/FREEZE_ACK、无出站链路的
+ * journal）都会在 {@code order/order-opseq-<start>-<end>.log} 写一行
+ * {@link OrderWalIndexEntry}，只保留 opSeq + 输入定位（topic/partition/offset 或
+ * linkType/linkSeq）；参数块仍在各链路文件里。原 {@code opseq/order-input-*}
+ * 不再写入。账户 / admin 的无链路输入仍写 {@code opseq/<module>-input-<start>-<end>.log}。
  * 没有归属目录的链路（DEPOSIT_ACK）仍然不落盘。
  *
  * <p>例外：{@code ACCOUNT_APPLIED} 是账户模块的 apply-order journal，没有真实接收方；
@@ -100,6 +105,8 @@ public final class SeqRecordStore implements AutoCloseable {
     private final ConcurrentHashMap<LinkKey, AtomicLong> maxLinkSeq = new ConcurrentHashMap<>();
     private final RecipientLog accountLog;
     private final RecipientLog orderLog;
+    /** ORDER 模块 WAL 索引：order/order-opseq-<start>-<end>.log，替代原 opseq/order-input-*。 */
+    private final OrderWalIndexLog orderIndex;
     /**
      * 串行化刷盘：{@link #forcePending()} 由独立的 flusher 线程调用，测试 / 压测工具
      * 也可能直接调用，两批 pending 不能交错提交。
@@ -126,15 +133,20 @@ public final class SeqRecordStore implements AutoCloseable {
         }
         Path opSeqDir = dir.resolve("opseq");
         Files.createDirectories(opSeqDir);
-        for (ModuleId module : List.of(ModuleId.ORDER, ModuleId.ACCOUNT, ModuleId.ADMIN)) {
+        // ORDER 的非链路输入改由 order/order-opseq-* 索引承载，不再写 opseq/order-input-*；
+        // account / admin 的非链路输入保持原 InputLog。
+        for (ModuleId module : List.of(ModuleId.ACCOUNT, ModuleId.ADMIN)) {
             inputLogs.put(module, new InputLog(opSeqDir, module));
         }
+        this.orderIndex = new OrderWalIndexLog(dir.resolve("order"),
+                opSeq -> updateMaxOpSeq(ModuleId.ORDER, opSeq));
         List<RecordMeta> recovered = new ArrayList<>();
         recovered.addAll(accountLog.recover());
         recovered.addAll(orderLog.recover());
         for (InputLog inputLog : inputLogs.values()) {
             recovered.addAll(inputLog.recover());
         }
+        orderIndex.recover();
         // 不同目录的 logSeq 互不相干，但每个发送模块的记录只落在一个目录，
         // 按 logSeq 排序不会打乱同一模块内的写入顺序（同一目录内严格递增）。
         recovered.sort(Comparator.comparingLong(RecordMeta::logSeq));
@@ -189,10 +201,22 @@ public final class SeqRecordStore implements AutoCloseable {
         }
         List<Routed> routed = new ArrayList<>(records.size());
         List<RoutedInput> inputs = new ArrayList<>();
+        List<OrderWalIndexEntry> indexEntries = new ArrayList<>();
         for (RawWalRecord record : records) {
             int linkTypeId = record.linkType();
             ModuleId module = ModuleId.fromId(record.module());
-            if (linkTypeId == 0) {
+            if (module == ModuleId.ORDER) {
+                // ORDER 的每一次输入都进 order-opseq-* 索引；linkType=0 的输入
+                // （journal / 无输出完成记录 / 被拒绝的命令）只保留索引，
+                // 不再写 opseq/order-input-*。
+                OrderWalIndexEntry entry = record.toOrderIndexEntry();
+                if (entry != null) {
+                    indexEntries.add(entry);
+                }
+                if (linkTypeId == 0) {
+                    continue;
+                }
+            } else if (linkTypeId == 0) {
                 // 没有出站链路的输入（如无清算命令的冻结回执）也属于 WAL：
                 // 不落盘会让 opSeq 回放漏掉委托状态推进（ACCEPTED → PAID / 入簿）。
                 InputLog inputLog = inputLogs.get(module);
@@ -228,7 +252,7 @@ public final class SeqRecordStore implements AutoCloseable {
             };
             routed.add(new Routed(record, linkLog, recipient.nextLogSeq()));
         }
-        if (routed.isEmpty() && inputs.isEmpty()) {
+        if (routed.isEmpty() && inputs.isEmpty() && indexEntries.isEmpty()) {
             return 0;
         }
         // 严格按 logSeq 顺序跨链路落盘。不能先按链路分组再整组写：同一 poll 批次里
@@ -258,6 +282,9 @@ public final class SeqRecordStore implements AutoCloseable {
         for (RecordMeta meta : written) {
             updateLinkWatermark(meta.linkType(), meta.linkSeq());
         }
+        if (!indexEntries.isEmpty()) {
+            orderIndex.appendAll(indexEntries);
+        }
         return written.size();
     }
 
@@ -280,6 +307,9 @@ public final class SeqRecordStore implements AutoCloseable {
      */
     public int forcePending() throws IOException {
         synchronized (forceLock) {
+            // 索引可能在没有任何链路 / 输入记录时也有新条目（linkType=0 的 ORDER 输入），
+            // 必须在 early return 之前刷盘并推进 maxOpSeq。
+            orderIndex.forcePending();
             List<RecordMeta> batch = new ArrayList<>();
             for (LinkLog link : allLinks) {
                 batch.addAll(link.forcePending());
@@ -474,6 +504,11 @@ public final class SeqRecordStore implements AutoCloseable {
         return value == null ? 0 : value.get();
     }
 
+    /** 从 order/order-opseq-* 读取 ORDER 输入索引。 */
+    public OrderIndexPage readOrderIndex(long fromOpSeq, int maxBytes, int maxRecords) {
+        return orderIndex.read(fromOpSeq, maxBytes, maxRecords);
+    }
+
     @Override
     public void close() {
         for (LinkLog link : allLinks) {
@@ -482,6 +517,7 @@ public final class SeqRecordStore implements AutoCloseable {
         for (InputLog inputLog : inputLogs.values()) {
             inputLog.close();
         }
+        orderIndex.close();
     }
 
     private void index(RecordMeta meta) {
@@ -493,10 +529,15 @@ public final class SeqRecordStore implements AutoCloseable {
         moduleRecords.computeIfAbsent(module, ignored -> new ArrayList<>()).add(meta);
         moduleOpSeq.computeIfAbsent(module, ignored -> new TreeMap<>())
                 .computeIfAbsent(meta.opSeq(), ignored -> new ArrayList<>()).add(meta);
-        maxOpSeq.computeIfAbsent(module, ignored -> new AtomicLong())
-                .accumulateAndGet(meta.opSeq(), Math::max);
+        updateMaxOpSeq(module, meta.opSeq());
         // 重启恢复时从这里重建链路水位；在线刷盘时 append 已推进，重复取 max 无副作用。
         updateLinkWatermark(meta.linkType(), meta.linkSeq());
+    }
+
+    /** 记录已刷盘的 maxOpSeq；ORDER 索引与链路记录共用同一个水位。 */
+    private void updateMaxOpSeq(ModuleId module, long opSeq) {
+        maxOpSeq.computeIfAbsent(module, ignored -> new AtomicLong())
+                .accumulateAndGet(opSeq, Math::max);
     }
 
     private void updateLinkWatermark(LinkType linkType, long linkSeq) {
