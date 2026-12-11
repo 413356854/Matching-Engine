@@ -87,7 +87,7 @@ Client
   │ POST /api/v1/currency/orders
   ▼
 ② 币币模块 currency（校验：交易对/精度/最小下单量）
-  │ 命令写入 Disruptor；单聚合线程按 symbol 放入 Map，任一 symbol 2000 条或 50ms 组装 OrderCommandBatch
+  │ 命令写入 Disruptor；单聚合线程按 symbol 放入 Map，任一 symbol 2000 条或 20ms 组装 OrderCommandBatch
   ▼
 Kafka me.order.commands-batch（8 分区，key=symbol，每个 symbol 一条批量消息）
   │ ③④ 委托模块唯一接单入口 OrderCommandListener 消费，顺序保存委托，冻结命令按原顺序聚合
@@ -145,7 +145,7 @@ Kafka 负责下单 / 撤单命令、资金命令、操作序列、资金流水�
 1. 撮合在委托模块冻结回执流程中进程内执行；冻结回执由单个 Aeron poller 按 linkSeq 收取，按 symbol 首次出现顺序稳定分配到 8 个 Disruptor 并行撮合，同一 symbol 固定同一 ring / 同一 update 锁，不同 symbol 并行且各自保持价格-时间优先；下单按 Kafka 分区 + symbol insert 锁并行，insert 与 update 对同一 symbol 也可并行；冻结账单走 Aeron 链路，充值等非冻结资金命令留在 `me.account.commands`（key=userId）
 2. 撮合在冻结回执的 ring 线程内同步完成；冻结回执 / 清算走 Aeron + 自研 WAL，账户 apply 按 userId slot 并行；行情、资金流水、委托历史与 K 线通过 Kafka 异步解耦
 3. 订单簿**先集合版、后数组化**：M0 用 `TreeMap` 价格梯 + `LinkedHashMap` FIFO + `HashMap` 索引，先把正确性与确定性跑通；数组化（分页价格梯 + 两级位图 + 64B 订单槽 + 侵入式 FIFO，全 O(1)、零分配）列为 M3，换实现不动 `OrderBook` 接口
-4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 50ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=50ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水由账户模块分配全局流水号、QuestDB 按 poll 批次批量写入
+4. 批量：下单入口 Disruptor 按 symbol 维护 `Map<String, List<Order>>`，任一 symbol 达到 2000 条或 20ms 窗口到达时，把 map 中所有 symbol 的订单分别封装为 `OrderCommandBatch`；批量 topic 消费 `max.poll.records=10`（逐条的 `me.account.commands` 仍为 2000）+ `fetch.max.wait.ms=20ms` + `fetch.min.bytes≈1MB`，每个 poll 批次一个 Kafka 事务；提交失败即 abort 并进入 fatal，不做整批重试，进程重启后从 committed offset 继续消费，资金流水由账户模块分配全局流水号、QuestDB 按 poll 批次批量写入
 5. 确定性：冻结回执由单个 Aeron poller 按 linkSeq 收取，再按 symbol 首次出现顺序稳定分配到 8 个 Disruptor（同一 symbol 固定同一 ring / update 锁），不同 symbol 并行、同 symbol 串行；撮合使用整数运算；演示版**不缓存撮合输出**，冻结成功回执只允许把委托从 `ACCEPTED` 推进为 `PAID` 一次，重复 linkSeq 在 Aeron 收取侧去重，回执一旦落不到委托（不存在 / requestId 不匹配 / 状态不是 `ACCEPTED`）即按 fatal 中止，不再静默忽略；充值的 Kafka 输入由 `AccountOperationService` 在 `accountLock` 内按输入顺序分配 `accountSeq` 并拆 8 个 userId slot 并行 apply，跨链路执行先后由该序号确定，余额正确性由账户分片锁保证；委托侧下单按 Kafka 分区入口锁 + symbol insert 锁并行，冻结回执 / 撤单只取 symbol update 锁，并按输入分配 `orderSeq`；快照 + 序列号 WAL 回放见「备份消息 + 内存状态恢复」
 6. 资金预占前置，撮合器只接收已冻结订单
 7. 背压快速失败（Kafka buffer / consumer lag 水位），绝不无限排队
@@ -227,7 +227,7 @@ Aeron、把可回放持久化交给 WAL。
 
 | 阶段 | 线程 / 并行单元 | 并行方式 | 顺序保证 |
 |---|---|---|---|
-| 下单入口 | Tomcat 线程 + `OrderIngressRing` 聚合线程 | 多连接并行；聚合线程按 symbol 攒批（2000 单 / 50ms），一次组装多个 symbol | 同一 symbol 的订单在聚合 map 内按到达顺序 |
+| 下单入口 | Tomcat 线程 + `OrderIngressRing` 聚合线程 | 多连接并行；聚合线程按 symbol 攒批（2000 单 / 20ms），一次组装多个 symbol | 同一 symbol 的订单在聚合 map 内按到达顺序 |
 | 下单消费 | `order-command-consumer` × 8 分区 | 8 个 consumer 并行；每批只取本分区入口锁 + 本批 symbol 的 insert 锁 | 同一分区 / 同一 symbol 串行；不同分区 / 不同 symbol 并行 |
 | 冻结发送 | `order-freeze-sender` 单线程 FIFO | 业务线程把 `(linkSeq, frame)` 放入有界 FIFO，单线程按 linkSeq 发 2001 / 2002 | 单线程 FIFO 保证 2002 的 linkSeq 与 WAL 写入一致 |
 | 账户接收 | `aeron-account-poller` 单线程 | 单 poller 按 linkSeq 收 2002 / 2004 / 2009，按 userId slot 拆 8 个子包（空 slot 也发空包） | poller 保证接收顺序；每个 slot 内按批 FIFO |
@@ -362,7 +362,7 @@ pwsh -File .\stop-kafka.ps1
 
 | topic | 分区 | 用途 |
 |---|---|---|
-| `me.order.commands-batch` | 8 | 委托命令批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCommandBatch`；币币 REST 经 Disruptor 按 symbol 攒批，任一 symbol 2000 条或 50ms flush，委托模块唯一接单入口；应用内部 topic，只由币币模块的批量 producer 写入，不支持外部直写；消费端按原顺序保存、冻结命令按原顺序聚合） |
+| `me.order.commands-batch` | 8 | 委托命令批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCommandBatch`；币币 REST 经 Disruptor 按 symbol 攒批，任一 symbol 2000 条或 20ms flush，委托模块唯一接单入口；应用内部 topic，只由币币模块的批量 producer 写入，不支持外部直写；消费端按原顺序保存、冻结命令按原顺序聚合） |
 | `me.order.cancels-batch` | 8 | 撤单批量消息（`key=symbol`，每个 symbol 一条，body=`OrderCancelBatch`；币币 REST 经**独立撤单 Disruptor** 按「单 symbol 1000 条或 20ms」聚合，委托模块消费后撤销挂单并解冻剩余资金） |
 | `me.account.commands` | 8 | 充值 / 扣账等**非冻结**资金命令（`key=userId`，`logType` 指定业务日志类型；逐条消息） |
 | `me.match-pair-batch` | 8 | 撮合对批量消息（`key=symbol`，每个 symbol 一条，body=`MatchPairBatch`；行情模块消费生成 K 线 / 成交明细，admin 以独立消费组 `admin-user-trade` 消费并归档用户成交记录 `user_trade`，建表脚本 `doc/questdb/user_trade.sql`） |
@@ -384,7 +384,7 @@ pwsh -File .\stop-kafka.ps1
 2. **不要在 Windows 上删 topic**：删除要把 `topic-partition` 目录重命名成 `*-delete`，Windows 不允许重命名仍有打开句柄的目录，Kafka 会把整个 log dir 标记 failed 并**直接关闭 broker**（`Shutdown broker because all log dirs ... have failed`）。需要重建就停 broker 后手工删 `data\kraft-combined-logs\<topic>-*` 再启。
 3. 单节点 RF 只能 1，`acks=all` 的语义与 3 副本不同；吞吐/延迟的生产验收计划按 Linux 物理机口径（当前为本机 4C/8T 压测）。
 
-## 已实现：下单入口 Disruptor 批量聚合（单 symbol 2000 条或 50ms）
+## 已实现：下单入口 Disruptor 批量聚合（单 symbol 2000 条或 20ms）
 
 `POST /api/v1/currency/orders` 不再直接调用 producer，而是把命令非阻塞写入
 `OrderIngressRing`（LMAX Disruptor，多生产者 / 单 handler）：
@@ -393,7 +393,7 @@ pwsh -File .\stop-kafka.ps1
 2. `order-ingress-handler` 单线程：维护 `Map<String, List<OrderCommand>>`，把订单按
    symbol 放入对应列表；**任一** symbol 的列表达到
    `app.currency.ingress.batch-size`（默认 **2000**）立即把整个 map flush；定时 tick 每
-   `app.currency.ingress.flush-interval-ms`（默认 **50ms**）触发一次 flush；
+   `app.currency.ingress.flush-interval-ms`（默认 **20ms**）触发一次 flush；
 3. flush 时把 map 中所有 symbol 分别封装成一条 `OrderCommandBatch`（`key=symbol`），
    由单实例幂等 producer 异步发送到 `me.order.commands-batch`，不等待 broker ack。
    同步入队失败（缓冲区满 / 等元数据超时等）按
@@ -407,7 +407,7 @@ pwsh -File .\stop-kafka.ps1
 > 停机时先发布一个屏障事件，等 handler 处理完屏障之前的命令并 flush，再 `shutdown`；
 > 屏障等待上限 5s，超时则 halt 并跳过最终 flush。
 
-## 已实现：Kafka 批量消费（批量 topic 10 条 / 50ms / 一批一事务）
+## 已实现：Kafka 批量消费（批量 topic 10 条 / 20ms / 一批一事务）
 
 七条消费链路直接使用 `org.apache.kafka:kafka-clients`（4.2.2），不依赖 Spring Kafka。
 `KafkaConsumerConfiguration` 默认为每条链路创建一个 `KafkaConsumerRunner`，单线程 poll；
@@ -424,7 +424,7 @@ pwsh -File .\stop-kafka.ps1
 | `app.kafka.consumer.max-poll-records` | `2000` | 逐条 topic（仅 `me.account.commands`）单次 poll 最多 2000 条 |
 | `app.kafka.consumer.batch-max-poll-records` | `10` | 八个被消费的 `-batch` topic（下单入口 + 七个下游）单次 poll 最多 10 条批量消息（每条含 `msgList`） |
 | `app.kafka.consumer.fetch-max-wait-ms` | `50` | broker 等待 `fetch.min.bytes` 的最长时间 |
-| `app.kafka.consumer.fetch-min-size-bytes` | `1048576` | 约 2000 条消息的字节量，凑够或等 50ms 即返回 |
+| `app.kafka.consumer.fetch-min-size-bytes` | `1048576` | 约 2000 条消息的字节量，凑够或等 20ms 即返回 |
 | `app.kafka.consumer.max-poll-interval-ms` | `600000` | 批量处理阻塞 poll 的余量 |
 | `app.kafka.producer.transaction-timeout-ms` | `180000` | 一批最多 10 条批量消息（每条 ≤2000 元素），给足事务时间 |
 
@@ -762,7 +762,7 @@ curl "http://localhost:8080/api/v1/currency/user-trades?userId=1001&limit=50"
 
 1. **接单入口**：币币模块 `POST /api/v1/currency/orders` 只做同步校验，把命令写入
    `OrderIngressRing`，由聚合线程按 symbol 攒入 `Map<String, List<OrderCommand>>`，
-   任一 symbol 达到 2000 条或 50ms 窗口到达时把 map 中所有 symbol 分别组装成 `OrderCommandBatch`
+   任一 symbol 达到 2000 条或 20ms 窗口到达时把 map 中所有 symbol 分别组装成 `OrderCommandBatch`
    投递 `me.order.commands-batch`（`key=symbol`），不直接调用委托模块；委托模块
    `OrderCommandListener` 消费该 topic，是**唯一的下单方式与入口**。消费端按批内原顺序校验
    并保存在内存 `ConcurrentHashMap<orderId, Order>`，初始状态 `ACCEPTED`
@@ -1020,7 +1020,24 @@ curl -X POST http://localhost:8080/api/v1/currency/orders/cancel \
 2. **运行中恢复**：目前只支持启动恢复，热恢复需要停止 consumer / committer 并清空状态，
    风险较高，暂不提供；
 3. **快照配置一致性**：交易对 / 币种精度配置在快照之后变更会影响重放结果，必要时把配置
-   一并写入快照。
+   一并写入快照；
+4. **影子状态快照（生产版本待开发）**：由独立的影子实例追 seq WAL 并生成 checkpoint，
+   把快照复制从正式进程移出去，见下文。
+
+#### 影子状态快照（生产版本待开发）
+
+当前快照在正式进程内同步执行，capture 阶段持有模块锁并复制全部内存状态，耗时随状态量
+增长。生产版本的方向是把快照移出正式进程：
+
+- 影子实例持续追 seq WAL（按 opSeq 拉取），复用 `OrderWalReplay` / `AccountWalReplay`
+  的回放语义；不订阅正式模块的业务 Aeron 流，避免共享 publication 流控反压主链，
+  也避免跨流顺序问题；
+- 影子不向 Kafka / Aeron 发正式输出（`BatchOutput.discard`），只在回放到自己的
+  `orderSeq` / `accountSeq` 后生成 checkpoint 并登记；
+- 正式进程不再拿入口锁、不再排空、不再复制内存；影子建议独立进程 / 独立机器，
+  WAL 与 Kafka 保留期需覆盖影子的最大滞后。
+
+当前未实现，正式进程仍使用同步快照（`SnapshotService`）。
 
 ### 订单簿结构
 
@@ -1498,7 +1515,7 @@ mysql --default-character-set=utf8mb4 -uadmin -padmin db_exchange < doc/mysql/tb
 
 `POST /api/v1/currency/orders`（币币模块）。该接口只做同步校验，并把委托命令非阻塞写入
 Disruptor；聚合线程按 symbol 维护 `Map<String, List<OrderCommand>>`，任一 symbol 达到
-2000 条或 50ms 后将 map 中所有 symbol 分别组装成 `OrderCommandBatch`，按 symbol 写入
+2000 条或 20ms 后将 map 中所有 symbol 分别组装成 `OrderCommandBatch`，按 symbol 写入
 Kafka `me.order.commands-batch`（`key=symbol`，**不同步创建委托、不冻结资金**）；委托模块的
 `OrderCommandListener` 消费命令，是**唯一接单入口**。价格按 `10^-priceScale`、数量按交易对
 `quantityScale` 的整数提交，入账时换算成基础币 `raw_scale`；冻结按 `ceil`、成交按 `floor`

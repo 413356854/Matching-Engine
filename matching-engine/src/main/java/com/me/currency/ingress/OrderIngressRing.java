@@ -23,7 +23,7 @@ import org.springframework.context.SmartLifecycle;
  *
  * <p><b>为什么批量</b>：逐条 {@code OrderCommand} 在高 TPS 下把大量记录压给消费者，
  * poll / 反序列化 / 事务提交的每记录成本成为瓶颈。handler 把订单按 symbol 放入
- * {@code Map<String, List>}，任一 symbol 达到 2000 条或 50ms 定时窗口到达时，把 map 中
+ * {@code Map<String, List>}，任一 symbol 达到 2000 条或 20ms 定时窗口到达时，把 map 中
  * 所有 symbol 的命令分别组装成 {@code OrderCommandBatch}，消费者一次处理一整批。
  *
  * <p><b>顺序</b>：flush 按 symbol 分组发送，key=symbol，同一 symbol 的批次始终进入同一
@@ -91,7 +91,7 @@ public final class OrderIngressRing implements OrderIngress, SmartLifecycle {
                 TimeUnit.MILLISECONDS);
     }
 
-    /** 定时发布一个空事件，唤醒聚合线程检查 50ms 窗口。 */
+    /** 定时发布一个空事件，唤醒聚合线程检查 20ms 窗口。 */
     private void publishTick() {
         RingBuffer<OrderIngressEvent> buffer = ringBuffer;
         if (!running || buffer == null) {

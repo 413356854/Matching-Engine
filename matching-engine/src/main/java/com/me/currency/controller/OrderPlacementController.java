@@ -25,7 +25,7 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>{@code POST /api/v1/currency/orders} 成功返回 {@code 202 Accepted} 和命令回执
  * （requestId / orderId / symbol）。<b>委托号由币币模块生成，请求不接受客户端指定
  * {@code orderId}</b>。命令先非阻塞写入进程内 Disruptor，聚合线程把订单
- * 按 symbol 放入 {@code Map<String, List>}；任一 symbol 达到 2000 条或 50ms 窗口到达时，
+ * 按 symbol 放入 {@code Map<String, List>}；任一 symbol 达到 2000 条或 20ms 窗口到达时，
  * 把 map 中所有 symbol 的订单分别组装成 {@code OrderCommandBatch} 发往 Kafka；202 只表示
  * 命令已进入 ring，不等待 broker ack。冻结失败、重复委托、撮合结果等由委托模块异步推进，
  * 不会通过本接口返回。

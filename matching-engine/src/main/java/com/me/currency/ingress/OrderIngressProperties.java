@@ -18,7 +18,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 public record OrderIngressProperties(
         @DefaultValue("131072") int ringSize,
         @DefaultValue("2000") int batchSize,
-        @DefaultValue("50") long flushIntervalMs,
+        @DefaultValue("20") long flushIntervalMs,
         @DefaultValue("true") boolean publishEnabled,
         @DefaultValue("2") int sendRetries,
         @DefaultValue("50") long sendRetryBackoffMs) {

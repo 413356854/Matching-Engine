@@ -195,13 +195,13 @@ app:
       # 禁止 broker 自动创建 topic（避免默认 1 分区）
       allow-auto-create-topics: false
       # 逐条 topic 单次 poll 最多 2000 条（当前 Kafka 输入均为批量消息，
-      # 保留该配置以兼容未来逐条 topic）；broker 凑够约 1MB 或等待 50ms 即返回
+      # 保留该配置以兼容未来逐条 topic）；broker 凑够约 1MB 或等待 20ms 即返回
       max-poll-records: 2000
       # 被消费的 -batch topic（下单入口 + 下游输出 + offset-seq 水位）的一条 record
       # 内含 msgList，限制每次 poll 的 record 数，避免一次 poll 处理过多元素
       # （10 条 × 每条最多 2000 元素）。
       batch-max-poll-records: 10
-      fetch-max-wait-ms: 50
+      fetch-max-wait-ms: 20
       # 资金流水归档 stage 单独覆盖：一次 poll 最多 100 条 record、fetch 等 200ms；
       # runner 再把多次 poll 合成一个批次（缺省最多 24 条 record / 1000ms），
       # FundsFlowConsumer 按 12k 行切块（约 1.7MB；实测 52k 大帧更慢，见
@@ -345,7 +345,7 @@ app:
       # 单个 symbol 的待发送订单达到该数量即 flush 整个 map
       batch-size: 2000
       # 聚合时间窗口（ms）；定时 tick 触发发送，命令最多等待这么久
-      flush-interval-ms: 50
+      flush-interval-ms: 20
       # false 时只把命令从 ring 中 drain 掉，不发送 Kafka；
       # 用于隔离压测 WS → Aeron → 币币 → ingest ring 这一段
       publish-enabled: true

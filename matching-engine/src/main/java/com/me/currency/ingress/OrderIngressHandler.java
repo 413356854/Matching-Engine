@@ -17,7 +17,7 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li>任一 symbol 的待发送列表达到 {@code app.currency.ingress.batch-size}
  *       （默认 2000）；</li>
- *   <li>收到定时 tick（默认每 50ms）且 map 非空。</li>
+ *   <li>收到定时 tick（默认每 20ms）且 map 非空。</li>
  * </ul>
  *
  * <p>一次 flush 按 symbol 分组，每个 symbol 一条 {@code OrderCommandBatch}（{@code key=symbol}）。
