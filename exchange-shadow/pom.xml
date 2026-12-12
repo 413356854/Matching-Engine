@@ -25,6 +25,16 @@
             <groupId>com.exchange</groupId>
             <artifactId>exchange-wal</artifactId>
         </dependency>
+        <dependency>
+            <groupId>com.exchange</groupId>
+            <artifactId>exchange-order</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.exchange</groupId>
+            <artifactId>exchange-account</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
 </project>

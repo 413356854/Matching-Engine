@@ -1,6 +1,6 @@
 # Matching Flash 交易撮合系统
 
-基于《技术方案文档.md》的 Java 21 交易撮合系统。当前进度：**阶段 0（M0）**、**阶段 1（撮合引擎 / M1）**、**阶段 2（账户状态机 / M2）**、**阶段 3（WAL 与恢复 / M3）** 已完成；下一步阶段 4（Shadow 重放与对账）。
+基于《技术方案文档.md》的 Java 21 交易撮合系统。当前进度：**阶段 0（M0）**、**阶段 1（撮合引擎 / M1）**、**阶段 2（账户状态机 / M2）**、**阶段 3（WAL 与恢复 / M3）**、**阶段 4（Shadow 重放与对账 / M4）** 已完成；下一步阶段 5（Aeron 进程拆分与接入）。
 
 - 架构与设计依据：[技术方案文档.md](技术方案文档.md)
 - 编码开发计划（版本基线、模块划分、阶段排期、验收标准）：[编码开发计划.md](编码开发计划.md)
@@ -9,6 +9,7 @@
 - 阶段 2 验证记录（账户状态机）：[docs/phase2-validation.md](docs/phase2-validation.md)
 - 账户模块契约（冻结/结算/四腿/幂等）：[docs/design-account-contract.md](docs/design-account-contract.md)
 - 阶段 3 验证记录（WAL/Snapshot/恢复）：[docs/phase3-validation.md](docs/phase3-validation.md)
+- 阶段 4 验证记录（Shadow 重放/对账）：[docs/phase4-validation.md](docs/phase4-validation.md)
 
 ## 环境要求
 
@@ -74,12 +75,13 @@ java -Xms64m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -jar exchange-a
 
 ## 测试与性能基线
 
-- `mvn clean verify`：**80 个测试全部通过**（common 7 / transport 11 / wal 19 / order 25 / account 18），含 enforcer 门禁。
+- `mvn clean verify`：**86 个测试全部通过**（common 7 / transport 11 / wal 19 / order 25 / account 18 / shadow 6），含 enforcer 门禁。
 - SBE v1：11 条消息 encode→decode round-trip 全部通过。
 - 撮合引擎：10 个随机种子 × 10,000 次操作与参考实现对拍 **0 差异**；本机测试 JVM（C1-only）基线约 **3.1M orders/s、0.00 bytes/order**。
 - 账户状态机：FreezeId/TradeId 幂等、四腿结算、3 个随机种子资金守恒、同 slot 多生产者/多 slot 并发通过。
 - WAL/恢复：Segment 滚动、Group Commit、尾部截断修复、中间损坏 fail-fast、原子 Snapshot、Order/Account 重启恢复；本机基线约 1.4 万 records/s、单次 force 约 2.3 ms。
-- 详见 [docs/phase1-validation.md](docs/phase1-validation.md)、[docs/phase2-validation.md](docs/phase2-validation.md)、[docs/phase3-validation.md](docs/phase3-validation.md)。
+- Shadow：独立状态重放、自身 Snapshot、SHA-256 对账、LAGGING/SYNCED/READY/MISMATCH 状态与 lag/RPO；注入差异可检出。
+- 详见 [docs/phase1-validation.md](docs/phase1-validation.md)、[docs/phase2-validation.md](docs/phase2-validation.md)、[docs/phase3-validation.md](docs/phase3-validation.md)、[docs/phase4-validation.md](docs/phase4-validation.md)。
 
 ## MySQL
 
@@ -128,4 +130,5 @@ jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=
 - [x] 阶段 1：撮合引擎（SBE v1、OrderPool/OrderBook/OrderIndex、MatchingEngine、Disruptor 事件循环、对拍与分配基线）
 - [x] 阶段 2：账户状态机（多资产余额/冻结、四腿结算、幂等、Account Disruptor、守恒与并发）
 - [x] 阶段 3：WAL 与恢复（格式/分段/Group Commit/损坏检测、原子 Snapshot、Order/Account 恢复适配器）
-- [ ] 阶段 4：Shadow 重放与对账（下一步）
+- [x] 阶段 4：Shadow 重放与对账（独立状态/自身快照/SHA-256 对账/lag+RPO/状态机）
+- [ ] 阶段 5：Aeron 进程拆分与接入（下一步）
