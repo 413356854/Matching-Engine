@@ -29,6 +29,8 @@
 
 ## 3. 工程骨架交付
 
+> **v1.3 架构调整后**：模块数由 12 改为 11（新增委托模块 `exchange-order`，删除 `exchange-coordinator` / `exchange-matching`，撮合引擎并入委托进程）。本章及后续章节保留调整前的 M0 原始记录，最新重新验证结果见 §10。
+
 - 父 POM：`pom.xml`（`com.exchange:exchange-parent:1.0.0-SNAPSHOT`，从计划 §3.2 逐字提取，BOM 顺序/内模块版本管理/enforcer 双规则/Mysql 驱动覆盖等均已生效）。
 - 12 个模块：common / transport / wal / matching / account / coordinator / shadow / gateway / marketdata / admin / monitor / bootstrap。
 - 关键骨架内容：
@@ -120,3 +122,23 @@ mysqlsh --sql --host=127.0.0.1 --port=3306 --user=admin --password=admin `
 - [x] 阶段 0 验证记录归档（本文件）
 
 **下一步：阶段 1（撮合引擎）**——SBE 协议 v1 扩展、common 定点类型、OrderPool/OrderBook/OrderIndex、撮合算法、参考实现对拍与 JFR 基线。
+
+## 10. v1.3 架构调整重新验证（2026-12-13 02:20）
+
+按用户要求调整下单流程与模块划分：
+
+- **新增 `exchange-order`（委托模块）**：委托接入与订单生成 → 冻结编排（Order→Account）→ 撮合引擎（原 `exchange-matching` 迁入，同进程）→ 结算调度（Order→Account）；委托与撮合在同一 JVM/进程。
+- **删除 `exchange-matching`、`exchange-coordinator`**：模块总数 **12 → 11**；父 POM 的 `<modules>` 与 internal `dependencyManagement`、bootstrap 依赖、`AeronStreams`（v1.3 新 Stream ID 语义：1001 Gateway→Order、1002/1003 冻结、1004/1005 结算、1006 MarketData、1007 Gateway）同步更新。
+- 新增 `config/order.properties` 占位；`exchange-order` 建立 `entrust/routing/freeze/matching/settlement/event` 包骨架。
+- 计划文档同步升级为 **v1.3**（§0/§3/§4/§6/§7/§8/§9/附录），下单流程与模块交互见 §4.1/§4.4.4/§4.6。
+
+| 验证项 | 结果 |
+| --- | --- |
+| 命令 | `. .\scripts\env.ps1 ; mvn -B -ntp clean verify` |
+| 结果 | **BUILD SUCCESS**，**12 个 reactor 项目**（父 + 11 模块），约 **31.6 s** |
+| 测试 | 4 个测试全部通过（common） |
+| enforcer | 工具链 + 核心禁 Spring 规则通过（order 模块无 Spring） |
+| 新模块 | `exchange-order` 编译 8 个 `package-info`，jar 产出成功 |
+| bootstrap 分发 | `target/dist/lib` 共 **28** 个运行时 jar（原 29 个：减少 matching/coordinator 两个模块 jar，增加 order 一个 jar） |
+
+> 结论：v1.3 委托模块架构的工程骨架已构建通过；后续阶段 1 在 `exchange-order` 内实现撮合引擎与委托状态机。

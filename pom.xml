@@ -56,9 +56,8 @@
         <module>exchange-common</module>
         <module>exchange-transport</module>
         <module>exchange-wal</module>
-        <module>exchange-matching</module>
+        <module>exchange-order</module>
         <module>exchange-account</module>
-        <module>exchange-coordinator</module>
         <module>exchange-shadow</module>
         <module>exchange-gateway</module>
         <module>exchange-marketdata</module>
@@ -91,7 +90,7 @@
             </dependency>
             <dependency>
                 <groupId>com.exchange</groupId>
-                <artifactId>exchange-matching</artifactId>
+                <artifactId>exchange-order</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>
@@ -99,11 +98,7 @@
                 <artifactId>exchange-account</artifactId>
                 <version>${project.version}</version>
             </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-coordinator</artifactId>
-                <version>${project.version}</version>
-            </dependency>
+
             <dependency>
                 <groupId>com.exchange</groupId>
                 <artifactId>exchange-shadow</artifactId>

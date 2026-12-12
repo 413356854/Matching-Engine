@@ -9,8 +9,9 @@
         <version>1.0.0-SNAPSHOT</version>
     </parent>
 
-    <artifactId>exchange-matching</artifactId>
-    <name>exchange-matching</name>
+    <artifactId>exchange-order</artifactId>
+    <name>exchange-order</name>
+    <description>委托模块：委托生成、冻结/结算编排、撮合引擎（同进程）</description>
 
     <dependencies>
         <dependency>
@@ -26,5 +27,4 @@
             <artifactId>exchange-wal</artifactId>
         </dependency>
     </dependencies>
-
 </project>

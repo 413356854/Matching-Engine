@@ -55,17 +55,18 @@ java -Xms64m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -jar exchange-a
 | `exchange-common` | 0/1 | 基础类型、Kafka 主题命名规范（`KafkaTopics`）、错误码等（纯 JDK） |
 | `exchange-transport` | 0/1 | SBE schema 与 codec 生成、Aeron Stream ID、Disruptor 封装 |
 | `exchange-wal` | 0/3 | WAL/Snapshot 格式与实现（阶段 3） |
-| `exchange-matching` | 0/1 | 撮合引擎（阶段 1） |
+| `exchange-order` | 0/1/5 | **委托模块**：委托生成、冻结/结算编排、**撮合引擎（同进程）**、Order WAL |
 | `exchange-account` | 0/2 | 账户状态机（阶段 2） |
-| `exchange-coordinator` | 0/2/5 | 请求校验、幂等、路由、流程状态机 |
-| `exchange-shadow` | 0/4 | Shadow 重放、对账（阶段 4） |
+| `exchange-shadow` | 0/4 | Order/Account Shadow 重放、对账（阶段 4） |
 | `exchange-gateway` | 0/5 | Netty 接入（阶段 5） |
 | `exchange-marketdata` | 0/6 | WAL 事件 → Kafka `mftp.<module>.*`（阶段 6） |
 | `exchange-admin` | 0/6 | Spring Boot 管理服务 + MySQL + Flyway |
 | `exchange-monitor` | 0/6 | Spring Boot 监控服务 + Prometheus |
 | `exchange-bootstrap` | 0/5 | 纯 Java 启动器与分发打包 |
 
-核心 9 个模块（common/transport/wal/matching/account/coordinator/shadow/gateway/marketdata/bootstrap）**禁止依赖 Spring**，由父 POM 的 `maven-enforcer-plugin` 在构建期强制；Spring 只允许出现在 admin/monitor。
+核心 9 个模块（common/transport/wal/order/account/shadow/gateway/marketdata/bootstrap）**禁止依赖 Spring**，由父 POM 的 `maven-enforcer-plugin` 在构建期强制；Spring 只允许出现在 admin/monitor。
+
+> **v1.3 架构**：委托模块 `exchange-order` 在同一进程内完成“订单生成 → 冻结编排 → 撮合 → 结算调度”；原 `exchange-coordinator` / `exchange-matching` 已删除（12 → 11 模块）。下单流程见开发计划 §4.1/§4.4.4。
 
 ## MySQL
 
@@ -99,7 +100,7 @@ jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=
 ├── config/                     # 运行配置占位（阶段 5/6 完善）
 ├── docs/                       # 阶段验证记录
 ├── scripts/                    # env.ps1 / build.ps1
-├── exchange-*/                 # 12 个 Maven 模块
+├── exchange-*/                 # 11 个 Maven 模块（委托模块含撮合）
 ├── 技术方案文档.md
 └── 编码开发计划.md
 ```
@@ -107,7 +108,7 @@ jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=
 ## 当前阶段状态
 
 - [x] M0-1 环境统一（JDK 21.0.9 / Maven 3.9.11 / 用户级 settings.xml / 本地仓库）
-- [x] M0-2 父 POM + 12 模块骨架 + 核心模块禁 Spring 门禁
+- [x] M0-2 父 POM + 11 模块骨架（v1.3：委托模块含撮合）+ 核心模块禁 Spring 门禁
 - [x] M0-3 Maven Wrapper 3.9.11 + 构建/环境脚本 + `mvn clean verify`
 - [x] M0-4 测试库创建；admin 连接 MySQL + Flyway V1 + `/actuator/health`
 - [x] M0-5 阶段 0 验证记录（`docs/phase0-validation.md`）

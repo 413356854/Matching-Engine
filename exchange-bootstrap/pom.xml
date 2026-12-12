@@ -27,15 +27,11 @@
         </dependency>
         <dependency>
             <groupId>com.exchange</groupId>
-            <artifactId>exchange-matching</artifactId>
+            <artifactId>exchange-order</artifactId>
         </dependency>
         <dependency>
             <groupId>com.exchange</groupId>
             <artifactId>exchange-account</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.exchange</groupId>
-            <artifactId>exchange-coordinator</artifactId>
         </dependency>
         <dependency>
             <groupId>com.exchange</groupId>
