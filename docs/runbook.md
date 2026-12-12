@@ -29,11 +29,11 @@ mvn -B -ntp clean verify
 1. **MySQL**：确认 `localhost:3306` 可连接，`db_matching_flash` 存在（阶段 0 已创建）。
 2. **Kafka**（可选，Kafka 相关功能才需要）：
    ```powershell
-   .\scripts\start-kafka.ps1
+   .\scripts\start-kafka.ps1 -FormatIfNeeded   # 首次初始化 KRaft 存储（已格式化可去掉）
    .\scripts\kafka-init-topics.ps1
    .\scripts\kafka-init-topics.ps1 -ValidateOnly   # 仅校验命名/安装
    ```
-3. **admin**：`.\scripts\start-admin.ps1`（默认开发 token `dev-admin-token`）。
+3. **admin**：`.\scripts\start-admin.ps1`（默认开发 token `dev-admin-token`；手动 java -jar 时必须加 `--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED` 等 Aeron/Agrona 参数，脚本已内置）。
 4. **monitor**：`.\scripts\start-monitor.ps1`。
 5. **dev 全链路**：`.\scripts\start-dev.ps1`（监听 9090）。
 6. **远程 RPC 拆分模式**（可选，替代第 5 步）：
@@ -97,8 +97,8 @@ curl.exe -H "Authorization: Bearer dev-admin-token" "http://localhost:8081/api/a
 | `mftp.audit.operations` | 各服务 | admin 审计消费组 | 操作审计 |
 | `mftp.admin.dlq` | admin | 人工处理 | 死信 |
 
-- 创建：`scripts\kafka-init-topics.ps1`（幂等，`--if-not-exists`）。
-- admin 消费者：组 `mftp.admin.audit.v1`，MySQL 主键/唯一键幂等（`ON DUPLICATE KEY UPDATE`）。
+- 创建：`scripts\kafka-init-topics.ps1`（直接调用 Kafka TopicCommand，幂等 `--if-not-exists`；本机 Windows 批处理在长 classpath 下不可用，脚本已改为 Java 直调）。
+- admin 消费者：按主题使用独立消费组 `mftp.admin.audit.trade.v1` / `.order.v1` / `.ops.v1`，MySQL 主键/唯一键幂等（`ON DUPLICATE KEY UPDATE`）；已验证重复消息不重复入库。
 
 ## 7. 故障处理
 
@@ -143,6 +143,6 @@ curl.exe -H "Authorization: Bearer dev-admin-token" "http://localhost:8081/api/a
 ## 10. 已知限制（MVP）
 
 1. 远程 Aeron RPC 三服务拆分已实现并通过共享 driver 的自动化链路测试；多 JVM 独立进程的 kill/重启演练仍待运维环境执行。
-2. Kafka/MySQL 真实端到端与 Admin 消费幂等集成测试待补。
+2. Kafka/MySQL 真实联调已在本机验证（Trade/OrderUpdate → admin 消费组 → MySQL，重复消息不重复入库）；核心自定义 metrics 埋点与 Admin 写操作审计仍待增强。
 3. 下单仅限价单；改单未实现；无手续费/自成交控制。
 4. 本机资源受限，生产性能基线需在 Linux/NVMe 目标硬件上用 JFR + 压测客户端复测。

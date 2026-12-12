@@ -61,6 +61,10 @@ exchange:
     bootstrap-servers: localhost:9092
     topic-prefix: mftp.
     consumer-group: mftp.admin.audit.v1
+    consumer-groups:
+      trade-fills: mftp.admin.audit.trade.v1
+      order-events: mftp.admin.audit.order.v1
+      audit-operations: mftp.admin.audit.ops.v1
     topics:
       trade-fills: mftp.trade.fills
       order-events: mftp.order.events

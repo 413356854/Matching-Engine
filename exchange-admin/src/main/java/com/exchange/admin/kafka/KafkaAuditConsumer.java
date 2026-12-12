@@ -27,7 +27,7 @@ public class KafkaAuditConsumer {
 
     @KafkaListener(
             topics = "${exchange.kafka.topics.trade-fills:mftp.trade.fills}",
-            groupId = "${exchange.kafka.consumer-group:mftp.admin.audit.v1}")
+            groupId = "${exchange.kafka.consumer-groups.trade-fills:mftp.admin.audit.trade.v1}")
     public void onTrade(byte[] payload) {
         UnsafeBuffer buffer = new UnsafeBuffer(payload);
         MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
@@ -53,7 +53,7 @@ public class KafkaAuditConsumer {
 
     @KafkaListener(
             topics = "${exchange.kafka.topics.order-events:mftp.order.events}",
-            groupId = "${exchange.kafka.consumer-group:mftp.admin.audit.v1}")
+            groupId = "${exchange.kafka.consumer-groups.order-events:mftp.admin.audit.order.v1}")
     public void onOrderEvent(byte[] payload) {
         UnsafeBuffer buffer = new UnsafeBuffer(payload);
         MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
@@ -82,7 +82,7 @@ public class KafkaAuditConsumer {
 
     @KafkaListener(
             topics = "${exchange.kafka.topics.audit-operations:mftp.audit.operations}",
-            groupId = "${exchange.kafka.consumer-group:mftp.admin.audit.v1}")
+            groupId = "${exchange.kafka.consumer-groups.audit-operations:mftp.admin.audit.ops.v1}")
     public void onAuditOperation(byte[] payload) {
         String detail = new String(payload, StandardCharsets.UTF_8);
         jdbc.sql("INSERT INTO audit_log(actor, action, target, detail) "
