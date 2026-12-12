@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sbe:messageSchema xmlns:sbe="http://fixprotocol.io/2016/sbe"
+                   package="com.exchange.transport.sbe"
+                   id="1" version="1" semanticVersion="1.0.0" byteOrder="littleEndian">
+
+    <types>
+        <composite name="messageHeader">
+            <type name="blockLength" primitiveType="uint16"/>
+            <type name="templateId" primitiveType="uint16"/>
+            <type name="schemaId" primitiveType="uint16"/>
+            <type name="version" primitiveType="uint16"/>
+        </composite>
+
+        <enum name="Side" encodingType="uint8">
+            <validValue name="BUY">0</validValue>
+            <validValue name="SELL">1</validValue>
+        </enum>
+    </types>
+
+    <!-- Phase 0 最小 schema：仅用于验证 SBE 代码生成链路；Phase 1 将扩展为完整协议 -->
+    <sbe:message name="NewOrder" id="1" description="New order request">
+        <field name="orderId" id="1" type="uint64"/>
+        <field name="accountId" id="2" type="uint64"/>
+        <field name="symbolId" id="3" type="uint32"/>
+        <field name="side" id="4" type="Side"/>
+        <field name="price" id="5" type="int64"/>
+        <field name="quantity" id="6" type="int64"/>
+    </sbe:message>
+</sbe:messageSchema>

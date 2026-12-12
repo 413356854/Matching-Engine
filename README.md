@@ -1,0 +1,114 @@
+# Matching Flash 交易撮合系统
+
+基于《技术方案文档.md》的 Java 21 交易撮合系统。当前处于 **阶段 0（工程奠基 / M0）**：父 POM + 12 个 Maven 子模块骨架、统一环境、Maven Wrapper、MySQL/Flyway 最小闭环。
+
+- 架构与设计依据：[技术方案文档.md](技术方案文档.md)
+- 编码开发计划（版本基线、模块划分、阶段排期、验收标准）：[编码开发计划.md](编码开发计划.md)
+- 阶段 0 验证记录：[docs/phase0-validation.md](docs/phase0-validation.md)
+
+## 环境要求
+
+| 组件 | 版本 | 本机路径 / 说明 |
+| --- | --- | --- |
+| JDK | Oracle JDK 21.0.9 | `C:\Java\jdk-21.0.9` |
+| Maven | Apache Maven 3.9.11 | `C:\Users\ljf\Documents\apache-maven-3.9.11` |
+| 本地仓库 | 自定义仓库（约 2.7 GB） | `C:\Users\ljf\Documents\apache-maven-3.6.0\repository`（由 `~/.m2/settings.xml` 固定） |
+| MySQL | 8.0.17（开发用） | `localhost:3306`，库 `db_matching_flash` / `db_matching_flash_test`，账号见开发计划 §5 |
+| Kafka（阶段 6 使用） | 4.4.0（KRaft 单节点） | `C:\Users\ljf\tools\kafka\kafka_2.13-4.4.0`，`localhost:9092` |
+
+统一环境（当前会话）：
+
+```powershell
+. .\scripts\env.ps1
+java -version      # 期望：21.0.9
+mvn -version       # 期望：Apache Maven 3.9.11 + Java 21.0.9
+```
+
+## 快速开始
+
+```powershell
+# 1. 统一环境（每个新终端执行一次）
+. .\scripts\env.ps1
+
+# 2. 全量构建 + 测试（父 POM + 12 模块，含 enforcer 规则）
+mvn clean verify
+# 或使用 Wrapper（首次会自动下载 Maven 3.9.11）
+.\mvnw.cmd clean verify
+
+# 3. 只构建某模块及其依赖
+mvn -pl exchange-admin -am package
+
+# 4. 启动 admin（阶段 0 用于验证 MySQL/Flyway；阶段 6 才提供完整 REST）
+#    本机内存紧张，启动时建议限堆（实测默认堆可能因页面文件不足崩溃）
+java -Xms64m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -jar exchange-admin\target\exchange-admin-1.0.0-SNAPSHOT.jar
+# 健康检查： http://localhost:8081/actuator/health
+```
+
+> 注意：admin 启动会对 `db_matching_flash` 执行 Flyway `V1__init.sql`（创建 9 张外围表）；这是预期行为。
+> 自动化测试使用独立的 `db_matching_flash_test`，不会写开发库。
+> 本机构建/测试需先执行 `. .\scripts\env.ps1`：其中包含 `MAVEN_OPTS` 限堆（否则 Maven 自身或 surefire fork JVM 会因页面文件不足崩溃，详见 `docs/phase0-validation.md`）。
+
+## 模块划分
+
+| 模块 | 阶段 | 说明 |
+| --- | --- | --- |
+| `exchange-common` | 0/1 | 基础类型、Kafka 主题命名规范（`KafkaTopics`）、错误码等（纯 JDK） |
+| `exchange-transport` | 0/1 | SBE schema 与 codec 生成、Aeron Stream ID、Disruptor 封装 |
+| `exchange-wal` | 0/3 | WAL/Snapshot 格式与实现（阶段 3） |
+| `exchange-matching` | 0/1 | 撮合引擎（阶段 1） |
+| `exchange-account` | 0/2 | 账户状态机（阶段 2） |
+| `exchange-coordinator` | 0/2/5 | 请求校验、幂等、路由、流程状态机 |
+| `exchange-shadow` | 0/4 | Shadow 重放、对账（阶段 4） |
+| `exchange-gateway` | 0/5 | Netty 接入（阶段 5） |
+| `exchange-marketdata` | 0/6 | WAL 事件 → Kafka `mftp.<module>.*`（阶段 6） |
+| `exchange-admin` | 0/6 | Spring Boot 管理服务 + MySQL + Flyway |
+| `exchange-monitor` | 0/6 | Spring Boot 监控服务 + Prometheus |
+| `exchange-bootstrap` | 0/5 | 纯 Java 启动器与分发打包 |
+
+核心 9 个模块（common/transport/wal/matching/account/coordinator/shadow/gateway/marketdata/bootstrap）**禁止依赖 Spring**，由父 POM 的 `maven-enforcer-plugin` 在构建期强制；Spring 只允许出现在 admin/monitor。
+
+## MySQL
+
+开发连接（原样固化在 `exchange-admin/src/main/resources/application.yml`）：
+
+```
+jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=utf8&connectionTimeZone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+用户名/密码：admin / admin（仅限本机开发，生产须替换）
+```
+
+- Flyway 迁移目录：`exchange-admin/src/main/resources/db/migration/`（V1 为 9 张外围表）
+- 测试库：`db_matching_flash_test`（阶段 0 已创建）
+- 生产整改（MySQL 8.4 LTS、TLS、低权限账号、凭据外置）见开发计划 §5.8
+
+## Kafka 主题命名（阶段 6 使用，阶段 0 仅占位）
+
+统一规范：**`mftp.<module>.<name>[.<qualifier>]`**，例如 `mftp.account.funds`、`mftp.trade.fills`。
+
+- 模块白名单：`account` / `order` / `trade` / `marketdata` / `audit` / `admin`
+- 根前缀配置：`exchange.kafka.topic-prefix=mftp.`；代码统一通过 `com.exchange.common.kafka.KafkaTopics` 生成/校验
+- 消费组：`mftp.<module>.<purpose>.v<n>`，如 `mftp.admin.audit.v1`
+- 阶段 0 **不创建任何 Kafka 主题**；`config/marketdata.properties` 仅为配置占位（`exchange.kafka.enabled=false`）
+- 详见开发计划 §4.8
+
+## 目录
+
+```
+.
+├── pom.xml                     # exchange-parent
+├── mvnw / mvnw.cmd / .mvn/     # Maven Wrapper 3.9.11
+├── config/                     # 运行配置占位（阶段 5/6 完善）
+├── docs/                       # 阶段验证记录
+├── scripts/                    # env.ps1 / build.ps1
+├── exchange-*/                 # 12 个 Maven 模块
+├── 技术方案文档.md
+└── 编码开发计划.md
+```
+
+## 当前阶段状态
+
+- [x] M0-1 环境统一（JDK 21.0.9 / Maven 3.9.11 / 用户级 settings.xml / 本地仓库）
+- [x] M0-2 父 POM + 12 模块骨架 + 核心模块禁 Spring 门禁
+- [x] M0-3 Maven Wrapper 3.9.11 + 构建/环境脚本 + `mvn clean verify`
+- [x] M0-4 测试库创建；admin 连接 MySQL + Flyway V1 + `/actuator/health`
+- [x] M0-5 阶段 0 验证记录（`docs/phase0-validation.md`）
+- [ ] 阶段 1：撮合引擎（下一步）

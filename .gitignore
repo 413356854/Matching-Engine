@@ -1,0 +1,30 @@
+# build output
+target/
+out/
+*.class
+
+# runtime data
+data/
+logs/
+*.jfr
+*.hprof
+*.log
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# local secrets / overrides
+config/*.local.properties
+*.local.yml
+# JVM crash logs
+hs_err_pid*.log
+replay_pid*.log
