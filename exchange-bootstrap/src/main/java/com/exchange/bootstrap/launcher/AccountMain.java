@@ -1,14 +1,15 @@
 package com.exchange.bootstrap.launcher;
 
-import com.exchange.account.event.AccountEventLoop;
 import com.exchange.account.partition.AccountEngine;
 import com.exchange.account.settlement.SymbolAssets;
 import com.exchange.bootstrap.config.ServiceConfig;
+import com.exchange.bootstrap.service.AeronAccountServer;
+import com.exchange.bootstrap.service.AeronSettings;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.util.concurrent.CountDownLatch;
 
-/** Account service launcher (event loops ready; Aeron RPC wiring is phase-5 follow-up). */
+/** Account service: Aeron request/response endpoint over the in-memory AccountEngine. */
 public final class AccountMain {
 
     private static final Logger LOG = System.getLogger(AccountMain.class.getName());
@@ -18,22 +19,26 @@ public final class AccountMain {
 
     public static void main(String[] args) throws Exception {
         ServiceConfig config = ServiceConfig.load("account");
-        int slotCount = config.getInt("account.slot-count", 4);
-        int eventLoopCapacity = config.getInt("account.event-loop-capacity", 65_536);
-        SymbolAssets symbols = new SymbolAssets(4, 8);
+        AeronSettings settings = AeronSettings.from(config);
+        SymbolAssets symbols = new SymbolAssets(2, 2);
         symbols.register(1, 0, 1);
-        AccountEngine engine = new AccountEngine(4_096, 8, slotCount, symbols, 4_096, 131_072);
-        AccountEventLoop[] loops = new AccountEventLoop[slotCount];
-        for (int slot = 0; slot < slotCount; slot++) {
-            loops[slot] = new AccountEventLoop(engine, slot, eventLoopCapacity);
-            loops[slot].start();
+        int slotCount = config.getInt("account.slot-count", 4);
+        AccountEngine engine = new AccountEngine(
+                config.getInt("account.max-accounts", 4096),
+                2,
+                slotCount,
+                symbols,
+                config.getInt("account.freeze-capacity", 4096),
+                config.getInt("account.leg-capacity", 131072));
+        if (config.getBoolean("account.demo-seed", true)) {
+            engine.deposit(101L, 1, 1_000_000L);
+            engine.deposit(202L, 0, 100L);
         }
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            for (AccountEventLoop loop : loops) {
-                loop.close();
-            }
-        }));
-        LOG.log(Level.INFO, "account service ready: slots={0}", slotCount);
+        AeronAccountServer server = AeronAccountServer.start(settings, engine);
+        Runtime.getRuntime().addShutdownHook(new Thread(server::close));
+        LOG.log(Level.INFO, "account service listening: dir={0} channel={1} req={2} resp={3}",
+                settings.aeronDir(), settings.channel(),
+                settings.accountRequestStream(), settings.accountReplyStream());
         new CountDownLatch(1).await();
     }
 }

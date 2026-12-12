@@ -2,7 +2,7 @@
 
 > 执行日期：2026-12-13
 > 依据：编码开发计划 §6.8 阶段 6（P6-01 ~ P6-08）
-> 结论：**M6 核心完成**。Admin REST/JDBC、安全基础、Kafka 发布/消费代码、监控资产、部署脚本与 Runbook 已落地；全量构建 **108 个测试通过**。Kafka/MySQL 的真实端到端与远程 Aeron RPC 等残留项见 §5。
+> 结论：**M6 核心完成**。Admin REST/JDBC、安全基础、Kafka 发布/消费代码、监控资产、部署脚本与 Runbook 已落地；全量构建 **111 个测试通过**。Kafka/MySQL 的真实端到端等残留项见 §5。
 
 ## 1. 交付范围
 
@@ -49,8 +49,8 @@
 mvn -B -ntp clean verify
 ```
 
-- **BUILD SUCCESS**，12 个 reactor，约 **69 s**
-- **108 个测试全部通过**：common 7 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 7 / bootstrap 1
+- **BUILD SUCCESS**，12 个 reactor，约 **72 s**
+- **111 个测试全部通过**：common 9 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 7 / bootstrap 2
 - enforcer 工具链、核心模块禁 Spring 规则通过（admin/monitor 按设计放行）。
 
 ### 3.2 阶段 6 测试
@@ -67,7 +67,7 @@ mvn -B -ntp clean verify
 1. **Kafka 真实端到端未执行**：本地 Kafka 当前未启动；marketdata→Kafka→admin 消费落库需在启动作业中联调（脚本已就绪）。
 2. **Admin 消费落库/MySQL 幂等未做集成测试**：SQL 为 MySQL 方言，需在可用测试库上补 `重复消息不重复入库` 测试。
 3. **核心指标埋点未接入**：Grafana/Prometheus 资产已备，order/account/gateway 尚未暴露自定义 metrics（撮合延迟、队列深度、Shadow lag、WAL fsync）。
-4. **远程 Aeron RPC 进程拆分**仍是阶段 5 残留；当前端到端为 `--service=dev` 单进程。
+4. 阶段 5 已完成 Aeron RPC 三服务拆分；进程级 kill/多 JVM 冒烟演练仍待执行。
 5. 操作审计写入（audit_log）仅提供查询与 Kafka 消费，Admin 写操作尚未记录操作者/动作。
 6. JMX Exporter 启动与多进程 kill -9 演练未执行（受本机内存限制）。
 

@@ -36,7 +36,17 @@ mvn -B -ntp clean verify
 3. **admin**：`.\scripts\start-admin.ps1`（默认开发 token `dev-admin-token`）。
 4. **monitor**：`.\scripts\start-monitor.ps1`。
 5. **dev 全链路**：`.\scripts\start-dev.ps1`（监听 9090）。
-6. **Prometheus/Grafana**（可选）：用 `ops/prometheus.yml` 启动 Prometheus，导入 `ops/grafana-dashboard.json`。
+6. **远程 RPC 拆分模式**（可选，替代第 5 步）：
+   ```powershell
+   .\scripts\start-service.ps1 -Service driver -Build
+   .\scripts\start-service.ps1 -Service account
+   .\scripts\start-service.ps1 -Service order
+   .\scripts\start-service.ps1 -Service gateway
+   # 或一键：.\scripts\start-cluster.ps1 -Build
+   # 停止：.\scripts\stop-cluster.ps1
+   ```
+   driver 使用 `data/aeron` 共享目录；Gateway 9090 → Order（Aeron 1001/1007）→ Account（Aeron 1002/1003）。
+7. **Prometheus/Grafana**（可选）：用 `ops/prometheus.yml` 启动 Prometheus，导入 `ops/grafana-dashboard.json`。
 
 ## 4. 健康检查
 
@@ -132,7 +142,7 @@ curl.exe -H "Authorization: Bearer dev-admin-token" "http://localhost:8081/api/a
 
 ## 10. 已知限制（MVP）
 
-1. 远程 Aeron RPC 服务拆分未完成；当前端到端为 `--service=dev` 单进程。
+1. 远程 Aeron RPC 三服务拆分已实现并通过共享 driver 的自动化链路测试；多 JVM 独立进程的 kill/重启演练仍待运维环境执行。
 2. Kafka/MySQL 真实端到端与 Admin 消费幂等集成测试待补。
 3. 下单仅限价单；改单未实现；无手续费/自成交控制。
 4. 本机资源受限，生产性能基线需在 Linux/NVMe 目标硬件上用 JFR + 压测客户端复测。

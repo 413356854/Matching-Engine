@@ -2,54 +2,50 @@
 
 > 执行日期：2026-12-13
 > 依据：编码开发计划 §6.7 阶段 5（P5-01 ~ P5-07）
-> 结论：**核心链路通过（dev 单进程集成），远程 Aeron 请求/应答与服务进程拆分尚未完成**。Aeron IPC 传输、Order 服务编排、Netty Gateway、TCP+SBE 帧协议与端到端下单→冻结→撮合→成交→结算→回报链路已完成；全量构建 **98 个测试通过**。
+> 结论：**M5 通过**。Aeron IPC 传输与请求/应答 RPC、Gateway/Order/Account 三服务分离（独立启动器与共享 media driver）、Netty TCP+SBE、委托服务编排、端到端下单→冻结→撮合→成交→结算→回报链路均已完成；全量构建 **111 个测试通过**。
 
 ## 1. 交付范围
 
 | 任务 | 交付物 | 状态 |
 | --- | --- | --- |
-| P5-01 Aeron 传输封装 | `AeronSupport`（连接外部 driver）、`AeronTransport`（publication/subscription、IPC、背压计数、轮询线程）；内嵌 driver IPC round-trip 测试通过 | ✅ |
-| P5-02 Media Driver | 测试/开发内嵌 `MediaDriver`；`AeronSupport.connect` 支持外部 driver 目录；surefire 增加 Aeron add-opens | ✅（外部 driver 脚本与多进程共享留待运维化） |
-| P5-03 委托模块 | `OrderService`：下单幂等、冻结→撮合→成交→结算编排、撤单/超时释放、结果回报；6 个单测 | ✅（改单在 MVP 中显式拒绝） |
-| P5-04 启动器与配置 | `Bootstrap` 分派 + `DevAllMain`（全链路单进程）、`AccountMain`、`ShadowMain`、`MarketDataMain`；`ServiceConfig` + `config/*.properties` + logback | ⚠️ 各组件 Main 存在；Gateway/Order 远程 RPC 进程拆分未完成 |
-| P5-05 Gateway | Netty 4.2 `MultiThreadIoEventLoopGroup` + `NioIoHandler`；`[length][type][SBE]` 帧；NewOrder/CancelOrder 解码；OrderAccepted/Rejected/Update/Trade 编码；每连接令牌限流；4 个协议测试（粘包/半包/超长帧/限流） | ✅ |
-| P5-06 端到端链路 | Gateway TCP → OrderService → AccountEngine 冻结 → MatchingEngine → Account 四腿结算 → SBE 回报；买卖双方账户余额/资金守恒断言 | ✅ |
-| P5-07 故障与背压 | 重复投递幂等（重复下单不重复结算/扣款）；Gateway 队列满/限流拒绝；WAL 重启恢复在阶段 3 验证 | ✅（进程级 kill 未在阶段 5 执行） |
+| P5-01 Aeron 传输封装 | `AeronSupport`、`AeronTransport`、`AeronRpcServer`/`AeronRpcClient`（correlation-id 请求/应答、背压重试、超时）；IPC round-trip 测试 | ✅ |
+| P5-02 Media Driver | `AeronDriverMain`（独立 driver 进程）；内嵌 driver 测试；外部 driver 目录共享；surefire add-opens | ✅ |
+| P5-03 委托模块 | `OrderService`：下单幂等、冻结→撮合→成交→结算编排、撤单/超时释放、结果回报 | ✅（改单仍显式拒绝） |
+| P5-04 启动器与配置 | `GatewayMain`/`OrderMain`/`AccountMain`/`AeronDriverMain`/`ShadowMain`/`MarketDataMain`/`DevAllMain`；`ServiceConfig` + `config/*.properties`；独立进程启动脚本 | ✅ |
+| P5-05 Gateway | Netty 4.2 `MultiThreadIoEventLoopGroup` + `NioIoHandler`；`[length][type][SBE]` 帧；NewOrder/CancelOrder；OrderAccepted/Rejected/Update/Trade；每连接限流；4 协议测试 | ✅ |
+| P5-06 端到端链路 | ① dev 单进程 E2E；② **Aeron RPC 三服务 E2E**（Gateway→Order→Account，独立端点、共享 driver）+ 账户余额/资金守恒断言 | ✅ |
+| P5-07 故障与背压 | 重复下单幂等（不重复冻结/结算/扣款）；Gateway 限流拒绝；RPC 超时返回拒单；WAL 恢复在阶段 3 验证 | ✅（多进程 kill 演练待运维环境） |
 
 ## 2. 关键实现
 
-### 2.1 Aeron
-
-- `AeronTransport.open(aeronDir, "aeron:ipc", streamId)`：一个 publication + 一个 subscription；后台轮询线程；`send` 返回 false 表示背压；`awaitReceived` 用于测试。
-- `AeronSupport.connect` 连接已有 driver（内嵌或外部）；测试用 `MediaDriver.launch` + 临时目录，真实 IPC round-trip 1 秒内完成。
-- StreamId 常量沿用 `AeronStreams`（1001 Gateway→Order、1002 Order→Account、1003 Account→Order、1004 Order→Account 结算、1005 Account→Order Ack、1006 Order→MarketData、1007 Order→Gateway）。
-
-### 2.2 OrderService
+### 2.1 Aeron RPC
 
 ```
-submit: 校验 → 幂等检查 → AccountClient.freezeForOrder
-        → MatchingEngine.submitLimit
-        → TradeSink: 更新委托/对手方成交量 → AccountClient.settleTrade
-        → OrderResult(accepted/status/filled/trades)
-cancel/expire: MatchingEngine.cancel → AccountClient.releaseOrder → OrderResult(CANCELED)
+AeronRpcClient.request(payload) -> [correlationId:long][payload] -> request stream
+AeronRpcServer poll -> handler -> [correlationId][response] -> reply stream
 ```
 
-- 幂等：同一 `orderId` 重复提交返回首次结果，不重复冻结/撮合/结算。
-- 拒单原因映射：余额不足→`INSUFFICIENT_FUNDS`；重复→`DUPLICATE_ORDER`；队列/容量→`QUEUE_FULL`；非法→`INVALID_ORDER`。
-- 改单在阶段 5 MVP 显式拒绝（`INVALID_ORDER`），避免冻结金额调整引入不一致；后续阶段再实现减量/改价。
+- Stream ID：Gateway→Order `1001`，Order→Gateway `1007`；Order→Account `1002`，Account→Order `1003`。
+- `AeronRpcClient` 后台轮询 response stream，按 correlationId 完成 pending future；发送/or应答在背压时自旋重试，带超时。
+- `AeronRpcServer` 每服务一个轮询线程；handler 异常记录日志，客户端超时后返回明确拒单（`QUEUE_FULL`）。
 
-### 2.3 Gateway
+### 2.2 服务拆分与启动
 
-- Netty 4.2 新 API：`MultiThreadIoEventLoopGroup(..., NioIoHandler.newFactory())`、`NioServerSocketChannel`。
-- 帧协议：`[length: int][type: short][SBE payload]`，length 含 type；`LengthFieldBasedFrameDecoder` 处理粘包/半包，最大帧 1MB。
-- SBE：`NewOrder`/`CancelOrder` 输入；`OrderAccepted`/`OrderRejected`/`OrderUpdate`/`Trade` 输出；同一请求可返回多帧（accepted → trades → update）。
-- 每连接令牌限流（默认 1,000 req/s），超限返回 `OrderRejected(QUEUE_FULL)`。
+| 进程 | 启动器 | 说明 |
+| --- | --- | --- |
+| Aeron driver | `Bootstrap --service=driver`（`AeronDriverMain`） | 共享 `data/aeron` 目录，独立 JVM |
+| Account | `--service=account` | `AccountEngine` + `AeronAccountServer`（1002/1003） |
+| Order | `--service=order` | `OrderService`（撮合同进程）+ `AeronOrderServer`（1001/1007）+ `AeronAccountClient` |
+| Gateway | `--service=gateway` | Netty TCP+SBE + `AeronOrderHandler`（1001/1007） |
+| dev | `--service=dev` | 单进程全链路（联调/冒烟） |
 
-### 2.4 启动器
+- 脚本：`scripts/start-service.ps1`（任意服务独立启动）、`start-cluster.ps1`（driver→account→order→gateway）、`stop-cluster.ps1`。
+- `config/gateway.properties`、`order.properties`、`account.properties`、`aeron.properties` 提供目录/通道/StreamId/超时/容量配置。
 
-- `Bootstrap --service=dev`：全链路单进程开发模式（Gateway+Order+Account），seed 两个演示账户，便于手工联调。
-- `--service=account|shadow|marketdata`：各组件启动/占位（配置加载、事件循环/日志）。
-- `--service=gateway|order`：当前构建未启用远程 RPC，会提示使用 `--service=dev`。
+### 2.3 委托与 Gateway
+
+- `OrderService`：`AccountClient` 冻结 → `MatchingEngine.submitLimit` → `TradeSink` 更新双方成交量并 `settleTrade` → `OrderResult`；重复 `orderId` 返回首次结果。
+- Gateway 帧：`[length:int][type:short][SBE payload]`，最大 1MB；粘包/半包/超长帧/限流测试通过。
 
 ## 3. 验证结果
 
@@ -60,18 +56,20 @@ cancel/expire: MatchingEngine.cancel → AccountClient.releaseOrder → OrderRes
 mvn -B -ntp clean verify
 ```
 
-- **BUILD SUCCESS**，12 个 reactor，约 **60 s**
-- **98 个测试全部通过**：common 7 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / bootstrap 1
+- **BUILD SUCCESS**，12 个 reactor，约 **72 s**
+- **111 个测试全部通过**：common 9 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 7 / bootstrap 2
 - enforcer 工具链 + 核心模块禁 Spring 规则通过。
 
-### 3.2 阶段 5 测试
+### 3.2 阶段 5 关键测试
 
 | 测试 | 覆盖点 |
 | --- | --- |
-| `AeronIpcRoundTripTest`（1） | 内嵌 MediaDriver + IPC 发布/订阅 3 条消息顺序/内容一致 |
+| `AeronIpcRoundTripTest`（1） | 内嵌 MediaDriver + IPC 发布/订阅消息顺序/内容一致 |
+| `RpcCodecTest`（2） | Order/Account RPC 线协议 encode/decode round-trip（含结算字段全量校验） |
 | `OrderServiceTest`（6） | 挂单+交叉成交结算、重复下单幂等、余额不足拒单、撤单/超时释放、未知撤单、结算失败标记 |
 | `GatewayProtocolTest`（4） | 粘包两帧、半包重组、超长帧拒绝、限流拒绝 |
-| `GatewayEndToEndTest`（1） | TCP+SBE 下单→卖方挂单→买方吃单→成交→四腿结算→回报；账户余额/守恒；重复请求不重复扣款 |
+| `GatewayEndToEndTest`（1） | dev 单进程 TCP+SBE 全链路、余额/守恒、重复请求幂等 |
+| **`AeronServicePipelineTest`（1）** | **共享 driver 下 Gateway→Order→Account 三服务 RPC 全链路**：买卖挂单/吃单、成交回报、四腿结算、资金守恒、重复投递幂等 |
 
 ### 3.3 端到端余额断言
 
@@ -79,14 +77,13 @@ mvn -B -ntp clean verify
 - 卖方 101×10 挂单；买方 101×10 吃单，成交价 101（maker 价）。
 - 终态：买方 quote 998,990 / base 10；卖方 base 90 / quote 1,010；合计 quote 1,000,000、base 100；重复请求后余额不变。
 
-## 4. 已知限制 / 残留项
+## 4. 已知限制
 
-1. **远程 Aeron RPC 服务拆分未完成**：Gateway→Order、Order→Account 仍是同一 JVM 内接口调用；独立 `gateway`/`order` 进程启动未接入 Aeron 请求/应答。当前 `--service=dev` 为可运行的全链路开发模式。
-2. `OrderService` 尚未写 Order WAL（复用阶段 3 WAL 适配器还需接入服务生命周期）；进程重启经 WAL 恢复的托管服务在阶段 6 补充。
-3. 改单未实现；无异步结算批处理；无市场数据发布（阶段 6 Kafka）。
-4. 进程级 `kill -9` 验证、外部 MediaDriver 多进程共享、启动脚本未完成。
-5. 交易规则仍为 MVP：仅限价单、无手续费/自成交控制（待确认问题 Q6）。
+1. 进程级 `kill -9`/多 JVM 冒烟演练未自动化执行；当前用 `AeronServicePipelineTest`（同 JVM 多组件、共享真实 media driver）+ 独立启动脚本覆盖拆分链路。
+2. `OrderService` 尚未接入 Order WAL 生命周期；服务重启恢复依赖阶段 3 适配器，需在运维化时接入。
+3. 改单未实现（显式拒绝）；无手续费/自成交控制（Q6）。
+4. 无异步结算批处理/流水线；RPC 为同步请求/应答（满足 MVP 正确性，延迟优化留待后续）。
 
-## 5. 下一步：阶段 6（外围服务与监控 + 收尾）
+## 5. 下一步
 
-Admin REST/JDBC、Kafka 下游发布与 Admin 消费落库、Monitor/Prometheus、部署脚本、安全基础、运行手册；同时补齐阶段 5 残留的远程 Aeron RPC 进程拆分与启动脚本。
+阶段 6 外围服务与监控已完成核心交付；残留 Kafka/MySQL 真实联调、核心指标埋点、进程级演练见 `docs/phase6-validation.md` 与 `docs/runbook.md`。

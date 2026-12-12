@@ -1,8 +1,11 @@
 package com.exchange.bootstrap;
 
 import com.exchange.bootstrap.launcher.AccountMain;
+import com.exchange.bootstrap.launcher.AeronDriverMain;
 import com.exchange.bootstrap.launcher.DevAllMain;
+import com.exchange.bootstrap.launcher.GatewayMain;
 import com.exchange.bootstrap.launcher.MarketDataMain;
+import com.exchange.bootstrap.launcher.OrderMain;
 import com.exchange.bootstrap.launcher.ShadowMain;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
@@ -25,12 +28,12 @@ public final class Bootstrap {
         LOG.log(Level.INFO, "exchange-bootstrap starting service={0}", service);
         switch (service) {
             case "dev", "all" -> DevAllMain.main(args);
+            case "driver" -> AeronDriverMain.main(args);
+            case "gateway" -> GatewayMain.main(args);
+            case "order" -> OrderMain.main(args);
             case "account" -> AccountMain.main(args);
             case "shadow" -> ShadowMain.main(args);
             case "marketdata" -> MarketDataMain.main(args);
-            case "gateway", "order" -> LOG.log(Level.WARNING,
-                    "service={0}: remote Aeron RPC wiring is not enabled in this build; use --service=dev",
-                    service);
             default -> LOG.log(Level.ERROR, "unknown service: {0}", service);
         }
     }

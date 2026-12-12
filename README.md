@@ -1,6 +1,6 @@
 # Matching Flash 交易撮合系统
 
-基于《技术方案文档.md》的 Java 21 交易撮合系统。当前进度：**阶段 0（M0）~ 阶段 6（M6）核心全部落地**；阶段 5 远程 Aeron RPC 进程拆分与 Kafka/MySQL 真实联调为已知残留（详见验证记录与 Runbook）。
+基于《技术方案文档.md》的 Java 21 交易撮合系统。当前进度：**阶段 0（M0）~ 阶段 6（M6）核心全部落地**；阶段 5 的 Gateway/Order/Account 三服务 Aeron RPC 拆分已完成，Kafka/MySQL 真实联调与进程级演练为已知残留（详见验证记录与 Runbook）。
 
 - 架构与设计依据：[技术方案文档.md](技术方案文档.md)
 - 编码开发计划（版本基线、模块划分、阶段排期、验收标准）：[编码开发计划.md](编码开发计划.md)
@@ -78,13 +78,14 @@ java -Xms64m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -jar exchange-a
 
 ## 测试与性能基线
 
-- `mvn clean verify`：**108 个测试全部通过**（common 7 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 7 / bootstrap 1），含 enforcer 门禁。
+- `mvn clean verify`：**111 个测试全部通过**（common 9 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 7 / bootstrap 2），含 enforcer 门禁。
 - SBE v1：11 条消息 encode→decode round-trip 全部通过。
 - 撮合引擎：10 个随机种子 × 10,000 次操作与参考实现对拍 **0 差异**；本机测试 JVM（C1-only）基线约 **3.1M orders/s、0.00 bytes/order**。
 - 账户状态机：FreezeId/TradeId 幂等、四腿结算、3 个随机种子资金守恒、同 slot 多生产者/多 slot 并发通过。
 - WAL/恢复：Segment 滚动、Group Commit、尾部截断修复、中间损坏 fail-fast、原子 Snapshot、Order/Account 重启恢复；本机基线约 1.4 万 records/s、单次 force 约 2.3 ms。
 - Shadow：独立状态重放、自身 Snapshot、SHA-256 对账、LAGGING/SYNCED/READY/MISMATCH 状态与 lag/RPO；注入差异可检出。
-- 接入链路：Aeron IPC round-trip、Netty TCP+SBE Gateway（粘包/半包/超长帧/限流）、OrderService 幂等/冻结/撮合/结算、端到端下单→成交→回报与资金守恒。
+- 接入链路：Aeron IPC round-trip 与请求/应答 RPC、Netty TCP+SBE Gateway（粘包/半包/超长帧/限流）、OrderService 幂等/冻结/撮合/结算、端到端下单→成交→回报与资金守恒。
+- 进程拆分：独立 driver/account/order/gateway 启动器与脚本；`AeronServicePipelineTest` 覆盖 Gateway→Order→Account 三服务 RPC 链路。
 - 外围：Admin REST/JDBC（用户/API Key/交易对/审计查询）、BCrypt/SHA-256/Bearer、Kafka 幂等 publisher 与审计 consumer、Prometheus/Grafana 资产、PowerShell 启停/建主题脚本、Runbook。
 - 详见 `docs/phase1-validation.md` ~ `docs/phase6-validation.md`、`docs/runbook.md`。
 
@@ -117,7 +118,7 @@ jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=
 .
 ├── pom.xml                     # exchange-parent
 ├── mvnw / mvnw.cmd / .mvn/     # Maven Wrapper 3.9.11
-├── config/                     # 运行配置占位（阶段 5/6 完善）
+├── config/                     # 服务/Aeron/Kafka 运行配置
 ├── docs/                       # 阶段验证记录
 ├── scripts/                    # env.ps1 / build.ps1
 ├── exchange-*/                 # 11 个 Maven 模块（委托模块含撮合）
@@ -136,5 +137,5 @@ jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=
 - [x] 阶段 2：账户状态机（多资产余额/冻结、四腿结算、幂等、Account Disruptor、守恒与并发）
 - [x] 阶段 3：WAL 与恢复（格式/分段/Group Commit/损坏检测、原子 Snapshot、Order/Account 恢复适配器）
 - [x] 阶段 4：Shadow 重放与对账（独立状态/自身快照/SHA-256 对账/lag+RPO/状态机）
-- [x] 阶段 5：Aeron/Gateway 接入（核心链路 dev 单进程；远程 RPC 进程拆分残留）
+- [x] 阶段 5：Aeron/Gateway 接入（Aeron RPC 三服务拆分 + dev 单进程全链路）
 - [x] 阶段 6：外围服务与监控（Admin/Kafka/监控/脚本/Runbook；Kafka+MySQL 联调残留）
