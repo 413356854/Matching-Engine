@@ -7,6 +7,13 @@ import com.exchange.order.matching.orderbook.OrderBook;
 import com.exchange.order.matching.orderbook.PriceLevel;
 import com.exchange.order.matching.orderpool.Order;
 import com.exchange.order.matching.orderpool.OrderPool;
+import com.exchange.wal.WalCorruptionException;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 
 /**
  * Single-symbol, single-writer matching engine (phase 1).
@@ -240,5 +247,94 @@ public final class MatchingEngine {
 
     public int askOrderCountAt(int index) {
         return book.askOrderCountAt(index);
+    }
+
+    /** Serializes active orders (book priority order) plus sequence counters for recovery. */
+    public byte[] snapshotPayload() {
+        try {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
+                out.writeInt(1); // snapshot version
+                out.writeInt(symbolId);
+                out.writeInt(pool.capacity());
+                out.writeInt(book.levelCapacity());
+                out.writeLong(tradeSequence);
+                out.writeLong(orderSequence);
+                out.writeInt(index.size());
+                book.forEachOrder(order -> {
+                    try {
+                        out.writeLong(order.orderId);
+                        out.writeLong(order.accountId);
+                        out.writeLong(order.price);
+                        out.writeLong(order.quantity);
+                        out.writeLong(order.filledQuantity);
+                        out.writeByte(order.side);
+                        out.writeLong(order.sequence);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                });
+            }
+            return bytes.toByteArray();
+        } catch (IOException e) {
+            throw new UncheckedIOException("failed to serialize matching snapshot", e);
+        }
+    }
+
+    /** Rebuilds a matching engine from a snapshot produced by {@link #snapshotPayload()}. */
+    public static MatchingEngine fromSnapshot(byte[] payload, TradeSink tradeSink) {
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload))) {
+            int version = in.readInt();
+            if (version != 1) {
+                throw new WalCorruptionException("unsupported matching snapshot version: " + version);
+            }
+            int snapshotSymbolId = in.readInt();
+            int orderCapacity = in.readInt();
+            int levelCapacity = in.readInt();
+            long tradeSequence = in.readLong();
+            long orderSequence = in.readLong();
+            int activeOrders = in.readInt();
+            if (orderCapacity <= 0 || levelCapacity <= 0
+                    || activeOrders < 0 || activeOrders > orderCapacity) {
+                throw new WalCorruptionException("invalid matching snapshot header");
+            }
+            MatchingEngine engine =
+                    new MatchingEngine(snapshotSymbolId, orderCapacity, levelCapacity, tradeSink);
+            engine.tradeSequence = tradeSequence;
+            engine.orderSequence = orderSequence;
+            for (int i = 0; i < activeOrders; i++) {
+                long orderId = in.readLong();
+                long accountId = in.readLong();
+                long price = in.readLong();
+                long quantity = in.readLong();
+                long filledQuantity = in.readLong();
+                byte side = in.readByte();
+                long sequence = in.readLong();
+                Order order = engine.pool.acquire();
+                if (order == null) {
+                    throw new WalCorruptionException("matching snapshot exceeds order capacity");
+                }
+                order.orderId = orderId;
+                order.accountId = accountId;
+                order.price = price;
+                order.quantity = quantity;
+                order.filledQuantity = filledQuantity;
+                order.symbolId = snapshotSymbolId;
+                order.side = side;
+                order.status = filledQuantity > 0L
+                        ? OrderStatus.PARTIALLY_FILLED.code()
+                        : OrderStatus.NEW.code();
+                order.sequence = sequence;
+                if (!engine.index.put(orderId, order.slot)) {
+                    throw new WalCorruptionException("duplicate order in matching snapshot: " + orderId);
+                }
+                if (!engine.book.addOrder(order)) {
+                    throw new WalCorruptionException("matching snapshot exceeds level capacity");
+                }
+            }
+            return engine;
+        } catch (IOException e) {
+            throw new WalCorruptionException("corrupt matching snapshot", e);
+        }
     }
 }

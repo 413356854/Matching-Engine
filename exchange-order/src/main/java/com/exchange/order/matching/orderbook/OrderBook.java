@@ -247,6 +247,30 @@ public final class OrderBook {
         return levels[askLevelSlots[index]].orderCount;
     }
 
+    /** Iterates all resting orders in book priority order (bids best-to-worst, asks best-to-worst). */
+    public void forEachOrder(java.util.function.Consumer<Order> consumer) {
+        for (int level = 0; level < bidLevelCount; level++) {
+            int slot = levels[bidLevelSlots[level]].headOrderSlot;
+            while (slot >= 0) {
+                Order order = pool.get(slot);
+                consumer.accept(order);
+                slot = order.nextSlot;
+            }
+        }
+        for (int level = 0; level < askLevelCount; level++) {
+            int slot = levels[askLevelSlots[level]].headOrderSlot;
+            while (slot >= 0) {
+                Order order = pool.get(slot);
+                consumer.accept(order);
+                slot = order.nextSlot;
+            }
+        }
+    }
+
+    public int levelCapacity() {
+        return levels.length;
+    }
+
     private static void checkLevelIndex(int index, int count) {
         if (index < 0 || index >= count) {
             throw new IndexOutOfBoundsException("level index " + index + " of " + count);

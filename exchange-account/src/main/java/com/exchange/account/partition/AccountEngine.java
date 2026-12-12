@@ -23,7 +23,7 @@ public final class AccountEngine {
     private final int legCapacityPerAccount;
     private final SymbolAssets symbolAssets;
     private final AccountSlot[] accounts;
-    private final LongIntMap accountToIndex;
+    private LongIntMap accountToIndex;
     private int accountCount;
 
     public AccountEngine(
@@ -159,6 +159,52 @@ public final class AccountEngine {
 
     private static boolean isSuccess(byte result) {
         return result == AccountResult.OK || result == AccountResult.DUPLICATE;
+    }
+
+    /** Serializes all account state (recovery path; not on the hot path). */
+    public byte[] snapshotPayload() {
+        try {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
+                out.writeInt(1); // snapshot version
+                out.writeInt(accountCount);
+                for (int i = 0; i < accountCount; i++) {
+                    accounts[i].writeSnapshot(out);
+                }
+            }
+            return bytes.toByteArray();
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException("failed to serialize account snapshot", e);
+        }
+    }
+
+    /** Replaces all account state from a snapshot (recovery path). */
+    public void restoreSnapshot(byte[] payload) {
+        try (java.io.DataInputStream in =
+                new java.io.DataInputStream(new java.io.ByteArrayInputStream(payload))) {
+            int version = in.readInt();
+            if (version != 1) {
+                throw new com.exchange.wal.WalCorruptionException(
+                        "unsupported account snapshot version: " + version);
+            }
+            int snapshotAccounts = in.readInt();
+            if (snapshotAccounts < 0 || snapshotAccounts > maxAccounts) {
+                throw new com.exchange.wal.WalCorruptionException(
+                        "invalid account count in snapshot: " + snapshotAccounts);
+            }
+            java.util.Arrays.fill(accounts, null);
+            accountToIndex = new LongIntMap(maxAccounts);
+            accountCount = 0;
+            for (int i = 0; i < snapshotAccounts; i++) {
+                AccountSlot slot = AccountSlot.restore(
+                        in, assetCount, freezeCapacityPerAccount, legCapacityPerAccount);
+                accounts[i] = slot;
+                accountToIndex.put(slot.accountId(), i);
+                accountCount++;
+            }
+        } catch (java.io.IOException e) {
+            throw new com.exchange.wal.WalCorruptionException("corrupt account snapshot", e);
+        }
     }
 
     public long totalAvailable(int assetId) {

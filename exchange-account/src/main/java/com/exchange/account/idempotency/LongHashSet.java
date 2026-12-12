@@ -75,6 +75,14 @@ public final class LongHashSet {
         return size;
     }
 
+    public void forEachLong(java.util.function.LongConsumer consumer) {
+        for (long key : keys) {
+            if (key > 0L) {
+                consumer.accept(key);
+            }
+        }
+    }
+
     public int capacity() {
         return capacity;
     }

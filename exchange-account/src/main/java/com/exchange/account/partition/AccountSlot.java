@@ -156,6 +156,77 @@ public final class AccountSlot {
         balances.assertInvariants();
     }
 
+    public void writeSnapshot(java.io.DataOutputStream out) throws java.io.IOException {
+        out.writeLong(accountId);
+        out.writeInt(assetCount);
+        for (int asset = 0; asset < assetCount; asset++) {
+            out.writeLong(balances.available(asset));
+            out.writeLong(balances.frozen(asset));
+        }
+        out.writeInt(freezeBook.activeRecords());
+        freezeBook.forEachActive(record -> {
+            try {
+                out.writeLong(record.orderId);
+                out.writeLong(record.freezeId);
+                out.writeInt(record.assetId);
+                out.writeLong(record.frozenAmount);
+                out.writeLong(record.remainingFrozen);
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        });
+        out.writeInt(processedFreezeIds.size());
+        processedFreezeIds.forEachLong(key -> {
+            try {
+                out.writeLong(key);
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        });
+        out.writeInt(appliedLegKeys.size());
+        appliedLegKeys.forEachLong(key -> {
+            try {
+                out.writeLong(key);
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        });
+    }
+
+    public static AccountSlot restore(
+            java.io.DataInputStream in, int assetCount, int freezeCapacity, int legCapacity)
+            throws java.io.IOException {
+        long accountId = in.readLong();
+        int snapshotAssetCount = in.readInt();
+        if (snapshotAssetCount != assetCount) {
+            throw new java.io.IOException("snapshot assetCount mismatch: " + snapshotAssetCount);
+        }
+        AccountSlot slot = new AccountSlot(accountId, assetCount, freezeCapacity, legCapacity);
+        for (int asset = 0; asset < assetCount; asset++) {
+            long available = in.readLong();
+            long frozen = in.readLong();
+            slot.balances.restore(asset, available, frozen);
+        }
+        int freezeCount = in.readInt();
+        for (int i = 0; i < freezeCount; i++) {
+            long orderId = in.readLong();
+            long freezeId = in.readLong();
+            int assetId = in.readInt();
+            long frozenAmount = in.readLong();
+            long remainingFrozen = in.readLong();
+            slot.freezeBook.restoreRecord(orderId, freezeId, assetId, frozenAmount, remainingFrozen);
+        }
+        int processedFreezeCount = in.readInt();
+        for (int i = 0; i < processedFreezeCount; i++) {
+            slot.processedFreezeIds.add(in.readLong());
+        }
+        int appliedLegCount = in.readInt();
+        for (int i = 0; i < appliedLegCount; i++) {
+            slot.appliedLegKeys.add(in.readLong());
+        }
+        return slot;
+    }
+
     private void checkAsset(int assetId) {
         if (assetId < 0 || assetId >= assetCount) {
             throw new IllegalArgumentException("invalid assetId: " + assetId);

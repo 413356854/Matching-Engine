@@ -61,4 +61,22 @@ public final class OrderFreezeBook {
     public int activeRecords() {
         return orderToSlot.size();
     }
+
+    public void forEachActive(java.util.function.Consumer<FreezeRecord> consumer) {
+        for (FreezeRecord record : records) {
+            if (record.active) {
+                consumer.accept(record);
+            }
+        }
+    }
+
+    /** Restores a freeze record from a snapshot (no balance checks). */
+    public void restoreRecord(
+            long orderId, long freezeId, int assetId, long frozenAmount, long remainingFrozen) {
+        FreezeRecord record = allocate(orderId, freezeId, assetId, frozenAmount);
+        if (record == null) {
+            throw new IllegalStateException("freeze book capacity exceeded during restore");
+        }
+        record.remainingFrozen = remainingFrozen;
+    }
 }

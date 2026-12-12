@@ -62,6 +62,16 @@ public final class AccountBalances {
         available[assetId] = Math.addExact(available[assetId], amount);
     }
 
+    /** Restores a snapshot balance (recovery path only). */
+    public void restore(int assetId, long availableAmount, long frozenAmount) {
+        checkAsset(assetId);
+        if (availableAmount < 0L || frozenAmount < 0L) {
+            throw new IllegalArgumentException("snapshot balance must be >= 0");
+        }
+        available[assetId] = availableAmount;
+        frozen[assetId] = frozenAmount;
+    }
+
     public long available(int assetId) {
         checkAsset(assetId);
         return available[assetId];
