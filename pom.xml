@@ -241,7 +241,7 @@
                           同时限制 fork JVM 内存：本机 7.9GB + 页面文件 8GB，默认堆下 surefire fork
                           会因提交内存不足而初始化失败（实测 G1 mark stack 分配失败）。
                         -->
-                        <argLine>--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED -Xms32m -Xmx256m -Xss512k -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=64m -XX:ReservedCodeCacheSize=48m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1</argLine>
+                        <argLine>--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util.zip=ALL-UNNAMED -Xms32m -Xmx256m -Xss512k -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=128m -XX:ReservedCodeCacheSize=48m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1</argLine>
                         <useModulePath>false</useModulePath>
                     </configuration>
                 </plugin>
