@@ -1,10 +1,11 @@
 # Matching Flash 交易撮合系统
 
-基于《技术方案文档.md》的 Java 21 交易撮合系统。当前处于 **阶段 0（工程奠基 / M0）**：父 POM + 12 个 Maven 子模块骨架、统一环境、Maven Wrapper、MySQL/Flyway 最小闭环。
+基于《技术方案文档.md》的 Java 21 交易撮合系统。当前进度：**阶段 0（工程奠基 / M0）已完成**，**阶段 1（撮合引擎 / M1）已完成**；下一步阶段 2（账户状态机）。
 
 - 架构与设计依据：[技术方案文档.md](技术方案文档.md)
 - 编码开发计划（版本基线、模块划分、阶段排期、验收标准）：[编码开发计划.md](编码开发计划.md)
 - 阶段 0 验证记录：[docs/phase0-validation.md](docs/phase0-validation.md)
+- 阶段 1 验证记录（撮合引擎/对拍/基线）：[docs/phase1-validation.md](docs/phase1-validation.md)
 
 ## 环境要求
 
@@ -68,6 +69,13 @@ java -Xms64m -Xmx384m -XX:MaxMetaspaceSize=192m -XX:+UseSerialGC -jar exchange-a
 
 > **v1.3 架构**：委托模块 `exchange-order` 在同一进程内完成“订单生成 → 冻结编排 → 撮合 → 结算调度”；原 `exchange-coordinator` / `exchange-matching` 已删除（12 → 11 模块）。下单流程见开发计划 §4.1/§4.4.4。
 
+## 测试与性能基线
+
+- `mvn clean verify`：**42 个测试全部通过**（common 7 / transport 11 / order 24），含 enforcer 门禁。
+- SBE v1：11 条消息 encode→decode round-trip 全部通过。
+- 撮合引擎：10 个随机种子 × 10,000 次操作与参考实现对拍 **0 差异**；本机测试 JVM（C1-only）基线约 **3.1M orders/s、0.00 bytes/order**。
+- 详见 [docs/phase1-validation.md](docs/phase1-validation.md)。
+
 ## MySQL
 
 开发连接（原样固化在 `exchange-admin/src/main/resources/application.yml`）：
@@ -112,4 +120,5 @@ jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=
 - [x] M0-3 Maven Wrapper 3.9.11 + 构建/环境脚本 + `mvn clean verify`
 - [x] M0-4 测试库创建；admin 连接 MySQL + Flyway V1 + `/actuator/health`
 - [x] M0-5 阶段 0 验证记录（`docs/phase0-validation.md`）
-- [ ] 阶段 1：撮合引擎（下一步）
+- [x] 阶段 1：撮合引擎（SBE v1、OrderPool/OrderBook/OrderIndex、MatchingEngine、Disruptor 事件循环、对拍与分配基线）
+- [ ] 阶段 2：账户状态机（下一步）
