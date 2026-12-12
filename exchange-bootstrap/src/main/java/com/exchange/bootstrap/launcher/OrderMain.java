@@ -1,6 +1,7 @@
 package com.exchange.bootstrap.launcher;
 
 import com.exchange.bootstrap.config.ServiceConfig;
+import com.exchange.bootstrap.metrics.MetricsHttpServer;
 import com.exchange.bootstrap.service.AeronAccountClient;
 import com.exchange.bootstrap.service.AeronOrderServer;
 import com.exchange.bootstrap.service.AeronSettings;
@@ -33,13 +34,15 @@ public final class OrderMain {
                         config.getInt("order.engine.order-capacity", 65536),
                         config.getInt("order.engine.level-capacity", 65536))));
         AeronOrderServer server = AeronOrderServer.start(settings, orderService);
+        MetricsHttpServer metrics = MetricsHttpServer.start(config.getInt("metrics.port", 9102));
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            metrics.close();
             server.close();
             accountClient.close();
         }));
-        LOG.log(Level.INFO, "order service listening: dir={0} channel={1} req={2} resp={3}",
+        LOG.log(Level.INFO, "order service listening: dir={0} channel={1} req={2} resp={3} metrics={4}",
                 settings.aeronDir(), settings.channel(),
-                settings.orderRequestStream(), settings.orderReplyStream());
+                settings.orderRequestStream(), settings.orderReplyStream(), metrics.port());
         new CountDownLatch(1).await();
     }
 }

@@ -135,14 +135,14 @@ curl.exe -H "Authorization: Bearer dev-admin-token" "http://localhost:8081/api/a
 
 ## 9. 可观测性
 
-- Prometheus：`ops/prometheus.yml` 抓取 admin/monitor；告警规则 `ops/alerts.yml`。
+- Prometheus：`ops/prometheus.yml` 抓取 admin/monitor actuator，以及核心服务 `/metrics`（gateway 9101 / order 9102 / account 9103）；告警规则 `ops/alerts.yml`。
 - Grafana：`ops/grafana-dashboard.json`（撮合延迟、Shadow lag、WAL fsync、Gateway 请求/拒绝）。
-- 核心指标埋点状态：资产已备，order/account/gateway 的自定义 metrics 接入为阶段 6 残留项。
+- 核心指标：`com.exchange.common.metrics.CoreMetrics` 暴露 gateway/order/account/shadow 计数与 lag；bootstrap 服务在 `metrics.port` 启 HTTP `/metrics`。JVM/JMX Exporter 与延迟直方图为后续增强。
 - JFR：需在目标 JDK 上用 `-XX:StartFlightRecording` 启动核心进程（本机内存受限，未纳入默认脚本）。
 
 ## 10. 已知限制（MVP）
 
 1. 远程 Aeron RPC 三服务拆分已实现并通过共享 driver 的自动化链路测试；多 JVM 独立进程的 kill/重启演练仍待运维环境执行。
-2. Kafka/MySQL 真实联调已在本机验证（Trade/OrderUpdate → admin 消费组 → MySQL，重复消息不重复入库）；核心自定义 metrics 埋点与 Admin 写操作审计仍待增强。
+2. Kafka/MySQL 真实联调已在本机验证（Trade/OrderUpdate → admin 消费组 → MySQL，重复消息不重复入库）；核心 metrics 已暴露 `/metrics`；Admin 写操作审计与 JVM/JMX Exporter 仍待增强。
 3. 下单仅限价单；改单未实现；无手续费/自成交控制。
 4. 本机资源受限，生产性能基线需在 Linux/NVMe 目标硬件上用 JFR + 压测客户端复测。

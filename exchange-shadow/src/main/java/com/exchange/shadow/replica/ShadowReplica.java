@@ -1,5 +1,6 @@
 package com.exchange.shadow.replica;
 
+import com.exchange.common.metrics.CoreMetrics;
 import com.exchange.shadow.reconcile.Reconciler;
 import com.exchange.shadow.replay.ShadowReplayWorker;
 import com.exchange.shadow.status.ShadowStatus;
@@ -42,6 +43,7 @@ public final class ShadowReplica {
         worker.catchUp();
         sourceCommittedSequence = primary.committedSequence();
         lag = worker.lag(sourceCommittedSequence);
+        CoreMetrics.shadowLag(lag);
         if (lag > 0L) {
             status = ShadowStatus.LAGGING;
         } else {
@@ -52,6 +54,7 @@ public final class ShadowReplica {
                 lastReconciledSequence = worker.appliedSequence();
             } else {
                 status = ShadowStatus.MISMATCH;
+                CoreMetrics.shadowMismatch();
                 mismatchCount++;
                 lastMismatchSequence = worker.appliedSequence();
             }

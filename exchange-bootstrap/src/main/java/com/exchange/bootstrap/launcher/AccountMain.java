@@ -3,6 +3,7 @@ package com.exchange.bootstrap.launcher;
 import com.exchange.account.partition.AccountEngine;
 import com.exchange.account.settlement.SymbolAssets;
 import com.exchange.bootstrap.config.ServiceConfig;
+import com.exchange.bootstrap.metrics.MetricsHttpServer;
 import com.exchange.bootstrap.service.AeronAccountServer;
 import com.exchange.bootstrap.service.AeronSettings;
 import java.lang.System.Logger;
@@ -35,10 +36,14 @@ public final class AccountMain {
             engine.deposit(202L, 0, 100L);
         }
         AeronAccountServer server = AeronAccountServer.start(settings, engine);
-        Runtime.getRuntime().addShutdownHook(new Thread(server::close));
-        LOG.log(Level.INFO, "account service listening: dir={0} channel={1} req={2} resp={3}",
+        MetricsHttpServer metrics = MetricsHttpServer.start(config.getInt("metrics.port", 9103));
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            metrics.close();
+            server.close();
+        }));
+        LOG.log(Level.INFO, "account service listening: dir={0} channel={1} req={2} resp={3} metrics={4}",
                 settings.aeronDir(), settings.channel(),
-                settings.accountRequestStream(), settings.accountReplyStream());
+                settings.accountRequestStream(), settings.accountReplyStream(), metrics.port());
         new CountDownLatch(1).await();
     }
 }

@@ -4,6 +4,7 @@ import com.exchange.account.AccountResult;
 import com.exchange.account.idempotency.LongIntMap;
 import com.exchange.account.settlement.LegType;
 import com.exchange.account.settlement.SymbolAssets;
+import com.exchange.common.metrics.CoreMetrics;
 import com.exchange.common.market.Side;
 
 /**
@@ -154,7 +155,11 @@ public final class AccountEngine {
         }
         result = account(sellerAccountId).settleLeg(
                 tradeId, LegType.SELL_QUOTE_CREDIT, sellerOrderId, quoteAsset, notional);
-        return isSuccess(result) ? AccountResult.OK : result;
+        if (isSuccess(result)) {
+            CoreMetrics.accountSettlement();
+            return AccountResult.OK;
+        }
+        return result;
     }
 
     private static boolean isSuccess(byte result) {

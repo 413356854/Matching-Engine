@@ -1,6 +1,7 @@
 package com.exchange.gateway.net;
 
 import com.exchange.common.api.OrderRequest;
+import com.exchange.common.metrics.CoreMetrics;
 import com.exchange.common.api.OrderResult;
 import com.exchange.common.market.RejectReason;
 import com.exchange.gateway.order.GatewayOrderHandler;
@@ -27,6 +28,7 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
     @Override
     protected void channelRead0(ChannelHandlerContext context, ByteBuf frame) {
+        CoreMetrics.gatewayRequest();
         if (frame.readableBytes() < 2) {
             context.close();
             return;
@@ -35,6 +37,7 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
         byte[] payload = new byte[frame.readableBytes()];
         frame.readBytes(payload);
         if (!allowRequest()) {
+            CoreMetrics.gatewayReject();
             writeOrderRejected(context, 0L, 0L, 0, RejectReason.QUEUE_FULL.code());
             return;
         }
@@ -45,6 +48,7 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 default -> context.close();
             }
         } catch (RuntimeException e) {
+            CoreMetrics.gatewayReject();
             writeOrderRejected(context, 0L, 0L, 0, RejectReason.INVALID_ORDER.code());
         }
     }

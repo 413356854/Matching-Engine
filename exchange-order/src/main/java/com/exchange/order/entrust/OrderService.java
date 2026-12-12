@@ -3,6 +3,7 @@ package com.exchange.order.entrust;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.TradeFill;
+import com.exchange.common.metrics.CoreMetrics;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.RejectReason;
 import com.exchange.common.market.Side;
@@ -57,6 +58,7 @@ public final class OrderService implements TradeSink {
         if (existing != null) {
             return existing;
         }
+        CoreMetrics.orderSubmitted();
         if (request.orderId() <= 0L
                 || request.accountId() <= 0L
                 || request.price() <= 0L
@@ -184,6 +186,7 @@ public final class OrderService implements TradeSink {
             long takerOrderId,
             long makerOrderId,
             byte takerSide) {
+        CoreMetrics.matchingTrade();
         OrderRecord taker = orders.get(takerOrderId);
         OrderRecord maker = orders.get(makerOrderId);
         if (taker != null) {

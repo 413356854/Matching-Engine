@@ -2,7 +2,7 @@
 
 > 执行日期：2026-12-13
 > 依据：编码开发计划 §6.7 阶段 5（P5-01 ~ P5-07）
-> 结论：**M5 通过**。Aeron IPC 传输与请求/应答 RPC、Gateway/Order/Account 三服务分离（独立启动器与共享 media driver）、Netty TCP+SBE、委托服务编排、端到端下单→冻结→撮合→成交→结算→回报链路均已完成；全量构建 **111 个测试通过**。
+> 结论：**M5 通过**。Aeron IPC 传输与请求/应答 RPC、Gateway/Order/Account 三服务分离（独立启动器与共享 media driver）、Netty TCP+SBE、委托服务编排、端到端下单→冻结→撮合→成交→结算→回报链路均已完成；全量构建 **116 个测试通过**。
 
 ## 1. 交付范围
 
@@ -57,7 +57,7 @@ mvn -B -ntp clean verify
 ```
 
 - **BUILD SUCCESS**，12 个 reactor，约 **72 s**
-- **111 个测试全部通过**：common 9 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 7 / bootstrap 2
+- **116 个测试全部通过**：common 10 / transport 12 / wal 19 / order 31 / account 18 / shadow 6 / gateway 4 / marketdata 3 / admin 10 / bootstrap 3
 - enforcer 工具链 + 核心模块禁 Spring 规则通过。
 
 ### 3.2 阶段 5 关键测试

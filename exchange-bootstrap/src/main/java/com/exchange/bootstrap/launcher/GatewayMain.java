@@ -1,6 +1,7 @@
 package com.exchange.bootstrap.launcher;
 
 import com.exchange.bootstrap.config.ServiceConfig;
+import com.exchange.bootstrap.metrics.MetricsHttpServer;
 import com.exchange.bootstrap.service.AeronOrderHandler;
 import com.exchange.bootstrap.service.AeronSettings;
 import com.exchange.gateway.net.GatewayServer;
@@ -30,12 +31,14 @@ public final class GatewayMain {
                 handler,
                 config.getInt("gateway.max-requests-per-second", 1000));
         int port = server.start();
+        MetricsHttpServer metrics = MetricsHttpServer.start(config.getInt("metrics.port", 9101));
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            metrics.close();
             server.close();
             handler.close();
         }));
-        LOG.log(Level.INFO, "gateway listening on port {0}, order RPC dir={1} channel={2}",
-                port, settings.aeronDir(), settings.channel());
+        LOG.log(Level.INFO, "gateway listening on port {0}, metrics on {1}, order RPC dir={2} channel={3}",
+                port, metrics.port(), settings.aeronDir(), settings.channel());
         new CountDownLatch(1).await();
     }
 }

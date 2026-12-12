@@ -13,4 +13,15 @@ scrape_configs:
   - job_name: exchange-monitor
     metrics_path: /actuator/prometheus
     static_configs:
-      - targets: ["host.docker.internal:8082"]
+      - targets: ["host.docker.internal:8082"]  - job_name: exchange-core-gateway
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+  - job_name: exchange-core-order
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9102"]
+  - job_name: exchange-core-account
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:9103"]
