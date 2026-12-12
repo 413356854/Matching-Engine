@@ -1,0 +1,33 @@
+groups:
+  - name: matching-flash
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} 实例不可用"
+
+      - alert: ShadowMismatch
+        expr: increase(shadow_mismatch_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shadow 对账不一致"
+
+      - alert: ShadowLagHigh
+        expr: shadow_lag_events > 10000
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Shadow 落后超过 10000 条事件"
+
+      - alert: WalFsyncSlow
+        expr: histogram_quantile(0.99, rate(wal_fsync_seconds_bucket[5m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "WAL fsync P99 超过 50ms"

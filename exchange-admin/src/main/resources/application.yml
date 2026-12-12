@@ -2,6 +2,14 @@ spring:
   application:
     name: exchange-admin
 
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: mftp.admin.audit.v1
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
+
   datasource:
     # 开发环境连接串（用户给定，原样保留）；注意 YAML 中 & 需要引号
     url: "jdbc:mysql://localhost:3306/db_matching_flash?useUnicode=true&characterEncoding=utf8&connectionTimeZone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false"
@@ -45,11 +53,18 @@ management:
 
 # Kafka（下游成交/审计消费；主题命名 `mftp.<module>.<name>`，见 §4.8）
 exchange:
+  admin:
+    security-enabled: true
+    token: dev-admin-token
   kafka:
     enabled: true
     bootstrap-servers: localhost:9092
     topic-prefix: mftp.
     consumer-group: mftp.admin.audit.v1
+    topics:
+      trade-fills: mftp.trade.fills
+      order-events: mftp.order.events
+      audit-operations: mftp.audit.operations
 
 logging:
   level:
