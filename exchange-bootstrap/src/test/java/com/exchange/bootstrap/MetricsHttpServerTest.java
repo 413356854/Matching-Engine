@@ -8,6 +8,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.lang.management.ManagementFactory;
 import org.junit.jupiter.api.Test;
 
 class MetricsHttpServerTest {
@@ -28,6 +29,9 @@ class MetricsHttpServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(health.statusCode()).isEqualTo(200);
             assertThat(health.body()).contains("UP");
+            Object value = ManagementFactory.getPlatformMBeanServer().getAttribute(
+                    new javax.management.ObjectName("com.exchange.metrics:type=CoreMetrics"), "GatewayRequests");
+            assertThat(((Number) value).longValue()).isEqualTo(1L);
         }
     }
 }

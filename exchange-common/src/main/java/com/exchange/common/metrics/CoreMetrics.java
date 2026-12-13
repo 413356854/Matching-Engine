@@ -71,6 +71,34 @@ public final class CoreMetrics {
         builder.append(name).append(' ').append(value).append('\n');
     }
 
+    public static long gatewayRequests() {
+        return GATEWAY_REQUESTS.get();
+    }
+
+    public static long gatewayRejects() {
+        return GATEWAY_REJECTS.get();
+    }
+
+    public static long ordersSubmitted() {
+        return ORDERS_SUBMITTED.get();
+    }
+
+    public static long matchingTrades() {
+        return MATCHING_TRADES.get();
+    }
+
+    public static long accountSettlements() {
+        return ACCOUNT_SETTLEMENTS.get();
+    }
+
+    public static long shadowLagEvents() {
+        return SHADOW_LAG.get();
+    }
+
+    public static long shadowMismatches() {
+        return SHADOW_MISMATCHES.get();
+    }
+
     /** Test helper only. */
     public static void resetForTests() {
         GATEWAY_REQUESTS.set(0L);

@@ -1,0 +1,5 @@
+# Prometheus JMX Exporter 配置样例：将 CoreMetrics MBean 转为 exchange_core_* 指标。
+rules:
+  - pattern: "com.exchange.metrics<type=CoreMetrics><>(\\w+)"
+    name: "exchange_core_$1"
+    type: GAUGE

@@ -11,10 +11,10 @@
 | P6-01 MySQL 适配 | V1 迁移（9 张外围表）核对；连接池/字符集/时区配置沿用阶段 0；admin health 曾在 M0 验证 | ✅ |
 | P6-02 Admin REST + JDBC | `/api/admin/users`、`api-keys`、`symbols`、`orders`、`trades`、`audit-logs`、`shadow/status`；JdbcClient 实现、分页、校验、统一错误响应 | ✅ |
 | P6-03 Kafka 下游发布 | `MarketDataPublisher`：`acks=all`、`enable.idempotence=true`、有界重试；主题常量与 `KafkaTopics` 白名单校验；`mftp.trade.fills` / `mftp.order.events` / `mftp.marketdata.depth` / `mftp.audit.operations`；本地 Kafka 实测生产成功 | ✅（本地 broker 实测） |
-| P6-04 Admin 消费落库 | `KafkaAuditConsumer` + `@EnableKafka`：消费三主题，SBE 解码，MySQL `ORDER/TRADE` 主键/唯一键幂等写入；本地 Kafka→MySQL 实测（重复消息不重复入库） | ✅（真实联调通过） |
-| P6-05 Monitor/可观测 | Actuator + Prometheus registry；**`CoreMetrics` + bootstrap `/metrics`（Gateway 9101 / Order 9102 / Account 9103）**；Prometheus 新增 core jobs；Grafana/告警资产生成 | ✅（核心指标端点已接入） |
-| P6-06 部署脚本 | `kafka-init-topics.ps1`（幂等建主题，ValidateOnly 通过）、`start-kafka.ps1`/`stop-kafka.ps1`、`start-dev.ps1`、`start-admin.ps1`、`start-monitor.ps1` | ✅ |
-| P6-07 安全基础 | 用户密码 BCrypt、API Key 仅存 SHA-256、Bearer Token 过滤器（默认 `dev-admin-token`）、审计查询接口；安全用例测试 | ✅（操作审计写入待补） |
+| P6-04 Admin 消费落库 | `KafkaAuditConsumer` + `@EnableKafka`：按主题独立消费组消费三主题，SBE 解码，MySQL `ORDER/TRADE` 主键/唯一键幂等写入；消费组变更后本地复测（trades=3、orders=2，重复消息不重复入库） | ✅（真实联调通过） |
+| P6-05 Monitor/可观测 | Actuator + Prometheus；**`CoreMetrics` + `/metrics`（9101-9103）+ JMX MBean（`com.exchange.metrics:type=CoreMetrics`）**；`ops/jmx-exporter.yml`；Prometheus 新增 core jobs；Grafana/告警资产 | ✅（端点 + JMX 已接入） |
+| P6-06 部署脚本 | `kafka-init-topics.ps1`（Java 直调、ValidateOnly 通过）、`start-kafka.ps1`/`stop-kafka.ps1`、`start-dev.ps1`、`start-admin.ps1`、`start-monitor.ps1`、`start-service.ps1`/`start-cluster.ps1`/`stop-cluster.ps1`；**4 JVM（driver/account/order/gateway）独立启动冒烟通过** | ✅ |
+| P6-07 安全基础 | 用户密码 BCrypt、API Key 仅存 SHA-256、Bearer Token 过滤器（默认 `dev-admin-token`）+ 过滤器测试；Admin 写操作（用户/交易对/API Key）自动写 `audit_log`，REST 实测 3 条 | ✅ |
 | P6-08 运维文档 | [docs/runbook.md](runbook.md)：启动顺序、端口、健康检查、Kafka 主题、故障处理、备份/恢复、指标说明 | ✅ |
 
 ## 2. 关键实现
@@ -66,14 +66,23 @@ mvn -B -ntp clean verify
 | `MetricsHttpServerTest`（1） | `/metrics` 返回 200 且包含 `gateway_requests_total`；`/health` UP |
 | `AdminTokenFilterTest`（3） | 缺失/错误 Bearer 返回 401；正确 token 放行；actuator 放行；security 关闭时放行 |
 
+### 3.3 进程级冒烟与 kill/重启演练（手工）
+
+- 4 个独立 JVM：Aeron driver、Account、Order、Gateway；端口 Gateway 9090、metrics 9101/9102/9103。
+- `GatewaySmokeClientMain` 下单：卖方 101×10 挂单、买方 101×10 吃单，返回 `SMOKE_OK tradeId=... price=101 qty=10 status=FILLED`。
+- 依次 `Stop-Process -Force` 杀 Order → 重启 → 新订单成交；杀 Gateway → 重启 → 新订单成交；杀 Account → 重启 → 新订单成交。
+- `/metrics` 实测：Gateway 200，Order `order_submitted_total=6`/`matching_trades_total=3`，Account `account_settlements_total=1`；JMX MBean `GatewayRequests` 测试可读。
+- **限制**：Account 重启为内存状态重置（演示种子），OrderService 尚未接入 Order WAL；因此“进程可重启并继续服务”已验证，但“重启后状态恢复”仍需在服务生命周期接入阶段 3 WAL 适配器。
+
+- 测试后已清理 MySQL 冒烟审计数据、Kafka KRaft 测试存储与 Aeron 临时目录。
+
 ## 4. 已知限制 / 残留项
 
-1. 核心指标已提供 `/metrics` 端点（gateway/order/account/shadow 计数与 lag），但尚未接入 JVM/JMX Exporter 与延迟直方图；面板可抓取基础指标。
-2. 阶段 5 已完成 Aeron RPC 三服务拆分；进程级 kill/多 JVM 冒烟演练仍待执行。
-3. 操作审计写入（audit_log）仅提供查询与 Kafka 消费，Admin 写操作尚未记录操作者/动作。
-4. JMX Exporter 启动与多进程 kill -9 演练未执行（受本机内存限制）。
+1. 核心指标已提供 `/metrics` 端点与 JMX MBean（`com.exchange.metrics:type=CoreMetrics`）；JVM/JMX Exporter agent 部署与撮合延迟直方图仍为后续增强。
+2. 进程级 4 JVM 冒烟与 kill/重启演练已完成；Account/Order 服务尚未接入 WAL 状态恢复（重启为内存重置），需在服务生命周期接入阶段 3 WAL 适配器。
+3. 改单未实现；无手续费/自成交控制。
 
 
 ## 5. 收尾状态
 
-阶段 0~6 的**核心代码、单元/集成测试、全量构建、验证记录与提交**已全部落地；Kafka/MySQL 真实联调已在本机通过。剩余指标埋点、操作审计写入、进程级演练属于运维增强项，不影响 MVP 功能验收；最终仍不宣称生产就绪。
+阶段 0~6 的**核心代码、单元/集成测试、全量构建、验证记录与提交**已全部落地；Kafka/MySQL 真实联调、Admin 写审计、4 JVM 进程级冒烟与 kill/重启演练、核心 `/metrics` + JMX MBean 均已完成。剩余 JMX Exporter agent 部署、延迟直方图与服务 WAL 生命周期接入属于生产化增强项；最终仍不宣称生产就绪。

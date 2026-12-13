@@ -46,7 +46,8 @@ mvn -B -ntp clean verify
    # 停止：.\scripts\stop-cluster.ps1
    ```
    driver 使用 `data/aeron` 共享目录；Gateway 9090 → Order（Aeron 1001/1007）→ Account（Aeron 1002/1003）。
-7. **Prometheus/Grafana**（可选）：用 `ops/prometheus.yml` 启动 Prometheus，导入 `ops/grafana-dashboard.json`。
+7. **Prometheus/Grafana**（可选）：用 `ops/prometheus.yml` 启动 Prometheus，导入 `ops/grafana-dashboard.json`；核心服务 `/metrics` 端口 9101（Gateway）/9102（Order）/9103（Account）。
+8. **进程级冒烟/kill 演练**：4 JVM 启动后执行 `GatewaySmokeClientMain 127.0.0.1 9090 [baseOrderId]`；可分别 kill/重启 Order/Gateway/Account 后再次执行，验证进程可继续服务。注意：当前 Account/Order 未接入 WAL 生命周期，重启为内存重置。
 
 ## 4. 健康检查
 
@@ -137,7 +138,7 @@ curl.exe -H "Authorization: Bearer dev-admin-token" "http://localhost:8081/api/a
 
 - Prometheus：`ops/prometheus.yml` 抓取 admin/monitor actuator，以及核心服务 `/metrics`（gateway 9101 / order 9102 / account 9103）；告警规则 `ops/alerts.yml`。
 - Grafana：`ops/grafana-dashboard.json`（撮合延迟、Shadow lag、WAL fsync、Gateway 请求/拒绝）。
-- 核心指标：`com.exchange.common.metrics.CoreMetrics` 暴露 gateway/order/account/shadow 计数与 lag；bootstrap 服务在 `metrics.port` 启 HTTP `/metrics`。JVM/JMX Exporter 与延迟直方图为后续增强。
+- 核心指标：`com.exchange.common.metrics.CoreMetrics` 暴露 gateway/order/account/shadow 计数与 lag；bootstrap 服务在 `metrics.port` 启 HTTP `/metrics`，并注册 JMX MBean `com.exchange.metrics:type=CoreMetrics`；`ops/jmx-exporter.yml` 为 Prometheus JMX Exporter 样例配置。JVM agent 与延迟直方图为后续增强。
 - JFR：需在目标 JDK 上用 `-XX:StartFlightRecording` 启动核心进程（本机内存受限，未纳入默认脚本）。
 
 ## 10. 已知限制（MVP）

@@ -58,7 +58,9 @@ public class JdbcAdminStores
         } catch (DataIntegrityViolationException e) {
             throw new IllegalArgumentException("username already exists: " + username);
         }
-        return findUser(username).orElseThrow();
+        AdminDtos.UserView user = findUser(username).orElseThrow();
+        appendAudit("user.create", username);
+        return user;
     }
 
     @Override
@@ -72,13 +74,15 @@ public class JdbcAdminStores
                 .param("label", label)
                 .param("permissions", permissions)
                 .update();
-        return jdbc.sql("SELECT id, user_id, key_prefix, label, permissions, status FROM api_key "
-                        + "WHERE key_prefix = :keyPrefix")
+        AdminDtos.ApiKeyView view = jdbc.sql("SELECT id, user_id, key_prefix, label, permissions, status "
+                        + "FROM api_key WHERE key_prefix = :keyPrefix")
                 .param("keyPrefix", keyPrefix)
                 .query((rs, rowNum) -> new AdminDtos.ApiKeyView(
                         rs.getLong("id"), rs.getLong("user_id"), rs.getString("key_prefix"),
                         rs.getString("label"), rs.getString("permissions"), rs.getInt("status")))
                 .single();
+        appendAudit("api-key.create", keyPrefix);
+        return view;
     }
 
     @Override
@@ -125,7 +129,9 @@ public class JdbcAdminStores
         } catch (DataIntegrityViolationException e) {
             throw new IllegalArgumentException("symbol already exists: " + symbol);
         }
-        return findBySymbol(symbol).orElseThrow();
+        AdminDtos.SymbolView symbolView = findBySymbol(symbol).orElseThrow();
+        appendAudit("symbol.create", symbol);
+        return symbolView;
     }
 
     @Override
@@ -211,5 +217,12 @@ public class JdbcAdminStores
     @Override
     public long auditLogCount() {
         return jdbc.sql("SELECT COUNT(*) FROM audit_log").query(Long.class).single();
+    }
+
+    private void appendAudit(String action, String target) {
+        jdbc.sql("INSERT INTO audit_log(actor, action, target) VALUES ('admin-api', :action, :target)")
+                .param("action", action)
+                .param("target", target)
+                .update();
     }
 }
