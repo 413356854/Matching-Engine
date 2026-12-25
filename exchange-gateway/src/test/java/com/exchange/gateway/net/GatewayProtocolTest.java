@@ -3,15 +3,21 @@ package com.exchange.gateway.net;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.exchange.common.api.OrderQueryRequest;
+import com.exchange.common.api.OrderQueryResult;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
+import com.exchange.common.api.OrderSummary;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.RejectReason;
 import com.exchange.common.market.Side;
 import com.exchange.gateway.order.GatewayOrderHandler;
 import com.exchange.transport.sbe.MessageHeaderDecoder;
+import com.exchange.transport.sbe.NewOrderDecoder;
 import com.exchange.transport.sbe.OrderAcceptedDecoder;
-import com.exchange.transport.sbe.OrderUpdateDecoder;
+import com.exchange.transport.sbe.OrderType;
+import com.exchange.transport.sbe.OrderListQueryDecoder;
+import com.exchange.transport.sbe.OrderListResponseDecoder;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -19,6 +25,11 @@ import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import io.netty.handler.codec.TooLongFrameException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.agrona.concurrent.UnsafeBuffer;
 import org.junit.jupiter.api.Test;
 
@@ -27,22 +38,39 @@ class GatewayProtocolTest {
     private static final class StubHandler implements GatewayOrderHandler {
         int submits;
         int cancels;
+        int queries;
+        OrderQueryRequest lastQuery;
+        private final java.util.concurrent.atomic.AtomicLong orderIdSequence =
+                new java.util.concurrent.atomic.AtomicLong();
+        private final List<OrderRequest> requests = new ArrayList<>();
 
         @Override
         public OrderResult submit(OrderRequest request) {
             submits++;
+            requests.add(request);
+            long orderId = orderIdSequence.incrementAndGet();
             return new OrderResult(
-                    true, RejectReason.NONE.code(), request.orderId(), request.accountId(),
+                    true, RejectReason.NONE.code(), orderId, request.userId(),
                     request.symbolId(), request.side(), request.price(), request.quantity(),
                     0L, request.quantity(), OrderStatus.NEW.code(), List.of());
         }
 
         @Override
-        public OrderResult cancel(long orderId, long accountId, int symbolId) {
+        public OrderResult cancel(long orderId, long userId, int symbolId) {
             cancels++;
             return new OrderResult(
-                    true, RejectReason.NONE.code(), orderId, accountId, symbolId, (byte) 0,
+                    true, RejectReason.NONE.code(), orderId, userId, symbolId, (byte) 0,
                     0L, 0L, 0L, 0L, OrderStatus.CANCELED.code(), List.of());
+        }
+
+        @Override
+        public OrderQueryResult query(OrderQueryRequest request) {
+            queries++;
+            lastQuery = request;
+            OrderSummary order = new OrderSummary(
+                    7L, request.userId(), 1, Side.BUY.code(),
+                    100L, 5L, 2L, 3L, OrderStatus.PARTIALLY_FILLED.code(), 1_000L);
+            return new OrderQueryResult(List.of(order), 1);
         }
     }
 
@@ -63,7 +91,7 @@ class GatewayProtocolTest {
     }
 
     @Test
-    void decodesStickyFramesAndWritesAcceptedAndUpdate() {
+    void decodesStickyFramesAndWritesAccepted() {
         StubHandler handler = new StubHandler();
         EmbeddedChannel channel = channel(handler, 100);
         ByteBuf first = newOrderFrame(1L);
@@ -78,8 +106,40 @@ class GatewayProtocolTest {
             responseTypes.add(parseFrame(outbound));
         }
         assertThat(responseTypes).containsExactly(
-                GatewayFrames.TYPE_ORDER_ACCEPTED, GatewayFrames.TYPE_ORDER_UPDATE,
-                GatewayFrames.TYPE_ORDER_ACCEPTED, GatewayFrames.TYPE_ORDER_UPDATE);
+                GatewayFrames.TYPE_ORDER_ACCEPTED, GatewayFrames.TYPE_ORDER_ACCEPTED);
+        // 请求端传入的 orderId 不生效，进入 GatewayOrderHandler 时被清零，由系统分配。
+        assertThat(handler.requests).hasSize(2);
+        assertThat(handler.requests).allMatch(request -> request.orderId() == 0L);
+        channel.finish();
+    }
+
+    @Test
+    void decodesMarketOrderTypeAndBudgetAmount() {
+        StubHandler handler = new StubHandler();
+        EmbeddedChannel channel = channel(handler, 100);
+        OrderRequest market = new OrderRequest(
+                0L, 10L, 1, Side.BUY.code(), (byte) 1, 0L, 5L, "m-1", 1L, 5_250_000L);
+        channel.writeInbound(Unpooled.wrappedBuffer(GatewayFrames.frame(
+                GatewayFrames.TYPE_NEW_ORDER, GatewayFrames.encodeNewOrder(market))));
+        assertThat(handler.requests).singleElement().satisfies(request -> {
+            assertThat(request.orderType()).isEqualTo((byte) 1);
+            assertThat(request.price()).isZero();
+            assertThat(request.quantity()).isEqualTo(5L);
+            assertThat(request.amount()).isEqualTo(5_250_000L);
+        });
+        ByteBuf outbound = channel.readOutbound();
+        assertThat(outbound).isNotNull();
+        int length = outbound.readInt();
+        short type = outbound.readShort();
+        assertThat(type).isEqualTo(GatewayFrames.TYPE_ORDER_ACCEPTED);
+        byte[] responsePayload = new byte[length - 2];
+        outbound.readBytes(responsePayload);
+        UnsafeBuffer responseBuffer = new UnsafeBuffer(responsePayload);
+        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(responseBuffer, 0);
+        OrderAcceptedDecoder accepted = new OrderAcceptedDecoder().wrap(
+                responseBuffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                header.blockLength(), header.version());
+        assertThat(accepted.orderType()).isEqualTo(OrderType.MARKET);
         channel.finish();
     }
 
@@ -123,6 +183,139 @@ class GatewayProtocolTest {
         channel.finish();
     }
 
+    @Test
+    void encodeNewOrderIsThreadSafe() throws Exception {
+        int threads = 8;
+        int iterations = 2_000;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        for (int thread = 0; thread < threads; thread++) {
+            final int threadIndex = thread;
+            futures.add(pool.submit(() -> {
+                start.await();
+                for (int i = 0; i < iterations; i++) {
+                    long orderId = threadIndex * 1_000_000L + i + 1L;
+                    OrderRequest request = new OrderRequest(
+                            orderId, orderId % 100_000L + 1L, 1, Side.SELL.code(), (byte) 0,
+                            100L + threadIndex, 1L + i, "concurrent-" + orderId, 123L);
+                    // encodeNewOrder 直接返回 SBE payload（不含 length/type 帧头）
+                    byte[] payload = GatewayFrames.encodeNewOrder(request);
+                    UnsafeBuffer buffer = new UnsafeBuffer(payload);
+                    MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+                    NewOrderDecoder decoder = new NewOrderDecoder().wrap(
+                            buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                            header.blockLength(), header.version());
+                    assertThat(decoder.orderId()).isEqualTo(orderId);
+                    assertThat(decoder.userId()).isEqualTo(request.userId());
+                    assertThat(decoder.symbolId()).isEqualTo(1);
+                    assertThat(decoder.price()).isEqualTo(request.price());
+                    assertThat(decoder.quantity()).isEqualTo(request.quantity());
+                    assertThat(decoder.clientOrderId()).isEqualTo(request.clientOrderId());
+                }
+                return null;
+            }));
+        }
+        start.countDown();
+        for (Future<?> future : futures) {
+            future.get(30, TimeUnit.SECONDS);
+        }
+        pool.shutdownNow();
+    }
+
+    @Test
+    void handlesOrderListQueryAndWritesResponse() {
+        StubHandler handler = new StubHandler();
+        EmbeddedChannel channel = channel(handler, 100);
+        channel.writeInbound(Unpooled.wrappedBuffer(GatewayFrames.frame(
+                GatewayFrames.TYPE_ORDER_LIST_QUERY,
+                GatewayFrames.encodeOrderListQuery(10L, 1, 0, 0, 20, 123L))));
+
+        assertThat(handler.queries).isEqualTo(1);
+        assertThat(handler.lastQuery)
+                .isEqualTo(new OrderQueryRequest(10L, 1, 0, 0, 20));
+
+        ByteBuf frame = channel.readOutbound();
+        assertThat(frame).isNotNull();
+        int length = frame.readInt();
+        short type = frame.readShort();
+        assertThat(type).isEqualTo(GatewayFrames.TYPE_ORDER_LIST_RESPONSE);
+        byte[] payload = new byte[length - 2];
+        frame.readBytes(payload);
+        UnsafeBuffer buffer = new UnsafeBuffer(payload);
+        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+        assertThat(header.templateId()).isEqualTo(OrderListResponseDecoder.TEMPLATE_ID);
+        OrderListResponseDecoder decoder = new OrderListResponseDecoder().wrap(
+                buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                header.blockLength(), header.version());
+        assertThat(decoder.userId()).isEqualTo(10L);
+        assertThat(decoder.symbolId()).isEqualTo(1L);
+        assertThat(decoder.total()).isEqualTo(1L);
+        assertThat(decoder.reason())
+                .isEqualTo(com.exchange.transport.sbe.RejectReason.NONE);
+        OrderListResponseDecoder.OrdersDecoder orders = decoder.orders();
+        assertThat(orders.count()).isEqualTo(1);
+        assertThat(orders.hasNext()).isTrue();
+        orders.next();
+        assertThat(orders.orderId()).isEqualTo(7L);
+        assertThat(orders.userId()).isEqualTo(10L);
+        assertThat(orders.status())
+                .isEqualTo(com.exchange.transport.sbe.OrderStatus.PARTIALLY_FILLED);
+        assertThat(orders.filledQuantity()).isEqualTo(2L);
+        assertThat(orders.remainingQuantity()).isEqualTo(3L);
+        channel.finish();
+    }
+
+    @Test
+    void rejectsOrderListQueryWithInvalidLimit() {
+        StubHandler handler = new StubHandler();
+        EmbeddedChannel channel = channel(handler, 100);
+        channel.writeInbound(Unpooled.wrappedBuffer(GatewayFrames.frame(
+                GatewayFrames.TYPE_ORDER_LIST_QUERY,
+                GatewayFrames.encodeOrderListQuery(10L, 1, 0, 0, 500, 123L))));
+
+        assertThat(handler.queries).isZero();
+        ByteBuf frame = channel.readOutbound();
+        int length = frame.readInt();
+        assertThat(frame.readShort()).isEqualTo(GatewayFrames.TYPE_ORDER_LIST_RESPONSE);
+        byte[] payload = new byte[length - 2];
+        frame.readBytes(payload);
+        UnsafeBuffer buffer = new UnsafeBuffer(payload);
+        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+        OrderListResponseDecoder decoder = new OrderListResponseDecoder().wrap(
+                buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                header.blockLength(), header.version());
+        assertThat(decoder.reason())
+                .isEqualTo(com.exchange.transport.sbe.RejectReason.INVALID_ORDER);
+        assertThat(decoder.orders().count()).isZero();
+        channel.finish();
+    }
+
+    @Test
+    void rejectsOrderListQueryWithoutUserId() {
+        StubHandler handler = new StubHandler();
+        EmbeddedChannel channel = channel(handler, 100);
+        channel.writeInbound(Unpooled.wrappedBuffer(GatewayFrames.frame(
+                GatewayFrames.TYPE_ORDER_LIST_QUERY,
+                GatewayFrames.encodeOrderListQuery(0L, 1, 0, 0, 20, 123L))));
+
+        assertThat(handler.queries).isZero();
+        ByteBuf frame = channel.readOutbound();
+        int length = frame.readInt();
+        assertThat(frame.readShort()).isEqualTo(GatewayFrames.TYPE_ORDER_LIST_RESPONSE);
+        byte[] payload = new byte[length - 2];
+        frame.readBytes(payload);
+        UnsafeBuffer buffer = new UnsafeBuffer(payload);
+        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+        OrderListResponseDecoder decoder = new OrderListResponseDecoder().wrap(
+                buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                header.blockLength(), header.version());
+        assertThat(decoder.reason())
+                .isEqualTo(com.exchange.transport.sbe.RejectReason.INVALID_ORDER);
+        assertThat(decoder.orders().count()).isZero();
+        channel.finish();
+    }
+
     private static short parseFrame(ByteBuf frame) {
         int length = frame.readInt();
         short type = frame.readShort();
@@ -134,10 +327,6 @@ class GatewayProtocolTest {
             OrderAcceptedDecoder decoder = new OrderAcceptedDecoder().wrap(
                     buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
             assertThat(decoder.orderId()).isPositive();
-        } else if (type == GatewayFrames.TYPE_ORDER_UPDATE) {
-            OrderUpdateDecoder decoder = new OrderUpdateDecoder().wrap(
-                    buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
-            assertThat(decoder.remainingQuantity()).isGreaterThanOrEqualTo(0L);
         }
         return type;
     }

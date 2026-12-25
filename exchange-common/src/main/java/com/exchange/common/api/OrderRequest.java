@@ -1,14 +1,35 @@
 package com.exchange.common.api;
 
-/** Cross-module limit-order request (gateway -> order service). */
+/**
+ * Cross-module order request (gateway -> order service).
+ *
+ * <p>{@code amount} 是市价买入的计价币预算（最小单位）；限价单、卖单必须为 0。
+ * 保留 9 参数构造器兼容旧调用方（amount=0）。</p>
+ */
 public record OrderRequest(
         long orderId,
-        long accountId,
+        long userId,
         int symbolId,
         byte side,
         byte orderType,
         long price,
         long quantity,
         String clientOrderId,
-        long timestamp) {
+        long timestamp,
+        long amount) {
+
+    /** 兼容旧调用方：无市价买入预算，amount = 0。 */
+    public OrderRequest(
+            long orderId,
+            long userId,
+            int symbolId,
+            byte side,
+            byte orderType,
+            long price,
+            long quantity,
+            String clientOrderId,
+            long timestamp) {
+        this(orderId, userId, symbolId, side, orderType, price, quantity,
+                clientOrderId, timestamp, 0L);
+    }
 }

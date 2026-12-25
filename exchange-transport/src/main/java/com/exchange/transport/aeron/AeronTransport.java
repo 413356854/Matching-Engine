@@ -7,8 +7,9 @@ import io.aeron.logbuffer.FragmentHandler;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 import org.agrona.DirectBuffer;
-import org.agrona.concurrent.SleepingIdleStrategy;
+import org.agrona.concurrent.IdleStrategy;
 import org.agrona.concurrent.UnsafeBuffer;
 
 /**
@@ -54,7 +55,7 @@ public final class AeronTransport implements AutoCloseable {
     }
 
     private void pollLoop(MessageHandler handler) {
-        SleepingIdleStrategy idle = new SleepingIdleStrategy(100);
+        IdleStrategy idle = AeronIdleStrategies.create();
         FragmentHandler fragmentHandler = (buffer, offset, length, header) -> {
             byte[] copy = new byte[length];
             buffer.getBytes(offset, copy);
@@ -89,7 +90,7 @@ public final class AeronTransport implements AutoCloseable {
             if (System.nanoTime() > deadline) {
                 return false;
             }
-            Thread.onSpinWait();
+            LockSupport.parkNanos(200L);
         }
         return true;
     }

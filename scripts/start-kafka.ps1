@@ -1,4 +1,4 @@
-﻿# 启动本地 Kafka 4.x（KRaft，单节点），低堆参数；直接调用 Java 避免批处理命令行过长。
+# 启动本地 Kafka 4.x（KRaft，单节点），低堆参数；直接调用 Java 避免批处理命令行过长。
 param(
     [string]$KafkaHome = $env:KAFKA_HOME,
     [string]$JavaExecutable = "",
@@ -26,10 +26,10 @@ if (-not (Test-Path (Join-Path $dataDir 'meta.properties'))) {
     if (-not $FormatIfNeeded) {
         throw "Kafka 存储未格式化：$dataDir；请使用 -FormatIfNeeded 首次初始化，或检查 config\server.properties 的 log.dirs。"
     }
-    $raw = & $JavaExecutable -Xms32m -Xmx128m -cp $classpath kafka.tools.StorageTool random-uuid 2>&1
+    $raw = & $JavaExecutable -Xms32m -Xmx128m -XX:+UseG1GC -cp $classpath kafka.tools.StorageTool random-uuid 2>&1
     $clusterId = (($raw | Out-String).Trim() -split "`r?`n" | Where-Object { $_ -match '^[A-Za-z0-9_-]{16,}$' } | Select-Object -Last 1)
     if (-not $clusterId) { throw "生成 clusterId 失败：$raw" }
-    & $JavaExecutable -Xms32m -Xmx128m -cp $classpath kafka.tools.StorageTool format `
+    & $JavaExecutable -Xms32m -Xmx128m -XX:+UseG1GC -cp $classpath kafka.tools.StorageTool format `
         -t $clusterId -c $config --standalone
     if ($LASTEXITCODE -ne 0) { throw "Kafka 存储格式化失败" }
 }
@@ -37,7 +37,7 @@ if (-not (Test-Path (Join-Path $dataDir 'meta.properties'))) {
 $outLog = Join-Path $logs 'server.out.log'
 $errLog = Join-Path $logs 'server.err.log'
 $javaArgs = @(
-    '-Xms96m', '-Xmx256m', '-XX:+UseSerialGC',
+    '-Xms96m', '-Xmx256m', '-XX:+UseG1GC',
     ('-Dkafka.logs.dir="' + $logs + '"'),
     '-cp', ('"' + $classpath + '"'),
     'kafka.Kafka', ('"' + $config + '"')

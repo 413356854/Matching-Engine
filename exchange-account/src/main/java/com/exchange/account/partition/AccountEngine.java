@@ -1,169 +1,185 @@
 package com.exchange.account.partition;
 
 import com.exchange.account.AccountResult;
-import com.exchange.account.idempotency.LongIntMap;
-import com.exchange.account.settlement.LegType;
-import com.exchange.account.settlement.SymbolAssets;
+import com.exchange.account.FundsFlowSink;
+import com.exchange.common.history.FundsOp;
 import com.exchange.common.metrics.CoreMetrics;
-import com.exchange.common.market.Side;
+import com.exchange.wal.WalCorruptionException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Account engine: owns per-account {@link AccountSlot} state and routes account operations.
+ * Account engine: owns per-account {@link AccountSlot} state and routes balance operations.
  *
- * <p>Threading contract (phase 2): all operations for one account must be serialized by the
- * caller (one worker thread per account-slot group). Cross-account {@link #settleTrade}
- * applies legs to both accounts; in phase 5 the order module will dispatch the leg events
- * to the owning account workers, keeping this single-writer rule.</p>
+ * <p>The engine only knows users, currency accounts and balances. It does not know symbols, order sides,
+ * order lifecycle state, trade legs or any per-order freeze record. Callers (the order module)
+ * compute the currency account and amount to freeze/release/settle and pass them in explicitly.</p>
+ *
+ * <p>Threading contract: all operations for one account must be serialized by the caller (one
+ * worker thread per account-slot group). Cross-account settlement is performed by the caller as
+ * two independent single-account calls.</p>
  */
 public final class AccountEngine {
 
-    private final int assetCount;
+    private static final int INITIAL_ACCOUNTS = 16;
+
+    private final int accountCount;
     private final int slotCount;
-    private final int maxAccounts;
-    private final int freezeCapacityPerAccount;
-    private final int legCapacityPerAccount;
-    private final SymbolAssets symbolAssets;
-    private final AccountSlot[] accounts;
+    private AccountSlot[] accounts = new AccountSlot[INITIAL_ACCOUNTS];
+    private final FundsFlowSink fundsFlow;
     private LongIntMap accountToIndex;
-    private int accountCount;
+    private int userCount;
+    /**
+     * Concurrent read-only view for management/query endpoints. The worker thread still owns
+     * {@link #accountToIndex} and the {@link #accounts} array; this map is only updated when a
+     * new account slot is created (or on snapshot restore) so query threads never mutate the
+     * worker's hash map.
+     */
+    private final ConcurrentHashMap<Long, AccountSlot> accountView = new ConcurrentHashMap<>();
 
-    public AccountEngine(
-            int maxAccounts,
-            int assetCount,
-            int slotCount,
-            SymbolAssets symbolAssets,
-            int freezeCapacityPerAccount,
-            int legCapacityPerAccount) {
-        if (maxAccounts <= 0 || assetCount <= 0 || slotCount <= 0) {
-            throw new IllegalArgumentException("maxAccounts/assetCount/slotCount must be > 0");
-        }
-        this.maxAccounts = maxAccounts;
-        this.assetCount = assetCount;
-        this.slotCount = slotCount;
-        this.symbolAssets = symbolAssets;
-        this.freezeCapacityPerAccount = freezeCapacityPerAccount;
-        this.legCapacityPerAccount = legCapacityPerAccount;
-        this.accounts = new AccountSlot[maxAccounts];
-        this.accountToIndex = new LongIntMap(maxAccounts);
-    }
-
-    /** Returns (creating if needed) the account slot for an accountId. */
-    public AccountSlot account(long accountId) {
-        if (accountId <= 0L) {
-            throw new IllegalArgumentException("accountId must be > 0");
-        }
-        int index = accountToIndex.get(accountId);
-        if (index >= 0) {
-            return accounts[index];
-        }
-        if (accountCount >= maxAccounts) {
-            throw new IllegalStateException("account capacity exhausted: " + maxAccounts);
-        }
-        index = accountCount++;
-        AccountSlot slot = new AccountSlot(
-                accountId, assetCount, freezeCapacityPerAccount, legCapacityPerAccount);
-        accounts[index] = slot;
-        accountToIndex.put(accountId, index);
-        return slot;
-    }
-
-    /** Logical worker slot for an account (accounts with the same slot index are serialized). */
-    public int slotIndex(long accountId) {
-        return (int) (accountId % slotCount);
-    }
-
-    public void deposit(long accountId, int assetId, long amount) {
-        account(accountId).deposit(assetId, amount);
-    }
-
-    public byte freeze(long accountId, long orderId, long freezeId, int assetId, long amount) {
-        return account(accountId).freeze(orderId, freezeId, assetId, amount);
-    }
-
-    /** Freezes funds required by a limit order (buy: quote notional, sell: base quantity). */
-    public byte freezeForOrder(
-            long accountId, long orderId, long freezeId, int symbolId, byte side, long price, long quantity) {
-        if (price <= 0L || quantity <= 0L || !symbolAssets.isRegistered(symbolId)) {
-            return AccountResult.INVALID;
-        }
-        int assetId;
-        long amount;
-        if (side == Side.BUY.code()) {
-            assetId = symbolAssets.quoteAsset(symbolId);
-            amount = Math.multiplyExact(price, quantity);
-        } else if (side == Side.SELL.code()) {
-            assetId = symbolAssets.baseAsset(symbolId);
-            amount = quantity;
-        } else {
-            return AccountResult.INVALID;
-        }
-        return freeze(accountId, orderId, freezeId, assetId, amount);
-    }
-
-    public byte releaseOrder(long accountId, long orderId) {
-        return account(accountId).releaseOrder(orderId);
+    public AccountEngine(int accountCount, int slotCount) {
+        this(accountCount, slotCount, FundsFlowSink.NOOP);
     }
 
     /**
-     * Applies a trade to both accounts: buyer receives base / pays quote (from freeze),
-     * seller pays base (from freeze) / receives quote. Debits are applied before credits.
-     * Each leg is idempotent by (tradeId, legType).
+     * @param fundsFlow 资金流水出口；未启用时传 {@link FundsFlowSink#NOOP}
      */
-    public byte settleTrade(
-            long tradeId,
-            int symbolId,
-            long takerOrderId,
-            long makerOrderId,
-            long takerAccountId,
-            long makerAccountId,
-            long price,
-            long quantity,
-            byte takerSide) {
-        if (tradeId <= 0L || price <= 0L || quantity <= 0L
-                || takerOrderId <= 0L || makerOrderId <= 0L
-                || takerAccountId <= 0L || makerAccountId <= 0L
-                || (takerSide != Side.BUY.code() && takerSide != Side.SELL.code())) {
-            return AccountResult.INVALID;
+    public AccountEngine(
+            int accountCount, int slotCount, FundsFlowSink fundsFlow) {
+        if (accountCount <= 0 || slotCount <= 0) {
+            throw new IllegalArgumentException("accountCount/slotCount must be > 0");
         }
-        if (!symbolAssets.isRegistered(symbolId)) {
-            return AccountResult.INVALID;
-        }
-        int baseAsset = symbolAssets.baseAsset(symbolId);
-        int quoteAsset = symbolAssets.quoteAsset(symbolId);
-        long notional = Math.multiplyExact(price, quantity);
+        this.accountCount = accountCount;
+        this.slotCount = slotCount;
+        this.accountToIndex = new LongIntMap(INITIAL_ACCOUNTS);
+        this.fundsFlow = fundsFlow == null ? FundsFlowSink.NOOP : fundsFlow;
+    }
 
-        boolean takerIsBuyer = takerSide == Side.BUY.code();
-        long buyerOrderId = takerIsBuyer ? takerOrderId : makerOrderId;
-        long buyerAccountId = takerIsBuyer ? takerAccountId : makerAccountId;
-        long sellerOrderId = takerIsBuyer ? makerOrderId : takerOrderId;
-        long sellerAccountId = takerIsBuyer ? makerAccountId : takerAccountId;
+    /** Returns (creating if needed) the account slot for an userId. */
+    public AccountSlot account(long userId) {
+        if (userId <= 0L) {
+            throw new IllegalArgumentException("userId must be > 0");
+        }
+        int index = accountToIndex.get(userId);
+        if (index >= 0) {
+            return accounts[index];
+        }
+        index = userCount++;
+        if (index == accounts.length) {
+            accounts = java.util.Arrays.copyOf(accounts, accounts.length * 2);
+        }
+        AccountSlot slot = new AccountSlot(userId, accountCount);
+        accounts[index] = slot;
+        accountToIndex.put(userId, index);
+        accountView.put(userId, slot);
+        return slot;
+    }
 
-        byte result = account(buyerAccountId).settleLeg(
-                tradeId, LegType.BUY_QUOTE_DEBIT, buyerOrderId, quoteAsset, notional);
-        if (!isSuccess(result)) {
-            return result;
+    /**
+     * Query-only lookup that never creates an account. Reads may observe a concurrently
+     * in-flight balance update (weak snapshot semantics, same as the order live query).
+     */
+    public AccountSlot findAccount(long userId) {
+        if (userId <= 0L) {
+            return null;
         }
-        result = account(sellerAccountId).settleLeg(
-                tradeId, LegType.SELL_BASE_DEBIT, sellerOrderId, baseAsset, quantity);
-        if (!isSuccess(result)) {
-            return result;
+        return accountView.get(userId);
+    }
+
+    /** Logical worker slot for an account (accounts with the same slot index are serialized). */
+    public int slotIndex(long userId) {
+        return (int) (userId % slotCount);
+    }
+
+    public void deposit(long userId, int accountId, long amount) {
+        AccountSlot slot = account(userId);
+        slot.deposit(accountId, amount);
+        if (amount > 0L && fundsFlow.enabled()) {
+            fundsFlow.onFundsFlow(userId, accountId, FundsOp.DEPOSIT, 0L, 0L, amount,
+                    slot.available(accountId), slot.frozen(accountId), nowMicros());
         }
-        result = account(buyerAccountId).settleLeg(
-                tradeId, LegType.BUY_BASE_CREDIT, buyerOrderId, baseAsset, quantity);
-        if (!isSuccess(result)) {
-            return result;
-        }
-        result = account(sellerAccountId).settleLeg(
-                tradeId, LegType.SELL_QUOTE_CREDIT, sellerOrderId, quoteAsset, notional);
-        if (isSuccess(result)) {
-            CoreMetrics.accountSettlement();
-            return AccountResult.OK;
+    }
+
+    /**
+     * Freezes an explicitly specified account/amount.
+     *
+     * @return {@link AccountResult#OK} or {@link AccountResult#INSUFFICIENT_FUNDS}
+     */
+    public byte freeze(long userId, long orderId, int accountId, long amount) {
+        AccountSlot slot = account(userId);
+        byte result = slot.freeze(accountId, amount);
+        if (result == AccountResult.OK && fundsFlow.enabled()) {
+            fundsFlow.onFundsFlow(userId, accountId, FundsOp.FREEZE, orderId, 0L, amount,
+                    slot.available(accountId), slot.frozen(accountId), nowMicros());
         }
         return result;
     }
 
-    private static boolean isSuccess(byte result) {
-        return result == AccountResult.OK || result == AccountResult.DUPLICATE;
+    /**
+     * Releases an explicitly specified frozen account/amount.
+     *
+     * @return {@link AccountResult#OK} or {@link AccountResult#INSUFFICIENT_FUNDS}
+     */
+    public byte release(long userId, long orderId, int accountId, long amount) {
+        AccountSlot slot = account(userId);
+        byte result = slot.release(accountId, amount);
+        if (result == AccountResult.OK && fundsFlow.enabled()) {
+            fundsFlow.onFundsFlow(userId, accountId, FundsOp.RELEASE, orderId, 0L, amount,
+                    slot.available(accountId), slot.frozen(accountId), nowMicros());
+        }
+        return result;
+    }
+
+    /**
+     * Applies one account's side of a trade: consumes frozen funds for the debit account and credits
+     * the credit account to available balance. The two entries are applied in that order.
+     *
+     * @return {@link AccountResult#OK} or {@link AccountResult#INSUFFICIENT_FUNDS} (debit failed,
+     *         credit not applied)
+     */
+    public byte settle(
+            long userId,
+            long tradeId,
+            long orderId,
+            int debitAccountId,
+            long debitAmount,
+            int creditAccountId,
+            long creditAmount) {
+        AccountSlot slot = account(userId);
+        byte result = slot.debitFrozen(debitAccountId, debitAmount);
+        if (result != AccountResult.OK) {
+            return result;
+        }
+        if (fundsFlow.enabled()) {
+            fundsFlow.onFundsFlow(userId, debitAccountId, FundsOp.SETTLE, orderId, tradeId,
+                    debitAmount, slot.available(debitAccountId), slot.frozen(debitAccountId),
+                    nowMicros());
+        }
+        slot.credit(creditAccountId, creditAmount);
+        if (fundsFlow.enabled()) {
+            fundsFlow.onFundsFlow(userId, creditAccountId, FundsOp.SETTLE, orderId, tradeId,
+                    creditAmount, slot.available(creditAccountId), slot.frozen(creditAccountId),
+                    nowMicros());
+        }
+        CoreMetrics.accountSettlement();
+        return AccountResult.OK;
+    }
+
+    /** 把当前入站批次产生的资金流水刷出到下游出口（由 Account Slot 在线程批次边界调用）。 */
+    public void flushFundsFlow() {
+        fundsFlow.flushBatch();
+    }
+
+    /** 丢弃当前尚未刷出的资金流水（启动回放结束后使用）。 */
+    public void discardFundsFlow() {
+        fundsFlow.clearBatch();
+    }
+
+    private static long nowMicros() {
+        return System.currentTimeMillis() * 1_000L;
     }
 
     /** Serializes all account state (recovery path; not on the hot path). */
@@ -171,9 +187,9 @@ public final class AccountEngine {
         try {
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
             try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
-                out.writeInt(1); // snapshot version
-                out.writeInt(accountCount);
-                for (int i = 0; i < accountCount; i++) {
+                out.writeInt(2); // snapshot version: balances-only account state
+                out.writeInt(userCount);
+                for (int i = 0; i < userCount; i++) {
                     accounts[i].writeSnapshot(out);
                 }
             }
@@ -188,52 +204,135 @@ public final class AccountEngine {
         try (java.io.DataInputStream in =
                 new java.io.DataInputStream(new java.io.ByteArrayInputStream(payload))) {
             int version = in.readInt();
-            if (version != 1) {
+            if (version != 2) {
                 throw new com.exchange.wal.WalCorruptionException(
                         "unsupported account snapshot version: " + version);
             }
             int snapshotAccounts = in.readInt();
-            if (snapshotAccounts < 0 || snapshotAccounts > maxAccounts) {
+            if (snapshotAccounts < 0) {
                 throw new com.exchange.wal.WalCorruptionException(
                         "invalid account count in snapshot: " + snapshotAccounts);
             }
-            java.util.Arrays.fill(accounts, null);
-            accountToIndex = new LongIntMap(maxAccounts);
-            accountCount = 0;
+            accounts = new AccountSlot[Math.max(INITIAL_ACCOUNTS, snapshotAccounts)];
+            accountToIndex = new LongIntMap(Math.max(INITIAL_ACCOUNTS, snapshotAccounts));
+            accountView.clear();
+            userCount = 0;
             for (int i = 0; i < snapshotAccounts; i++) {
-                AccountSlot slot = AccountSlot.restore(
-                        in, assetCount, freezeCapacityPerAccount, legCapacityPerAccount);
+                AccountSlot slot = AccountSlot.restore(in, accountCount);
                 accounts[i] = slot;
-                accountToIndex.put(slot.accountId(), i);
-                accountCount++;
+                accountToIndex.put(slot.userId(), i);
+                accountView.put(slot.userId(), slot);
+                userCount++;
             }
         } catch (java.io.IOException e) {
             throw new com.exchange.wal.WalCorruptionException("corrupt account snapshot", e);
         }
     }
 
-    public long totalAvailable(int assetId) {
+    // ------------------------------------------------------------------
+    // 备份模式内存记录导出/恢复（备份线程写明文 JSON 用）
+    // ------------------------------------------------------------------
+
+    /** 单个币种账户余额内存记录。 */
+    public record BalanceState(int accountId, long available, long frozen) {
+    }
+
+    /** 单个用户的余额内存记录集。 */
+    public record AccountState(long userId, List<BalanceState> balances) {
+
+        public AccountState {
+            balances = balances == null ? List.of() : List.copyOf(balances);
+        }
+    }
+
+    /** 导出当前内存中的全部账户余额记录。 */
+    public List<AccountState> exportStates() {
+        List<AccountState> states = new ArrayList<>(userCount);
+        for (int i = 0; i < userCount; i++) {
+            AccountSlot slot = accounts[i];
+            List<BalanceState> balances = new ArrayList<>(accountCount);
+            for (int accountId = 0; accountId < accountCount; accountId++) {
+                balances.add(new BalanceState(
+                        accountId, slot.available(accountId), slot.frozen(accountId)));
+            }
+            states.add(new AccountState(slot.userId(), balances));
+        }
+        return states;
+    }
+
+    /**
+     * 从备份余额记录恢复全部账户状态：先完整校验，校验通过后重置并恢复内存。
+     */
+    public void restoreStates(List<AccountState> states) {
+        if (states == null) {
+            throw new WalCorruptionException("account backup state must not be null");
+        }
+        Set<Long> seenUsers = new HashSet<>();
+        for (AccountState state : states) {
+            if (state == null || state.userId() <= 0L) {
+                throw new WalCorruptionException("invalid account in account backup state");
+            }
+            if (!seenUsers.add(state.userId())) {
+                throw new WalCorruptionException(
+                        "duplicate user in account backup state: userId=" + state.userId());
+            }
+            List<BalanceState> balances = state.balances();
+            if (balances == null || balances.size() != accountCount) {
+                throw new WalCorruptionException(
+                        "invalid balance count in account backup state: userId=" + state.userId());
+            }
+            boolean[] seenAccounts = new boolean[accountCount];
+            for (BalanceState balance : balances) {
+                if (balance == null
+                        || balance.accountId() < 0
+                        || balance.accountId() >= accountCount
+                        || seenAccounts[balance.accountId()]
+                        || balance.available() < 0L
+                        || balance.frozen() < 0L) {
+                    throw new WalCorruptionException(
+                            "invalid balance in account backup state: userId=" + state.userId());
+                }
+                seenAccounts[balance.accountId()] = true;
+            }
+        }
+        accounts = new AccountSlot[Math.max(INITIAL_ACCOUNTS, states.size())];
+        accountToIndex = new LongIntMap(Math.max(INITIAL_ACCOUNTS, states.size()));
+        accountView.clear();
+        userCount = 0;
+        for (AccountState state : states) {
+            AccountSlot slot = new AccountSlot(state.userId(), accountCount);
+            for (BalanceState balance : state.balances()) {
+                slot.restoreBalance(balance.accountId(), balance.available(), balance.frozen());
+            }
+            int index = userCount++;
+            accounts[index] = slot;
+            accountToIndex.put(state.userId(), index);
+            accountView.put(state.userId(), slot);
+        }
+    }
+
+    public long totalAvailable(int accountId) {
         long total = 0L;
-        for (int i = 0; i < accountCount; i++) {
-            total += accounts[i].available(assetId);
+        for (int i = 0; i < userCount; i++) {
+            total += accounts[i].available(accountId);
         }
         return total;
     }
 
-    public long totalFrozen(int assetId) {
+    public long totalFrozen(int accountId) {
         long total = 0L;
-        for (int i = 0; i < accountCount; i++) {
-            total += accounts[i].frozen(assetId);
+        for (int i = 0; i < userCount; i++) {
+            total += accounts[i].frozen(accountId);
         }
         return total;
     }
 
-    public long total(int assetId) {
-        return totalAvailable(assetId) + totalFrozen(assetId);
+    public long total(int accountId) {
+        return totalAvailable(accountId) + totalFrozen(accountId);
     }
 
-    public int accountCount() {
-        return accountCount;
+    public int userCount() {
+        return userCount;
     }
 
     public int slotCount() {
@@ -241,7 +340,7 @@ public final class AccountEngine {
     }
 
     public void assertInvariants() {
-        for (int i = 0; i < accountCount; i++) {
+        for (int i = 0; i < userCount; i++) {
             accounts[i].assertInvariants();
         }
     }

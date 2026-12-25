@@ -3,24 +3,23 @@ package com.exchange.account;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.account.partition.AccountEngine;
-import com.exchange.account.settlement.SymbolAssets;
 import com.exchange.common.market.Side;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
 
-/** Random freeze/settle/release stream: per-asset totals must be conserved. */
+/** Random explicit freeze/settle/release stream: per-account totals must be conserved. */
 class AccountConservationRandomTest {
 
-    private static final int ASSETS = 4;
-    private static final int ACCOUNTS = 6;
+    private static final int CURRENCY_ACCOUNTS = 4;
+    private static final int USERS = 6;
     private static final int SEEDS = 3;
     private static final int ORDERS_PER_SIDE = 200;
     private static final int MAX_TRADES = 3_000;
 
     @Test
-    void randomTradesPreservePerAssetTotals() {
+    void randomTradesPreservePerAccountTotals() {
         for (long seed = 0; seed < SEEDS; seed++) {
             runSeed(seed);
         }
@@ -28,20 +27,17 @@ class AccountConservationRandomTest {
 
     private void runSeed(long seed) {
         Random random = new Random(seed);
-        SymbolAssets symbolAssets = new SymbolAssets(3, ASSETS);
-        symbolAssets.register(1, 0, 1);
-        symbolAssets.register(2, 2, 3);
-        AccountEngine engine = new AccountEngine(ACCOUNTS, ASSETS, 4, symbolAssets, 2_000, 20_000);
+        AccountEngine engine = new AccountEngine(CURRENCY_ACCOUNTS, 4);
 
-        long[] initialTotals = new long[ASSETS];
-        for (long accountId = 1; accountId <= ACCOUNTS; accountId++) {
-            engine.deposit(accountId, 0, 20_000L);
-            engine.deposit(accountId, 1, 10_000_000L);
-            engine.deposit(accountId, 2, 20_000L);
-            engine.deposit(accountId, 3, 10_000_000L);
+        long[] initialTotals = new long[CURRENCY_ACCOUNTS];
+        for (long userId = 1; userId <= USERS; userId++) {
+            engine.deposit(userId, 0, 20_000L);
+            engine.deposit(userId, 1, 10_000_000L);
+            engine.deposit(userId, 2, 20_000L);
+            engine.deposit(userId, 3, 10_000_000L);
         }
-        for (int asset = 0; asset < ASSETS; asset++) {
-            initialTotals[asset] = engine.total(asset);
+        for (int account = 0; account < CURRENCY_ACCOUNTS; account++) {
+            initialTotals[account] = engine.total(account);
         }
 
         List<SimOrder> buys1 = new ArrayList<>();
@@ -49,20 +45,24 @@ class AccountConservationRandomTest {
         List<SimOrder> buys2 = new ArrayList<>();
         List<SimOrder> sells2 = new ArrayList<>();
         long orderId = 0L;
-        long freezeId = 0L;
 
         for (int symbol = 1; symbol <= 2; symbol++) {
+            int baseAccount = symbol == 1 ? 0 : 2;
+            int quoteAccount = symbol == 1 ? 1 : 3;
             for (int i = 0; i < ORDERS_PER_SIDE; i++) {
                 for (boolean buy : new boolean[] {true, false}) {
                     orderId++;
-                    freezeId++;
-                    long accountId = 1L + random.nextInt(ACCOUNTS);
+                    long userId = 1L + random.nextInt(USERS);
                     long price = 1_000L + random.nextInt(21) - 10L;
                     long quantity = 1L + random.nextInt(20);
                     byte side = buy ? Side.BUY.code() : Side.SELL.code();
-                    assertThat(engine.freezeForOrder(accountId, orderId, freezeId, symbol, side, price, quantity))
+                    int frozenAccount = buy ? quoteAccount : baseAccount;
+                    long frozenAmount = buy ? price * quantity : quantity;
+                    assertThat(engine.freeze(userId, orderId, frozenAccount, frozenAmount))
                             .isEqualTo(AccountResult.OK);
-                    SimOrder order = new SimOrder(orderId, accountId, symbol, side, price, quantity);
+                    SimOrder order = new SimOrder(
+                            orderId, userId, symbol, baseAccount, quoteAccount, side,
+                            price, quantity, frozenAccount, frozenAmount);
                     if (symbol == 1) {
                         (buy ? buys1 : sells1).add(order);
                     } else {
@@ -85,26 +85,37 @@ class AccountConservationRandomTest {
             }
             SimOrder buy = buys.get(random.nextInt(buys.size()));
             SimOrder sell = sells.get(random.nextInt(sells.size()));
-            if (buy.remaining <= 0 || sell.remaining <= 0 || buy.price < sell.price) {
+            if (buy.remainingQuantity <= 0 || sell.remainingQuantity <= 0
+                    || buy.price < sell.price) {
                 continue;
             }
-            long quantity = 1L + random.nextInt((int) Math.min(buy.remaining, sell.remaining));
+            long quantity = 1L + random.nextInt(
+                    (int) Math.min(buy.remainingQuantity, sell.remainingQuantity));
             long tradePrice = sell.price; // maker (sell) price; must be within buy limit
+            long notional = tradePrice * quantity;
             tradeId++;
-            byte result = engine.settleTrade(
-                    tradeId, buy.symbolId, buy.orderId, sell.orderId, buy.accountId, sell.accountId,
-                    tradePrice, quantity, Side.BUY.code());
-            assertThat(result)
-                    .as("seed=%s trade=%s settle", seed, tradeId)
+
+            assertThat(engine.settle(
+                    buy.userId, tradeId, buy.orderId,
+                    buy.quoteAccount, notional, buy.baseAccount, quantity))
+                    .as("seed=%s trade=%s buyer", seed, tradeId)
                     .isEqualTo(AccountResult.OK);
-            buy.remaining -= quantity;
-            sell.remaining -= quantity;
-            if (buy.remaining == 0) {
-                release(engine, buy, seed);
+            assertThat(engine.settle(
+                    sell.userId, tradeId, sell.orderId,
+                    sell.baseAccount, quantity, sell.quoteAccount, notional))
+                    .as("seed=%s trade=%s seller", seed, tradeId)
+                    .isEqualTo(AccountResult.OK);
+
+            buy.remainingQuantity -= quantity;
+            buy.frozenRemaining -= notional;
+            sell.remainingQuantity -= quantity;
+            sell.frozenRemaining -= quantity;
+            if (buy.remainingQuantity == 0) {
+                releaseRemainder(engine, buy, seed);
                 buys.remove(buy);
             }
-            if (sell.remaining == 0) {
-                release(engine, sell, seed);
+            if (sell.remainingQuantity == 0) {
+                releaseRemainder(engine, sell, seed);
                 sells.remove(sell);
             }
             trades++;
@@ -113,41 +124,66 @@ class AccountConservationRandomTest {
 
         for (List<SimOrder> list : List.of(buys1, sells1, buys2, sells2)) {
             for (SimOrder order : list) {
-                release(engine, order, seed);
+                releaseRemainder(engine, order, seed);
             }
             list.clear();
         }
 
-        for (int asset = 0; asset < ASSETS; asset++) {
-            assertThat(engine.total(asset)).as("seed=%s asset=%s conserved", seed, asset)
-                    .isEqualTo(initialTotals[asset]);
-            assertThat(engine.totalFrozen(asset)).as("seed=%s asset=%s frozen released", seed, asset).isZero();
+        for (int account = 0; account < CURRENCY_ACCOUNTS; account++) {
+            assertThat(engine.total(account)).as("seed=%s account=%s conserved", seed, account)
+                    .isEqualTo(initialTotals[account]);
+            assertThat(engine.totalFrozen(account)).as("seed=%s account=%s frozen released", seed, account)
+                    .isZero();
         }
         engine.assertInvariants();
     }
 
-    private static void release(AccountEngine engine, SimOrder order, long seed) {
-        byte result = engine.releaseOrder(order.accountId, order.orderId);
-        assertThat(result)
+    private static void releaseRemainder(AccountEngine engine, SimOrder order, long seed) {
+        if (order.frozenRemaining <= 0L) {
+            return;
+        }
+        long amount = order.frozenRemaining;
+        order.frozenRemaining = 0L;
+        assertThat(engine.release(order.userId, order.orderId, order.frozenAccount, amount))
                 .as("seed=%s release order=%s", seed, order.orderId)
-                .isIn(AccountResult.OK, AccountResult.UNKNOWN_ORDER);
+                .isEqualTo(AccountResult.OK);
     }
 
     private static final class SimOrder {
         final long orderId;
-        final long accountId;
+        final long userId;
         final int symbolId;
+        final int baseAccount;
+        final int quoteAccount;
         final byte side;
         final long price;
-        long remaining;
+        final long quantity;
+        final int frozenAccount;
+        long remainingQuantity;
+        long frozenRemaining;
 
-        SimOrder(long orderId, long accountId, int symbolId, byte side, long price, long quantity) {
+        SimOrder(
+                long orderId,
+                long userId,
+                int symbolId,
+                int baseAccount,
+                int quoteAccount,
+                byte side,
+                long price,
+                long quantity,
+                int frozenAccount,
+                long frozenAmount) {
             this.orderId = orderId;
-            this.accountId = accountId;
+            this.userId = userId;
             this.symbolId = symbolId;
+            this.baseAccount = baseAccount;
+            this.quoteAccount = quoteAccount;
             this.side = side;
             this.price = price;
-            this.remaining = quantity;
+            this.quantity = quantity;
+            this.frozenAccount = frozenAccount;
+            this.remainingQuantity = quantity;
+            this.frozenRemaining = frozenAmount;
         }
     }
 }

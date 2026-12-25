@@ -16,6 +16,7 @@ class KafkaTopicsTest {
         assertThat(topics.tradeFills()).isEqualTo("mftp.trade.fills");
         assertThat(topics.marketdataDepth()).isEqualTo("mftp.marketdata.depth");
         assertThat(topics.auditOperations()).isEqualTo("mftp.audit.operations");
+        assertThat(topics.historyEvents()).isEqualTo("mftp.history.events");
         assertThat(topics.adminDlq()).isEqualTo("mftp.admin.dlq");
         assertThat(topics.group("admin", "audit", 1)).isEqualTo("mftp.admin.audit.v1");
     }

@@ -10,7 +10,7 @@ import com.exchange.common.market.Side;
 public final class Order {
 
     public long orderId;
-    public long accountId;
+    public long userId;
     public long price;
     public long quantity;
     public long filledQuantity;
@@ -40,7 +40,7 @@ public final class Order {
 
     public void reset() {
         orderId = 0L;
-        accountId = 0L;
+        userId = 0L;
         price = 0L;
         quantity = 0L;
         filledQuantity = 0L;

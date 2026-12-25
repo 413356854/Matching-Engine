@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>账户流水 · Matching Flash 管理后台</title>
+  <link rel="stylesheet" href="/admin/styles.css">
+</head>
+<body>
+  <div class="admin-shell">
+    <aside class="admin-sidebar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">MF</span>
+        <span class="brand-text">
+          <strong>Matching Flash</strong>
+          <span>Admin Console</span>
+        </span>
+      </div>
+
+      <div class="sidebar-label">后台管理</div>
+      <nav class="admin-nav" aria-label="后台管理栏目">
+        <a class="admin-nav-item" href="/admin/">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 12h4l2.2-7 4.1 14 2.2-7H21" fill="none" stroke="currentColor"
+                  stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>实时监控</span>
+          <em>queue_live</em>
+        </a>
+        <a class="admin-nav-item" href="/admin/users/">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M16 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-5A3.5 3.5 0 0 0 4 17.5V19"
+                  fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="10" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M17 8v6M14 11h6" fill="none" stroke="currentColor" stroke-width="1.8"
+                  stroke-linecap="round"/>
+          </svg>
+          <span>用户管理</span>
+          <em>users</em>
+        </a>
+        <a class="admin-nav-item" href="/admin/user-accounts/">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="5.5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor"
+                  stroke-width="1.8"/>
+            <path d="M3 10h18M7 15h4" fill="none" stroke="currentColor" stroke-width="1.8"
+                  stroke-linecap="round"/>
+          </svg>
+          <span>用户账户</span>
+          <em>accounts</em>
+        </a>
+        <a class="admin-nav-item" href="/admin/history-orders/">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7 3.5h6.5L18 8v12a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 20V5a1.5 1.5 0 0 1 1-1.5Z"
+                  fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M13.5 3.5V8H18M9 12h6M9 16h4" fill="none" stroke="currentColor"
+                  stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span>历史委托</span>
+          <em>orders_hist</em>
+        </a>
+        <a class="admin-nav-item" href="/admin/history-trades/">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 8h13M14.5 5.5 17 8l-2.5 2.5M20 16H7M9.5 13.5 7 16l2.5 2.5"
+                  fill="none" stroke="currentColor" stroke-width="1.8"
+                  stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>撮合成交</span>
+          <em>trades</em>
+        </a>
+        <a class="admin-nav-item active" href="/admin/funds-flow/" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M6 3.5h12v17l-2.2-1.5-1.9 1.5-1.9-1.5-1.9 1.5-2.2-1.5-1.9 1.5v-17Z"
+                  fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M9 8h6M9 12h6" fill="none" stroke="currentColor" stroke-width="1.8"
+                  stroke-linecap="round"/>
+          </svg>
+          <span>账户流水</span>
+          <em>funds_flow</em>
+        </a>
+      </nav>
+
+      <div class="sidebar-foot" role="status" aria-live="polite">
+        <i class="status-dot pending" id="apiStatusDot" aria-hidden="true"></i>
+        <span id="apiStatusText">Admin API 连接中…</span>
+      </div>
+    </aside>
+
+    <main class="admin-main">
+      <header class="page-head">
+        <div>
+          <div class="eyebrow">账户</div>
+          <h1>账户流水</h1>
+          <p class="page-sub">
+            查询 QuestDB <code>mf_funds_flow</code> 表中的资金流水（DEPOSIT / FREEZE / RELEASE / SETTLE），
+            展示每次余额变动后的可用与冻结余额 · 数据源
+            <code>GET /api/admin/history/funds-flow</code>
+          </p>
+        </div>
+        <div class="page-actions">
+          <button class="btn ghost" id="authButton" type="button" title="登录管理后台">
+            登录
+          </button>
+          <button class="btn" id="refreshButton" type="button">
+            <svg class="refresh-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7" fill="none" stroke="currentColor"
+                    stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            刷新
+          </button>
+        </div>
+      </header>
+
+      <div class="banner error" id="errorBanner" role="alert" hidden></div>
+      <div class="banner notice" id="noticeBanner" role="status" hidden></div>
+
+      <section class="panel" aria-labelledby="flowPanelTitle">
+        <div class="panel-head">
+          <div>
+            <h2 id="flowPanelTitle">账户流水列表</h2>
+            <p class="panel-sub" id="flowSub">正在加载账户流水…</p>
+          </div>
+        </div>
+
+        <form class="account-filter-bar history-filter-bar" id="filterForm">
+          <div class="filter-field">
+            <label for="userIdInput">用户 ID</label>
+            <input id="userIdInput" type="text" inputmode="numeric" pattern="[0-9]*"
+                   autocomplete="off" spellcheck="false" placeholder="全部用户，如 101">
+          </div>
+          <div class="filter-field">
+            <label for="accountInput">币种账户</label>
+            <input id="accountInput" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="BTC / USDT / ETH">
+          </div>
+          <div class="filter-field">
+            <label for="opSelect">流水类型</label>
+            <select id="opSelect">
+              <option value="ALL" selected>全部类型</option>
+              <option value="DEPOSIT">DEPOSIT · 充值</option>
+              <option value="FREEZE">FREEZE · 冻结</option>
+              <option value="RELEASE">RELEASE · 解冻</option>
+              <option value="SETTLE">SETTLE · 结算</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="orderIdInput">委托 ID</label>
+            <input id="orderIdInput" type="text" inputmode="numeric" pattern="[0-9]*"
+                   autocomplete="off" spellcheck="false" placeholder="关联委托 ID">
+          </div>
+          <div class="filter-field">
+            <label for="tradeIdInput">成交 ID</label>
+            <input id="tradeIdInput" type="text" inputmode="numeric" pattern="[0-9]*"
+                   autocomplete="off" spellcheck="false" placeholder="关联成交 ID">
+          </div>
+          <div class="filter-field">
+            <label for="fromInput">流水时间起（from）</label>
+            <input id="fromInput" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="2026-12-20T00:00:00Z">
+          </div>
+          <div class="filter-field">
+            <label for="toInput">流水时间止（to）</label>
+            <input id="toInput" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="2026-12-21T00:00:00Z">
+          </div>
+          <button class="btn small primary" id="searchButton" type="submit">搜索</button>
+          <button class="btn ghost small" id="clearFilterButton" type="button">重置</button>
+        </form>
+
+        <div class="table-wrap">
+          <table class="queue-table user-table history-table" id="flowTable" hidden>
+            <thead>
+              <tr>
+                <th scope="col">事件 ID</th>
+                <th scope="col">用户 ID</th>
+                <th scope="col">账户</th>
+                <th scope="col">类型</th>
+                <th scope="col">委托 ID</th>
+                <th scope="col">成交 ID</th>
+                <th scope="col" class="align-right">变动金额</th>
+                <th scope="col" class="align-right">变动后可用</th>
+                <th scope="col" class="align-right">变动后冻结</th>
+                <th scope="col">发生时间</th>
+              </tr>
+            </thead>
+            <tbody id="flowBody"></tbody>
+          </table>
+          <div class="empty" id="emptyState">正在加载账户流水…</div>
+        </div>
+
+        <footer class="panel-foot pager">
+          <span id="pagerSummary">—</span>
+          <div class="pager-actions">
+            <div class="page-size-group">
+              <label for="pageSizeSelect">每页</label>
+              <select id="pageSizeSelect">
+                <option value="10">10 条</option>
+                <option value="20" selected>20 条</option>
+                <option value="50">50 条</option>
+              </select>
+            </div>
+            <button class="btn ghost small" id="prevPageButton" type="button" disabled>上一页</button>
+            <span class="page-indicator" id="pageIndicator">第 1 / 1 页</span>
+            <button class="btn ghost small" id="nextPageButton" type="button" disabled>下一页</button>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <dialog class="modal" id="loginDialog" aria-labelledby="loginDialogTitle">
+    <form id="loginForm">
+      <h2 id="loginDialogTitle">管理后台登录</h2>
+      <p>
+        使用 <code>sys_user</code> 账号密码登录（JWT）。Token 只保存在本机浏览器
+        <code>localStorage</code> 中，并随请求放在 <code>Authorization: Bearer</code> 头里。
+        <span id="loginStatusText"></span>
+      </p>
+      <label for="loginUsernameInput">用户名</label>
+      <input id="loginUsernameInput" type="text" required maxlength="64" autocomplete="username"
+             spellcheck="false" placeholder="admin">
+      <label for="loginPasswordInput">密码</label>
+      <input id="loginPasswordInput" type="password" required maxlength="72"
+             autocomplete="current-password" placeholder="请输入密码">
+      <p class="form-error" id="loginError" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="button" class="btn ghost" id="logoutButton" hidden>退出登录</button>
+        <span class="modal-spacer"></span>
+        <button type="button" class="btn" id="cancelLoginButton">取消</button>
+        <button type="submit" class="btn primary" id="submitLoginButton">登录</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/admin/auth.js"></script>
+
+  <script src="/admin/funds-flow.js"></script>
+
+</body>
+</html>

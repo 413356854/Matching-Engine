@@ -1,7 +1,7 @@
 package com.exchange.account.balance;
 
 /**
- * Per-account multi-asset balances: available and frozen amounts indexed by assetId.
+ * Per-user balances: available and frozen amounts indexed by currency accountId (0=BTC, 1=USDT, 2=ETH).
  * Single-writer only; all arrays are pre-allocated.
  */
 public final class AccountBalances {
@@ -9,84 +9,84 @@ public final class AccountBalances {
     private final long[] available;
     private final long[] frozen;
 
-    public AccountBalances(int assetCount) {
-        if (assetCount <= 0) {
-            throw new IllegalArgumentException("assetCount must be > 0");
+    public AccountBalances(int accountCount) {
+        if (accountCount <= 0) {
+            throw new IllegalArgumentException("accountCount must be > 0");
         }
-        this.available = new long[assetCount];
-        this.frozen = new long[assetCount];
+        this.available = new long[accountCount];
+        this.frozen = new long[accountCount];
     }
 
-    public void deposit(int assetId, long amount) {
-        checkAsset(assetId);
+    public void deposit(int accountId, long amount) {
+        checkAccount(accountId);
         checkAmount(amount);
-        available[assetId] = Math.addExact(available[assetId], amount);
+        available[accountId] = Math.addExact(available[accountId], amount);
     }
 
     /** @return false when available balance is insufficient. */
-    public boolean freeze(int assetId, long amount) {
-        checkAsset(assetId);
+    public boolean freeze(int accountId, long amount) {
+        checkAccount(accountId);
         checkAmount(amount);
-        if (available[assetId] < amount) {
+        if (available[accountId] < amount) {
             return false;
         }
-        available[assetId] -= amount;
-        frozen[assetId] = Math.addExact(frozen[assetId], amount);
+        available[accountId] -= amount;
+        frozen[accountId] = Math.addExact(frozen[accountId], amount);
         return true;
     }
 
-    public void unfreeze(int assetId, long amount) {
-        checkAsset(assetId);
+    public void unfreeze(int accountId, long amount) {
+        checkAccount(accountId);
         checkAmount(amount);
-        if (frozen[assetId] < amount) {
-            throw new IllegalStateException("unfreeze exceeds frozen: asset=" + assetId);
+        if (frozen[accountId] < amount) {
+            throw new IllegalStateException("unfreeze exceeds frozen: account=" + accountId);
         }
-        frozen[assetId] -= amount;
-        available[assetId] = Math.addExact(available[assetId], amount);
+        frozen[accountId] -= amount;
+        available[accountId] = Math.addExact(available[accountId], amount);
     }
 
     /** Consumes frozen amount for settlement/transfer. */
-    public boolean debitFrozen(int assetId, long amount) {
-        checkAsset(assetId);
+    public boolean debitFrozen(int accountId, long amount) {
+        checkAccount(accountId);
         checkAmount(amount);
-        if (frozen[assetId] < amount) {
+        if (frozen[accountId] < amount) {
             return false;
         }
-        frozen[assetId] -= amount;
+        frozen[accountId] -= amount;
         return true;
     }
 
-    public void credit(int assetId, long amount) {
-        checkAsset(assetId);
+    public void credit(int accountId, long amount) {
+        checkAccount(accountId);
         checkAmount(amount);
-        available[assetId] = Math.addExact(available[assetId], amount);
+        available[accountId] = Math.addExact(available[accountId], amount);
     }
 
     /** Restores a snapshot balance (recovery path only). */
-    public void restore(int assetId, long availableAmount, long frozenAmount) {
-        checkAsset(assetId);
+    public void restore(int accountId, long availableAmount, long frozenAmount) {
+        checkAccount(accountId);
         if (availableAmount < 0L || frozenAmount < 0L) {
             throw new IllegalArgumentException("snapshot balance must be >= 0");
         }
-        available[assetId] = availableAmount;
-        frozen[assetId] = frozenAmount;
+        available[accountId] = availableAmount;
+        frozen[accountId] = frozenAmount;
     }
 
-    public long available(int assetId) {
-        checkAsset(assetId);
-        return available[assetId];
+    public long available(int accountId) {
+        checkAccount(accountId);
+        return available[accountId];
     }
 
-    public long frozen(int assetId) {
-        checkAsset(assetId);
-        return frozen[assetId];
+    public long frozen(int accountId) {
+        checkAccount(accountId);
+        return frozen[accountId];
     }
 
-    public long total(int assetId) {
-        return available(assetId) + frozen(assetId);
+    public long total(int accountId) {
+        return available(accountId) + frozen(accountId);
     }
 
-    public int assetCount() {
+    public int accountCount() {
         return available.length;
     }
 
@@ -94,14 +94,14 @@ public final class AccountBalances {
         for (int i = 0; i < available.length; i++) {
             if (available[i] < 0L || frozen[i] < 0L) {
                 throw new IllegalStateException(
-                        "negative balance: asset=" + i + " available=" + available[i] + " frozen=" + frozen[i]);
+                        "negative balance: account=" + i + " available=" + available[i] + " frozen=" + frozen[i]);
             }
         }
     }
 
-    private void checkAsset(int assetId) {
-        if (assetId < 0 || assetId >= available.length) {
-            throw new IllegalArgumentException("invalid assetId: " + assetId);
+    private void checkAccount(int accountId) {
+        if (accountId < 0 || accountId >= available.length) {
+            throw new IllegalArgumentException("invalid accountId: " + accountId);
         }
     }
 

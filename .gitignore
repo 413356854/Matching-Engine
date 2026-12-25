@@ -10,6 +10,12 @@ logs/
 *.hprof
 *.log
 
+# 压测脚本：仅本地保留，不纳入版本库
+# loadtest-batchtest.ps1 / loadtest-mainchain.ps1 是本地压测入口（依赖单体构建、
+# Gateway batchTest 接口与 config/loadtest.properties），相关结果报告保存在 test-reports/。
+scripts/loadtest-batchtest.ps1
+scripts/loadtest-mainchain.ps1
+
 # IDE
 .idea/
 *.iml
@@ -28,3 +34,6 @@ config/*.local.properties
 # JVM crash logs
 hs_err_pid*.log
 replay_pid*.log
+
+# hide .gitignore itself
+.gitignore

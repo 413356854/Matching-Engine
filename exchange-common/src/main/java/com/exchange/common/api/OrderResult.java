@@ -7,7 +7,7 @@ public record OrderResult(
         boolean accepted,
         byte reason,
         long orderId,
-        long accountId,
+        long userId,
         int symbolId,
         byte side,
         long price,
@@ -21,8 +21,8 @@ public record OrderResult(
         trades = List.copyOf(trades);
     }
 
-    public static OrderResult rejected(long orderId, long accountId, int symbolId, byte reason) {
+    public static OrderResult rejected(long orderId, long userId, int symbolId, byte reason) {
         return new OrderResult(
-                false, reason, orderId, accountId, symbolId, (byte) 0, 0L, 0L, 0L, 0L, (byte) 4, List.of());
+                false, reason, orderId, userId, symbolId, (byte) 0, 0L, 0L, 0L, 0L, (byte) 4, List.of());
     }
 }

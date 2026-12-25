@@ -29,7 +29,8 @@ spring:
 
   flyway:
     enabled: true
-    locations: classpath:db/migration
+    # 迁移脚本位于项目根目录 docs/mysql（启动脚本均以项目根为工作目录）
+    locations: "filesystem:docs/mysql"
     baseline-on-migrate: true
     baseline-version: 1
     validate-on-migrate: true
@@ -51,11 +52,111 @@ management:
       export:
         enabled: true
 
+# 机器人模拟模块（演示用接入层）：启动为机器人用户补齐演示资金，开启后按币安最新价持续
+# 经 Gateway TCP（9090，SBE 帧）下单（价格=币安最新价，数量=order-notional/最新价，买卖交替）。
+# 开启前先校验登录 Token（POST /api/v1/bot/enable 请求体 {"token":"<JWT>"}，缺省读
+# Authorization 头）并调用币安 REST 测试接口，自动交易以 Token 中的 uid 作为下单用户；
+# 下单抛出异常时立即中止自动交易。自动交易状态只保存在内存，重启后默认关闭。
+app:
+  bot:
+    # false = 不启动充值、不允许开启自动交易
+    enabled: true
+    # 启动充值用户 / 未授权状态的默认机器人用户；实际下单用户取自登录 Token 的 uid
+    user-id: 9001
+    # 订阅并下单的交易对；空列表默认 BTC-USDT、ETH-USDT
+    symbols:
+      - BTC-USDT
+      - ETH-USDT
+    # 下单间隔；每个交易对每个间隔下一单，买卖方向交替
+    order-interval-ms: 500
+    # 单笔名义金额（计价币展示单位，这里为 USDT）；数量按币安最新价换算
+    order-notional: 100
+    # 启动时补齐到的目标余额（展示单位）；已有余额（可用+冻结）达到目标时不重复充值。
+    # 买入需要计价币（USDT），卖出需要基础币（BTC / ETH）。
+    initial-deposits:
+      USDT: 1000000
+      BTC: 100
+      ETH: 1000
+    binance:
+      # 组合流前缀；实际订阅 <prefix>btcusdt@miniTicker/ethusdt@miniTicker
+      stream-url: "wss://stream.binance.com:9443/stream?streams="
+      # 开启自动交易前调用的测试接口
+      ping-url: "https://api.binance.com/api/v3/ping"
+      # 可选 HTTP 代理，例如 http://127.0.0.1:7890；留空使用 JVM 系统代理
+      # （Windows 读取系统 / IE 代理设置）。也可用环境变量 BINANCE_PROXY 覆盖。
+      proxy: "${BINANCE_PROXY:}"
+      connect-timeout-ms: 8000
+      ping-timeout-ms: 5000
+      # WebSocket 断开后的重连间隔
+      reconnect-delay-ms: 3000
+      # 行情超过该时长未更新时跳过下单，避免用过期价格挂单
+      quote-stale-ms: 60000
+
 # Kafka（下游成交/审计消费；主题命名 `mftp.<module>.<name>`，见 §4.8）
 exchange:
   admin:
+    # 登录鉴权：true 时 /api/**（POST /api/auth/login、/api/admin/health 除外）要求
+    # Authorization: Bearer <JWT>，JWT 由 POST /api/auth/login 用 sys_user 用户名+密码签发。
+    # 本地调试可置 false 免登陆；生产必须为 true 并替换 jwt.secret。
     security-enabled: true
-    token: dev-admin-token
+    jwt:
+      # HS256 密钥至少 32 字节；生产用环境变量 EXCHANGE_ADMIN_JWT_SECRET 覆盖
+      secret: "${EXCHANGE_ADMIN_JWT_SECRET:matching-flash-dev-jwt-secret-change-me-0123456789}"
+      # token 有效期（分钟），默认 120；过期后接口返回 401，需要重新登录
+      expire-minutes: 120
+      issuer: matching-flash-admin
+    # 充值通道：admin 把充值写入 Account Settle WAL 队列（wal-stream，默认 3101），由 WAL 模块落盘后按
+    #   AccountSlot = userId mod slot-count 分发到 Account Slot 命令队列；
+    #   回执走各 Slot 的 admin 应答流 = response-stream-base + slot。
+    # 必须与 WAL/Account 服务配置的 slot-count / wal-stream / response-stream-base 一致。
+    account-rpc:
+      enabled: true
+      aeron-dir: ./data/aeron
+      channel: aeron:ipc
+      slot-count: 2
+      wal-stream: 3101
+      response-stream-base: 2100
+      timeout-ms: 1500
+    # 实时委托查询通道：admin 经 Aeron 查询流访问 Order 服务内存索引
+    # 必须与 Order/Gateway 的 order.query-stream / order.query-reply-stream 一致
+    order-query:
+      enabled: true
+      aeron-dir: ./data/aeron
+      channel: aeron:ipc
+      query-stream: 1500
+      reply-stream: 1501
+      timeout-ms: 1500
+    # 币币交易页兼容层：HTTP /api/trade/orders 桥接到 Gateway TCP（SBE 帧）
+    gateway:
+      host: 127.0.0.1
+      port: 9090
+      timeout-ms: 3000
+    # 队列记录数监控：聚合查询 WAL/Gateway/Order/Account 的 /queues（QueueMetricsRegistry）
+    #   返回记录按下单流程排序；WAL 服务暴露队列记录数（wal-order-queue-records、
+    #   wal-account-queue-records、wal-order-slot-N-records、wal-account-slot-N-records 等）
+    #   及三条水位线当前读数（wal-freeze-ack-watermark-records / wal-freeze-watermark-records /
+    #   wal-settle-watermark-records，同样映射到 records，可为负）。
+    queue-monitor:
+      enabled: true
+      timeout-ms: 800
+      wal-url: http://127.0.0.1:9104
+      gateway-url: http://127.0.0.1:9101
+      order-url: http://127.0.0.1:9102
+      account-url: http://127.0.0.1:9103
+    # 「用户账户」页面：按 userId + 必选币种（currencyId，默认 USDT=1）查询账户服务实时余额
+    #   GET {account-url}/api/account/balances?userId=N（账户服务 HTTP 端口 9103）
+    user-account:
+      enabled: true
+      account-url: http://127.0.0.1:9103
+      timeout-ms: 1500
+    # 「历史委托 / 撮合成交 / 账户流水」页面：admin 经 history 服务 HTTP 只读接口查询 QuestDB
+    #   order_history / mf_trade / mf_funds_flow
+    #   GET {history-url}/api/history/{orders,trades,funds-flow}/admin
+    # history 服务未启动或 QuestDB 不可用时接口返回 503（reason=HISTORY_QUERY_UNAVAILABLE）
+    history:
+      enabled: true
+      history-url: http://127.0.0.1:9106
+      timeout-ms: 3000
   kafka:
     enabled: true
     bootstrap-servers: localhost:9092

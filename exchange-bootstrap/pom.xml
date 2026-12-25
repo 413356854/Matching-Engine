@@ -46,8 +46,20 @@
             <artifactId>exchange-marketdata</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.exchange</groupId>
+            <artifactId>exchange-websocket</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.exchange</groupId>
+            <artifactId>exchange-history</artifactId>
+        </dependency>
+        <dependency>
             <groupId>ch.qos.logback</groupId>
             <artifactId>logback-classic</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>

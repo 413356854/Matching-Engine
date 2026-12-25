@@ -5,7 +5,7 @@ public final class OrderEvent {
 
     public byte eventType;
     public long orderId;
-    public long accountId;
+    public long userId;
     public long price;
     public long quantity;
     public int symbolId;
@@ -14,7 +14,7 @@ public final class OrderEvent {
     public void reset() {
         eventType = 0;
         orderId = 0L;
-        accountId = 0L;
+        userId = 0L;
         price = 0L;
         quantity = 0L;
         symbolId = 0;

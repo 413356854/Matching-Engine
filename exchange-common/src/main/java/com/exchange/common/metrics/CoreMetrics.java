@@ -53,7 +53,8 @@ public final class CoreMetrics {
         counter(builder, "gateway_rejects_total", "Gateway rejected requests", GATEWAY_REJECTS.get());
         counter(builder, "order_submitted_total", "Orders submitted to order service", ORDERS_SUBMITTED.get());
         counter(builder, "matching_trades_total", "Trades produced by matching", MATCHING_TRADES.get());
-        counter(builder, "account_settlements_total", "Trades settled by account service", ACCOUNT_SETTLEMENTS.get());
+        counter(builder, "account_settlements_total",
+                "Account settlement entries applied (one per account per trade)", ACCOUNT_SETTLEMENTS.get());
         gauge(builder, "shadow_lag_events", "Shadow applied-sequence lag", SHADOW_LAG.get());
         counter(builder, "shadow_mismatch_total", "Shadow state hash mismatches", SHADOW_MISMATCHES.get());
         return builder.toString();

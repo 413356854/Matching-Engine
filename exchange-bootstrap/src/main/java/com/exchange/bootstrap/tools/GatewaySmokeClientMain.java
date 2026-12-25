@@ -1,13 +1,10 @@
 package com.exchange.bootstrap.tools;
 
 import com.exchange.common.api.OrderRequest;
-import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.Side;
 import com.exchange.gateway.net.GatewayFrames;
 import com.exchange.transport.sbe.MessageHeaderDecoder;
 import com.exchange.transport.sbe.OrderAcceptedDecoder;
-import com.exchange.transport.sbe.OrderUpdateDecoder;
-import com.exchange.transport.sbe.TradeDecoder;
 import java.io.DataInputStream;
 import java.io.OutputStream;
 import java.net.Socket;
@@ -16,7 +13,16 @@ import org.agrona.concurrent.UnsafeBuffer;
 
 /**
  * Local TCP gateway smoke client: sends a resting sell then a crossing buy and verifies
- * accepted/trade/update frames. Usage: GatewaySmokeClientMain <host> <port> [baseOrderId].
+ * that both requests are accepted into the Gateway→Aeron queue.
+ *
+ * <p>OrderAccepted 只代表请求已受理；真实成交/订单状态后续由订单状态回推链路发送。
+ * orderId 由系统内部生成并在 ORDER_ACCEPTED 帧中返回。</p>
+ *
+ * <pre>
+ * 用法：GatewaySmokeClientMain [host] [port] [symbolId]
+ *                            [sellerAccount] [buyerAccount] [price] [qty]
+ * 默认：127.0.0.1 9090 1 202 101 101 10
+ * </pre>
  */
 public final class GatewaySmokeClientMain {
 
@@ -26,7 +32,11 @@ public final class GatewaySmokeClientMain {
     public static void main(String[] args) throws Exception {
         String host = args.length > 0 ? args[0] : "127.0.0.1";
         int port = args.length > 1 ? Integer.parseInt(args[1]) : 9090;
-        long baseOrderId = args.length > 2 ? Long.parseLong(args[2]) : 1001L;
+        int symbolId = args.length > 2 ? Integer.parseInt(args[2]) : 1;
+        long sellerAccount = args.length > 3 ? Long.parseLong(args[3]) : 202L;
+        long buyerAccount = args.length > 4 ? Long.parseLong(args[4]) : 101L;
+        long price = args.length > 5 ? Long.parseLong(args[5]) : 101L;
+        long quantity = args.length > 6 ? Long.parseLong(args[6]) : 10L;
         try (Socket socket = new Socket(host, port)) {
             socket.setSoTimeout(8_000);
             OutputStream out = socket.getOutputStream();
@@ -34,25 +44,31 @@ public final class GatewaySmokeClientMain {
 
             long now = System.currentTimeMillis();
             write(out, GatewayFrames.TYPE_NEW_ORDER, GatewayFrames.encodeNewOrder(new OrderRequest(
-                    baseOrderId, 202L, 1, Side.SELL.code(), (byte) 0, 101L, 10L, "smoke-sell", now)));
-            List<Response> sell = read(in, 2);
+                    0L, sellerAccount, symbolId, Side.SELL.code(), (byte) 0,
+                    price, quantity, "smoke-sell", now)));
+            List<Response> sell = read(in, 1);
             require(sell.get(0).type == GatewayFrames.TYPE_ORDER_ACCEPTED, "sell accepted");
-            require(sell.get(1).type == GatewayFrames.TYPE_ORDER_UPDATE, "sell update");
+            long sellOrderId = acceptedOrderId(sell.get(0));
 
             write(out, GatewayFrames.TYPE_NEW_ORDER, GatewayFrames.encodeNewOrder(new OrderRequest(
-                    baseOrderId + 1L, 101L, 1, Side.BUY.code(), (byte) 0, 101L, 10L, "smoke-buy", now + 1)));
-            List<Response> buy = read(in, 3);
+                    0L, buyerAccount, symbolId, Side.BUY.code(), (byte) 0,
+                    price, quantity, "smoke-buy", now + 1)));
+            List<Response> buy = read(in, 1);
             require(buy.get(0).type == GatewayFrames.TYPE_ORDER_ACCEPTED, "buy accepted");
-            require(buy.get(1).type == GatewayFrames.TYPE_TRADE, "buy trade");
-            require(buy.get(2).type == GatewayFrames.TYPE_ORDER_UPDATE, "buy update");
-
-            TradeDecoder trade = tradeDecoder(buy.get(1).payload);
-            OrderUpdateDecoder update = updateDecoder(buy.get(2).payload);
-            require(trade.price() == 101L && trade.quantity() == 10L, "trade price/qty");
-            require(update.status() == com.exchange.transport.sbe.OrderStatus.FILLED, "buy filled");
-            System.out.printf("SMOKE_OK tradeId=%d price=%d qty=%d status=%s%n",
-                    trade.tradeId(), trade.price(), trade.quantity(), update.status());
+            long buyOrderId = acceptedOrderId(buy.get(0));
+            System.out.printf(
+                    "SMOKE_OK symbolId=%d sellOrderId=%d buyOrderId=%d accepted=2 "
+                            + "(order status will be pushed later)%n",
+                    symbolId, sellOrderId, buyOrderId);
         }
+    }
+
+    private static long acceptedOrderId(Response response) {
+        UnsafeBuffer buffer = new UnsafeBuffer(response.payload());
+        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+        OrderAcceptedDecoder decoder = new OrderAcceptedDecoder().wrap(
+                buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
+        return decoder.orderId();
     }
 
     private record Response(short type, byte[] payload) {
@@ -73,20 +89,6 @@ public final class GatewaySmokeClientMain {
             frames.add(new Response(type, payload));
         }
         return frames;
-    }
-
-    private static TradeDecoder tradeDecoder(byte[] payload) {
-        UnsafeBuffer buffer = new UnsafeBuffer(payload);
-        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
-        return new TradeDecoder().wrap(
-                buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
-    }
-
-    private static OrderUpdateDecoder updateDecoder(byte[] payload) {
-        UnsafeBuffer buffer = new UnsafeBuffer(payload);
-        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
-        return new OrderUpdateDecoder().wrap(
-                buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
     }
 
     private static void require(boolean condition, String message) {

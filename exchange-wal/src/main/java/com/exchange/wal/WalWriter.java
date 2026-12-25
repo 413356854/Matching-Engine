@@ -1,5 +1,7 @@
 package com.exchange.wal;
 
+import com.exchange.wal.metrics.QueueMetrics;
+import com.exchange.wal.metrics.QueueMetricsRegistry;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -14,11 +16,12 @@ import java.util.zip.CRC32C;
  * Single-writer WAL append log with fixed-size segments and group commit.
  * Not thread-safe; a shard must have exactly one writer thread.
  */
-public final class WalWriter implements AutoCloseable {
+public final class WalWriter implements AutoCloseable, QueueMetrics {
 
     private final Path dir;
     private final int shardId;
     private final WalConfig config;
+    private final String metricName;
     private final CRC32C crc32c = new CRC32C();
     private final byte[] headerBytes = new byte[WalFormat.HEADER_LENGTH];
     private final ByteBuffer headerBuffer = ByteBuffer.wrap(headerBytes).order(ByteOrder.LITTLE_ENDIAN);
@@ -30,7 +33,7 @@ public final class WalWriter implements AutoCloseable {
     private long segmentPosition;
     private long lastAppendedSequence;
     private long committedSequence;
-    private long pendingRecords;
+    private volatile long pendingRecords;
     private long pendingBytes;
     private long firstPendingNanos;
     private long lastForceDurationNanos;
@@ -44,6 +47,7 @@ public final class WalWriter implements AutoCloseable {
         this.dir = dir;
         this.shardId = shardId;
         this.config = config;
+        this.metricName = "wal-" + shardId;
         WalFiles.ensureDirectory(dir);
         List<Path> segments = WalFiles.segments(dir);
         if (segments.isEmpty()) {
@@ -67,6 +71,7 @@ public final class WalWriter implements AutoCloseable {
                 }
             }
         }
+        QueueMetricsRegistry.register(this);
     }
 
     private void openSegment(boolean truncateExisting) {
@@ -224,6 +229,7 @@ public final class WalWriter implements AutoCloseable {
             throw new UncheckedIOException("failed to close WAL segment", e);
         }
         closed = true;
+        QueueMetricsRegistry.unregister(metricName);
     }
 
     public Path dir() {
@@ -244,6 +250,21 @@ public final class WalWriter implements AutoCloseable {
 
     public long pendingRecords() {
         return pendingRecords;
+    }
+
+    @Override
+    public String name() {
+        return metricName;
+    }
+
+    @Override
+    public long size() {
+        return pendingRecords;
+    }
+
+    @Override
+    public int capacity() {
+        return config.batchRecords();
     }
 
     public long lastForceDurationNanos() {

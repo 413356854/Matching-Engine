@@ -1,0 +1,401 @@
+package com.exchange.common.rpc;
+
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Account WAL 入口的批量命令信封：Order Slot insert 线程把新单产出的冻结命令封装成批次
+ * 投递到 Account Freeze WAL 队列（3100）；update 线程把解冻（Release）与成交结算
+ * （SettleFill）按产出顺序合并封装成批次投递到 Account Settle WAL 队列（3101）。
+ *
+ * <p>批次内每条命令仍是原本的 {@link AccountCommandCodec} 编码；v2 批次头额外携带产生
+ * 该批命令的 Order 来源 {@code (orderSlot, lane, sequence)}，WAL / Account Slot 用于推进
+ * 各自独立的 applied 水位。旧 v1 批次（Admin 充值及滚动升级兼容）没有来源信息。</p>
+ *
+ * <pre>
+ * batch v1 := magic:int("ACMB") | version:short(1) | count:int
+ *          | count × (payloadLength:int | payload)
+ * batch v2 := magic:int("ACMB") | version:short(2)
+ *          | sourceOrderSlot:int | sourceLane:byte | sourceSequence:long | count:int
+ *          | count × (payloadLength:int | payload)
+ * </pre>
+ *
+ * <p>不带批次头的原始单条 Account 命令仍可由 WAL 兼容接收（例如旧版本进程滚动升级）。</p>
+ */
+public final class AccountCommandBatchCodec {
+
+    /** "ACMB" */
+    public static final int MAGIC = 0x41434D42;
+    /** 当前批量信封版本。 */
+    public static final short VERSION = 1;
+    /** 带 Order 来源进度元数据的批量信封版本。 */
+    public static final short SOURCE_VERSION = 2;
+    /** 批量信封固定头长度：magic | version | recordCount。 */
+    public static final int HEADER_LENGTH = 4 + 2 + 4;
+    /** v2 批量信封头长度：magic | version | orderSlot | lane | sequence | recordCount。 */
+    public static final int SOURCE_HEADER_LENGTH = 4 + 2 + 4 + 1 + 8 + 4;
+    /** 批次内单条命令的头长度：payloadLength。 */
+    public static final int RECORD_HEADER_LENGTH = 4;
+    /** 单个批次信封最多命令条数（与 Order 出站 1000 条切批一致，保证单条消息 ≤1000 条记录）。 */
+    public static final int MAX_RECORDS = BatchLimits.BATCH_MAX_RECORDS;
+
+    private AccountCommandBatchCodec() {
+    }
+
+    /** 产生本批 Account 命令的 Order 来源。 */
+    public record Source(int orderSlot, OrderSlotBatchCodec.Lane lane, long sequence) {
+        public Source {
+            if (orderSlot < 0) {
+                throw new IllegalArgumentException("orderSlot must be >= 0: " + orderSlot);
+            }
+            if (lane == null) {
+                throw new IllegalArgumentException("lane must not be null");
+            }
+            if (sequence < 0L) {
+                throw new IllegalArgumentException("sequence must be >= 0: " + sequence);
+            }
+        }
+    }
+
+    /** 解码后的批次：旧 v1 的 source 为 null，v2 必带来源。 */
+    public record DecodedBatch(Source source, List<byte[]> commands) {
+        public DecodedBatch {
+            commands = List.copyOf(commands);
+        }
+    }
+
+    private static void putHeader(ByteBuffer out, Source source, int count) {
+        out.putInt(MAGIC);
+        if (source == null) {
+            out.putShort(VERSION);
+            out.putInt(count);
+            return;
+        }
+        out.putShort(SOURCE_VERSION);
+        out.putInt(source.orderSlot());
+        out.put(source.lane().code());
+        out.putLong(source.sequence());
+        out.putInt(count);
+    }
+
+    private static int headerLength(Source source) {
+        return source == null ? HEADER_LENGTH : SOURCE_HEADER_LENGTH;
+    }
+
+    /**
+     * 编码一个非空命令批次。
+     *
+     * @param commands 按执行顺序排列的原始 Account 命令，不能为空且元素不能为 null
+     */
+    public static byte[] encode(List<byte[]> commands) {
+        return encode(commands, null);
+    }
+
+    /** 编码带 Order 来源进度的 v2 Account 命令批次。 */
+    public static byte[] encode(List<byte[]> commands, Source source) {
+        if (commands == null || commands.isEmpty()) {
+            throw new IllegalArgumentException("account command batch must not be empty");
+        }
+        if (commands.size() > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "account command batch exceeds " + MAX_RECORDS + ": " + commands.size());
+        }
+        long encodedBytes = headerLength(source);
+        for (byte[] command : commands) {
+            if (command == null) {
+                throw new IllegalArgumentException("account command must not be null");
+            }
+            encodedBytes += RECORD_HEADER_LENGTH + command.length;
+        }
+        if (encodedBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
+        }
+        byte[] bytes = new byte[(int) encodedBytes];
+        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        putHeader(out, source, commands.size());
+        for (byte[] command : commands) {
+            out.putInt(command.length);
+            out.put(command);
+        }
+        return bytes;
+    }
+
+    /**
+     * 直接把一组成交结算记录编码为批量命令信封，跳过逐条 {@link AccountCommandCodec#encodeSettleFill}
+     * 产生的中间 {@code byte[]}。每条记录的 payload 与单条编码字节完全一致，下游 WAL 解码流程不变。
+     *
+     * @param fills 按执行顺序排列的成交结算记录，不能为空且元素不能为 null
+     */
+    public static byte[] encodeSettleFills(List<AccountCommandCodec.SettleFill> fills) {
+        return encodeSettleFills(fills, null);
+    }
+
+    public static byte[] encodeSettleFills(
+            List<AccountCommandCodec.SettleFill> fills, Source source) {
+        if (fills == null || fills.isEmpty()) {
+            throw new IllegalArgumentException("account command batch must not be empty");
+        }
+        if (fills.size() > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "account command batch exceeds " + MAX_RECORDS + ": " + fills.size());
+        }
+        long encodedBytes = headerLength(source)
+                + (long) fills.size()
+                        * (RECORD_HEADER_LENGTH + AccountCommandCodec.SETTLE_FILL_LENGTH);
+        if (encodedBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
+        }
+        byte[] bytes = new byte[(int) encodedBytes];
+        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        putHeader(out, source, fills.size());
+        for (AccountCommandCodec.SettleFill fill : fills) {
+            if (fill == null) {
+                throw new IllegalArgumentException("account command must not be null");
+            }
+            out.putInt(AccountCommandCodec.SETTLE_FILL_LENGTH);
+            AccountCommandCodec.writeSettleFill(
+                    out,
+                    fill.userId(),
+                    fill.tradeId(),
+                    fill.orderId(),
+                    fill.debitAccountId(),
+                    fill.debitAmount(),
+                    fill.creditAccountId(),
+                    fill.creditAmount());
+        }
+        return bytes;
+    }
+
+    /**
+     * 直接把一组解冻/成交结算记录按产出顺序编码为批量命令信封（Account Settle WAL 3101），
+     * 跳过逐条 {@link AccountCommandCodec#encodeRelease}/{@link AccountCommandCodec#encodeSettleFill}
+     * 产生的中间 {@code byte[]}。列表顺序即命令顺序（Release 与 SettleFill 可混排），
+     * 每条记录的 payload 与单条编码字节完全一致，下游 WAL 解码流程不变。
+     *
+     * @param commands 按执行顺序排列的 {@link AccountCommandCodec.Release} 或
+     *                 {@link AccountCommandCodec.SettleFill} 记录，不能为空且元素不能为 null
+     */
+    public static byte[] encodeSettleCommands(
+            List<? extends AccountCommandCodec.Command> commands) {
+        return encodeSettleCommands(commands, null);
+    }
+
+    public static byte[] encodeSettleCommands(
+            List<? extends AccountCommandCodec.Command> commands, Source source) {
+        if (commands == null || commands.isEmpty()) {
+            throw new IllegalArgumentException("account command batch must not be empty");
+        }
+        if (commands.size() > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "account command batch exceeds " + MAX_RECORDS + ": " + commands.size());
+        }
+        long encodedBytes = headerLength(source);
+        for (AccountCommandCodec.Command command : commands) {
+            if (command == null) {
+                throw new IllegalArgumentException("account command must not be null");
+            }
+            encodedBytes += (long) RECORD_HEADER_LENGTH + settleCommandLength(command);
+        }
+        if (encodedBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
+        }
+        byte[] bytes = new byte[(int) encodedBytes];
+        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        putHeader(out, source, commands.size());
+        for (AccountCommandCodec.Command command : commands) {
+            switch (command) {
+                case AccountCommandCodec.Release release -> {
+                    out.putInt(AccountCommandCodec.RELEASE_LENGTH);
+                    AccountCommandCodec.writeRelease(
+                            out,
+                            release.userId(),
+                            release.orderId(),
+                            release.accountId(),
+                            release.amount());
+                }
+                case AccountCommandCodec.SettleFill fill -> {
+                    out.putInt(AccountCommandCodec.SETTLE_FILL_LENGTH);
+                    AccountCommandCodec.writeSettleFill(
+                            out,
+                            fill.userId(),
+                            fill.tradeId(),
+                            fill.orderId(),
+                            fill.debitAccountId(),
+                            fill.debitAmount(),
+                            fill.creditAccountId(),
+                            fill.creditAmount());
+                }
+                default -> throw new IllegalArgumentException(
+                        "not a release/settle-fill account command: " + command);
+            }
+        }
+        return bytes;
+    }
+
+    private static int settleCommandLength(AccountCommandCodec.Command command) {
+        return switch (command) {
+            case AccountCommandCodec.Release release -> AccountCommandCodec.RELEASE_LENGTH;
+            case AccountCommandCodec.SettleFill fill -> AccountCommandCodec.SETTLE_FILL_LENGTH;
+            default -> throw new IllegalArgumentException(
+                    "not a release/settle-fill account command: " + command);
+        };
+    }
+
+    /**
+     * 直接把一组冻结/解冻记录编码为批量命令信封，跳过逐条
+     * {@link AccountCommandCodec#encodeFreeze}/{@link AccountCommandCodec#encodeRelease} 产生的
+     * 中间 {@code byte[]}。列表顺序即命令顺序，每条记录的 payload 与单条编码字节完全一致，
+     * 下游 WAL 解码流程不变。
+     *
+     * @param commands 按执行顺序排列的 {@link AccountCommandCodec.Freeze} 或
+     *                 {@link AccountCommandCodec.Release} 记录，不能为空且元素不能为 null
+     */
+    public static byte[] encodeFreezeCommands(
+            List<? extends AccountCommandCodec.Command> commands) {
+        return encodeFreezeCommands(commands, null);
+    }
+
+    public static byte[] encodeFreezeCommands(
+            List<? extends AccountCommandCodec.Command> commands, Source source) {
+        if (commands == null || commands.isEmpty()) {
+            throw new IllegalArgumentException("account command batch must not be empty");
+        }
+        if (commands.size() > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "account command batch exceeds " + MAX_RECORDS + ": " + commands.size());
+        }
+        long encodedBytes = headerLength(source);
+        for (AccountCommandCodec.Command command : commands) {
+            if (command == null) {
+                throw new IllegalArgumentException("account command must not be null");
+            }
+            encodedBytes += (long) RECORD_HEADER_LENGTH + freezeCommandLength(command);
+        }
+        if (encodedBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
+        }
+        byte[] bytes = new byte[(int) encodedBytes];
+        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        putHeader(out, source, commands.size());
+        for (AccountCommandCodec.Command command : commands) {
+            switch (command) {
+                case AccountCommandCodec.Freeze freeze -> {
+                    out.putInt(AccountCommandCodec.FREEZE_LENGTH);
+                    AccountCommandCodec.writeFreeze(
+                            out,
+                            freeze.userId(),
+                            freeze.orderId(),
+                            freeze.freezeId(),
+                            freeze.symbolId(),
+                            freeze.accountId(),
+                            freeze.amount());
+                }
+                case AccountCommandCodec.Release release -> {
+                    out.putInt(AccountCommandCodec.RELEASE_LENGTH);
+                    AccountCommandCodec.writeRelease(
+                            out,
+                            release.userId(),
+                            release.orderId(),
+                            release.accountId(),
+                            release.amount());
+                }
+                default -> throw new IllegalArgumentException(
+                        "not a freeze/release account command: " + command);
+            }
+        }
+        return bytes;
+    }
+
+    private static int freezeCommandLength(AccountCommandCodec.Command command) {
+        return switch (command) {
+            case AccountCommandCodec.Freeze freeze -> AccountCommandCodec.FREEZE_LENGTH;
+            case AccountCommandCodec.Release release -> AccountCommandCodec.RELEASE_LENGTH;
+            default -> throw new IllegalArgumentException(
+                    "not a freeze/release account command: " + command);
+        };
+    }
+
+    /**
+     * 解码一个批量命令信封，返回其中的原始 Account 命令（顺序与发送批次一致）。
+     * 返回的 byte[] 可直接交给 {@link AccountCommandCodec#decode(byte[])} 或写入 WAL。
+     */
+    public static List<byte[]> decode(byte[] batch) {
+        return decodeBatch(batch).commands();
+    }
+
+    /** 解码并保留 v1/v2 来源信息；旧 v1 批次的 {@link DecodedBatch#source()} 为 null。 */
+    public static DecodedBatch decodeBatch(byte[] batch) {
+        if (batch == null || batch.length < HEADER_LENGTH) {
+            throw new IllegalArgumentException(
+                    "account command batch too short: " + (batch == null ? 0 : batch.length));
+        }
+        try {
+            ByteBuffer in = ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN);
+            int magic = in.getInt();
+            short version = in.getShort();
+            if (magic != MAGIC) {
+                throw new IllegalArgumentException(
+                        "invalid account command batch magic: 0x" + Integer.toHexString(magic));
+            }
+            if (version != VERSION && version != SOURCE_VERSION) {
+                throw new IllegalArgumentException(
+                        "unsupported account command batch version: " + version);
+            }
+            Source source = null;
+            if (version == SOURCE_VERSION) {
+                if (in.remaining() < Integer.BYTES + 1 + Long.BYTES) {
+                    throw new IllegalArgumentException(
+                            "account command batch source header truncated");
+                }
+                int orderSlot = in.getInt();
+                byte laneCode = in.get();
+                long sequence = in.getLong();
+                source = new Source(
+                        orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode), sequence);
+            }
+            int count = in.getInt();
+            if (count <= 0 || count > MAX_RECORDS
+                    || count > in.remaining() / RECORD_HEADER_LENGTH) {
+                throw new IllegalArgumentException(
+                        "invalid account command batch count: " + count);
+            }
+            List<byte[]> commands = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                if (in.remaining() < RECORD_HEADER_LENGTH) {
+                    throw new IllegalArgumentException("account command batch record header truncated");
+                }
+                int length = in.getInt();
+                if (length < 0 || length > in.remaining()) {
+                    throw new IllegalArgumentException(
+                            "invalid account command payload length: " + length);
+                }
+                byte[] command = new byte[length];
+                in.get(command);
+                commands.add(command);
+            }
+            if (in.hasRemaining()) {
+                throw new IllegalArgumentException(
+                        "account command batch has trailing bytes: " + in.remaining());
+            }
+            return new DecodedBatch(source, commands);
+        } catch (BufferUnderflowException e) {
+            throw new IllegalArgumentException("account command batch truncated", e);
+        }
+    }
+
+    /**
+     * 是否为批量命令信封。仅检查固定魔数，版本不匹配的信封会在 {@link #decode(byte[])}
+     * 中明确报错，而不会被误当成原始 Account 命令。
+     */
+    public static boolean isBatch(byte[] payload) {
+        return payload != null
+                && payload.length >= Integer.BYTES
+                && ((payload[0] & 0xFF) << 24
+                        | (payload[1] & 0xFF) << 16
+                        | (payload[2] & 0xFF) << 8
+                        | (payload[3] & 0xFF)) == MAGIC;
+    }
+}

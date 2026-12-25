@@ -1,7 +1,8 @@
 package com.exchange.account.event;
 
-import com.exchange.account.AccountResult;
 import com.exchange.account.partition.AccountEngine;
+import com.exchange.wal.metrics.QueueMetrics;
+import com.exchange.wal.metrics.QueueMetricsRegistry;
 import com.lmax.disruptor.BlockingWaitStrategy;
 import com.lmax.disruptor.InsufficientCapacityException;
 import com.lmax.disruptor.RingBuffer;
@@ -10,15 +11,17 @@ import com.lmax.disruptor.dsl.Disruptor;
 import com.lmax.disruptor.dsl.ProducerType;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Per-slot account Disruptor: multi-producer publishes, one consumer thread serializes all
  * account operations for accounts assigned to this slot index.
  */
-public final class AccountEventLoop implements AutoCloseable {
+public final class AccountEventLoop implements AutoCloseable, QueueMetrics {
 
     private final AccountEngine engine;
     private final int slotIndex;
+    private final String metricName;
     private final Disruptor<AccountEvent> disruptor;
     private final RingBuffer<AccountEvent> ringBuffer;
     private final AtomicReference<Thread> consumerThread = new AtomicReference<>();
@@ -37,6 +40,7 @@ public final class AccountEventLoop implements AutoCloseable {
         }
         this.engine = engine;
         this.slotIndex = slotIndex;
+        this.metricName = "account-slot-" + slotIndex;
         this.disruptor = new Disruptor<>(
                 AccountEvent::new,
                 capacity,
@@ -50,6 +54,7 @@ public final class AccountEventLoop implements AutoCloseable {
                 new BlockingWaitStrategy());
         this.disruptor.handleEventsWith(this::onEvent);
         this.ringBuffer = disruptor.getRingBuffer();
+        QueueMetricsRegistry.register(this);
     }
 
     public void start() {
@@ -59,33 +64,38 @@ public final class AccountEventLoop implements AutoCloseable {
         }
     }
 
-    public boolean tryPublishFreeze(
-            long accountId, long orderId, long freezeId, int assetId, long amount) {
-        return tryPublish(AccountEvent.FREEZE, accountId, orderId, freezeId, 0L, (byte) 0, assetId, amount);
+    public boolean tryPublishFreeze(long userId, long orderId, int accountId, long amount) {
+        return tryPublish(AccountEvent.FREEZE, userId, orderId, 0L, accountId, amount, 0, 0L);
     }
 
-    public boolean tryPublishRelease(long accountId, long orderId) {
-        return tryPublish(AccountEvent.RELEASE, accountId, orderId, 0L, 0L, (byte) 0, 0, 0L);
+    public boolean tryPublishRelease(long userId, long orderId, int accountId, long amount) {
+        return tryPublish(AccountEvent.RELEASE, userId, orderId, 0L, accountId, amount, 0, 0L);
     }
 
-    public boolean tryPublishSettleLeg(
-            long accountId, long tradeId, byte legType, long orderId, int assetId, long amount) {
-        return tryPublish(
-                AccountEvent.SETTLE_LEG, accountId, orderId, 0L, tradeId, legType, assetId, amount);
+    public boolean tryPublishSettle(
+            long userId,
+            long tradeId,
+            long orderId,
+            int debitAccountId,
+            long debitAmount,
+            int creditAccountId,
+            long creditAmount) {
+        return tryPublish(AccountEvent.SETTLE, userId, orderId, tradeId,
+                debitAccountId, debitAmount, creditAccountId, creditAmount);
     }
 
     private boolean tryPublish(
             byte eventType,
-            long accountId,
+            long userId,
             long orderId,
-            long freezeId,
             long tradeId,
-            byte legType,
-            int assetId,
-            long amount) {
-        if (engine.slotIndex(accountId) != slotIndex) {
+            int accountId,
+            long amount,
+            int creditAccountId,
+            long creditAmount) {
+        if (engine.slotIndex(userId) != slotIndex) {
             throw new IllegalArgumentException(
-                    "account " + accountId + " does not belong to slot " + slotIndex);
+                    "account " + userId + " does not belong to slot " + slotIndex);
         }
         final long sequence;
         try {
@@ -95,13 +105,13 @@ public final class AccountEventLoop implements AutoCloseable {
         }
         AccountEvent event = ringBuffer.get(sequence);
         event.eventType = eventType;
-        event.accountId = accountId;
+        event.userId = userId;
         event.orderId = orderId;
-        event.freezeId = freezeId;
         event.tradeId = tradeId;
-        event.legType = legType;
-        event.assetId = assetId;
+        event.accountId = accountId;
         event.amount = amount;
+        event.creditAccountId = creditAccountId;
+        event.creditAmount = creditAmount;
         ringBuffer.publish(sequence);
         return true;
     }
@@ -109,13 +119,16 @@ public final class AccountEventLoop implements AutoCloseable {
     private void onEvent(AccountEvent event, long sequence, boolean endOfBatch) {
         switch (event.eventType) {
             case AccountEvent.FREEZE ->
-                    engine.account(event.accountId)
-                            .freeze(event.orderId, event.freezeId, event.assetId, event.amount);
-            case AccountEvent.RELEASE -> engine.account(event.accountId).releaseOrder(event.orderId);
-            case AccountEvent.SETTLE_LEG ->
-                    engine.account(event.accountId)
-                            .settleLeg(event.tradeId, event.legType, event.orderId, event.assetId, event.amount);
+                    engine.freeze(event.userId, event.orderId, event.accountId, event.amount);
+            case AccountEvent.RELEASE ->
+                    engine.release(event.userId, event.orderId, event.accountId, event.amount);
+            case AccountEvent.SETTLE ->
+                    engine.settle(event.userId, event.tradeId, event.orderId,
+                            event.accountId, event.amount, event.creditAccountId, event.creditAmount);
             default -> rejectedCount.incrementAndGet();
+        }
+        if (endOfBatch) {
+            engine.flushFundsFlow();
         }
         processedCount.incrementAndGet();
     }
@@ -132,19 +145,32 @@ public final class AccountEventLoop implements AutoCloseable {
         return ringBuffer.getBufferSize();
     }
 
+    @Override
+    public String name() {
+        return metricName;
+    }
+
+    @Override
+    public long size() {
+        long cursor = ringBuffer.getCursor();
+        long minimum = ringBuffer.getMinimumGatingSequence();
+        return minimum < 0L ? cursor + 1L : Math.max(0L, cursor - minimum);
+    }
+
     public boolean awaitProcessed(long target, long timeoutMillis) {
         long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
         while (processedCount.get() < target) {
             if (System.nanoTime() > deadline) {
                 return false;
             }
-            Thread.onSpinWait();
+            LockSupport.parkNanos(200L);
         }
         return true;
     }
 
     @Override
     public void close() {
+        QueueMetricsRegistry.unregister(metricName);
         disruptor.halt();
         Thread thread = consumerThread.get();
         if (started && thread != null) {

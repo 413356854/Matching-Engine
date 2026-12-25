@@ -20,6 +20,8 @@ public final class OrderBook {
     private int freeTop;
     private int bidLevelCount;
     private int askLevelCount;
+    /** 盘口变更版本号：每次入档、出档或撮合减量递增，供盘口快照判断是否需要发布。 */
+    private long version;
 
     public OrderBook(OrderPool pool, int levelCapacity) {
         if (levelCapacity <= 0) {
@@ -49,6 +51,7 @@ public final class OrderBook {
             PriceLevel level = levels[levelSlot];
             if (level.price == order.price) {
                 appendToLevel(level, order, levelSlot);
+                version++;
                 return true;
             }
         }
@@ -66,6 +69,7 @@ public final class OrderBook {
             askLevelCount++;
         }
         appendToLevel(level, order, levelSlot);
+        version++;
         return true;
     }
 
@@ -76,6 +80,7 @@ public final class OrderBook {
         }
         PriceLevel level = levels[levelSlot];
         level.totalQuantity -= order.remainingQuantity();
+        version++;
         if (order.prevSlot >= 0) {
             pool.get(order.prevSlot).nextSlot = order.nextSlot;
         } else {
@@ -106,6 +111,7 @@ public final class OrderBook {
         int levelSlot = order.levelSlot;
         if (levelSlot >= 0) {
             levels[levelSlot].totalQuantity -= fillQuantity;
+            version++;
         }
         order.filledQuantity += fillQuantity;
         if (order.remainingQuantity() == 0) {
@@ -269,6 +275,11 @@ public final class OrderBook {
 
     public int levelCapacity() {
         return levels.length;
+    }
+
+    /** 盘口变更版本号（入档 / 出档 / 撮合减量都会递增）。 */
+    public long version() {
+        return version;
     }
 
     private static void checkLevelIndex(int index, int count) {

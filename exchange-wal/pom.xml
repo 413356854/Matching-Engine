@@ -13,7 +13,22 @@
     <name>exchange-wal</name>
 
     <dependencies>
-
+        <dependency>
+            <groupId>com.exchange</groupId>
+            <artifactId>exchange-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.exchange</groupId>
+            <artifactId>exchange-transport</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.lmax</groupId>
+            <artifactId>disruptor</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.aeron</groupId>
+            <artifactId>aeron-driver</artifactId>
+        </dependency>
     </dependencies>
 
 </project>

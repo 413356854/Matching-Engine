@@ -16,7 +16,7 @@ class OrderBookTest {
     private Order order(long price, long quantity, Side side) {
         Order order = pool.acquire();
         order.orderId = nextId++;
-        order.accountId = 1;
+        order.userId = 1;
         order.price = price;
         order.quantity = quantity;
         order.side = side.code();
@@ -110,6 +110,47 @@ class OrderBookTest {
         assertThat(book.bestBidQuantity()).isEqualTo(6L);
         book.fillOrder(bid, 6L);
         assertThat(bid.isFilled()).isTrue();
+        assertThat(book.bestBidPrice()).isEqualTo(-1L);
+    }
+
+    @Test
+    void aggregatesLevelQuantityAndTracksVersionOnAddRemoveAndFill() {
+        long initialVersion = book.version();
+        Order first = order(100L, 10L, Side.BUY);
+        Order second = order(100L, 15L, Side.BUY);
+        Order third = order(100L, 20L, Side.BUY);
+        book.addOrder(first);
+        book.addOrder(second);
+        book.addOrder(third);
+
+        // 入档累加：同价三笔挂单聚合为 45，订单数 3。
+        PriceLevel level = book.bestBidLevel();
+        assertThat(level.totalQuantity).isEqualTo(45L);
+        assertThat(level.orderCount).isEqualTo(3);
+        assertThat(book.version()).isGreaterThan(initialVersion);
+
+        long beforeFill = book.version();
+        // 撮合减量：部分成交只减数量，不减订单数。
+        book.fillOrder(first, 4L);
+        assertThat(book.bestBidLevel().totalQuantity).isEqualTo(41L);
+        assertThat(book.bestBidLevel().orderCount).isEqualTo(3);
+        assertThat(book.version()).isGreaterThan(beforeFill);
+
+        long beforeRemove = book.version();
+        // 出档累减：撤单后扣减该笔剩余数量并减少订单数。
+        book.removeOrder(second);
+        assertThat(book.bestBidLevel().totalQuantity).isEqualTo(26L);
+        assertThat(book.bestBidLevel().orderCount).isEqualTo(2);
+        assertThat(book.version()).isGreaterThan(beforeRemove);
+
+        long beforeCompleteFill = book.version();
+        book.fillOrder(first, 6L);
+        assertThat(book.bestBidLevel().totalQuantity).isEqualTo(20L);
+        assertThat(book.bestBidLevel().orderCount).isEqualTo(1);
+        assertThat(book.version()).isGreaterThan(beforeCompleteFill);
+
+        book.fillOrder(third, 20L);
+        assertThat(book.bidLevelCount()).isZero();
         assertThat(book.bestBidPrice()).isEqualTo(-1L);
     }
 }

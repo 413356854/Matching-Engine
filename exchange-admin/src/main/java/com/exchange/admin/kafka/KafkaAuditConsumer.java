@@ -63,14 +63,14 @@ public class KafkaAuditConsumer {
         OrderUpdateDecoder decoder = new OrderUpdateDecoder().wrap(
                 buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
         long quantity = decoder.filledQuantity() + decoder.remainingQuantity();
-        jdbc.sql("INSERT INTO order_audit(order_id, account_id, symbol, side, price, quantity, "
+        jdbc.sql("INSERT INTO order_audit(order_id, user_id, symbol, side, price, quantity, "
                         + "filled_quantity, status, created_at, updated_at) "
-                        + "VALUES (:orderId, :accountId, :symbol, 0, :price, :quantity, :filled, :status, "
+                        + "VALUES (:orderId, :userId, :symbol, 0, :price, :quantity, :filled, :status, "
                         + ":createdAt, :createdAt) "
                         + "ON DUPLICATE KEY UPDATE filled_quantity = VALUES(filled_quantity), "
                         + "status = VALUES(status), updated_at = VALUES(updated_at)")
                 .param("orderId", decoder.orderId())
-                .param("accountId", decoder.accountId())
+                .param("userId", decoder.userId())
                 .param("symbol", "SYMBOL-" + decoder.symbolId())
                 .param("price", decoder.price())
                 .param("quantity", quantity)

@@ -26,5 +26,10 @@
             <groupId>com.exchange</groupId>
             <artifactId>exchange-wal</artifactId>
         </dependency>
+        <!-- 备份模式内存记录明文 JSON 备份文件编解码 -->
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
     </dependencies>
 </project>

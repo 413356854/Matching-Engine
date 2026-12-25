@@ -1,4 +1,4 @@
 /**
- * 发送 FreezeRequest、处理 FreezeAck、冻结超时补偿。
+ * 发送 FreezeRequest、处理 FreezeAck 与冻结/解冻编排。
  */
 package com.exchange.order.freeze;

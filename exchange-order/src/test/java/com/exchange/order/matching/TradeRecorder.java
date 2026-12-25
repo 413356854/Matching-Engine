@@ -8,6 +8,7 @@ import java.util.List;
 public final class TradeRecorder implements TradeSink {
 
     public final List<long[]> trades = new ArrayList<>();
+    public final List<Long> closedOrderIds = new ArrayList<>();
 
     @Override
     public void onTrade(
@@ -19,6 +20,11 @@ public final class TradeRecorder implements TradeSink {
             long makerOrderId,
             byte takerSide) {
         trades.add(new long[] {tradeId, price, quantity, takerOrderId, makerOrderId, takerSide});
+    }
+
+    @Override
+    public void onOrderClosed(long orderId) {
+        closedOrderIds.add(orderId);
     }
 
     public int size() {

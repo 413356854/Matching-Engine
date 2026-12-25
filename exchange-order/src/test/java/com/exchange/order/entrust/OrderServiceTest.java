@@ -4,9 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
+import com.exchange.common.history.HistorySink;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.RejectReason;
 import com.exchange.common.market.Side;
+import com.exchange.order.entrust.impl.OrderServiceImpl;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -14,113 +19,122 @@ class OrderServiceTest {
 
     private static final int SYMBOL = 1;
 
-    private static final class MockAccountClient implements AccountClient {
-        byte freezeResult = OK;
-        byte releaseResult = OK;
-        byte settleResult = OK;
-        int freezeCalls;
-        int releaseCalls;
-        int settleCalls;
+    private record FreezeCmd(long userId, long orderId, int accountId, long amount) {
+    }
+
+    private record ReleaseCmd(long userId, long orderId, int accountId, long amount) {
+    }
+
+    private record SettleCmd(
+            long userId, long tradeId, long orderId,
+            int debitAccountId, long debitAmount, int creditAccountId, long creditAmount) {
+    }
+
+    private static final class RecordingAccountPort implements AsyncAccountPort {
+        final List<FreezeCmd> freezes = new ArrayList<>();
+        final List<ReleaseCmd> releases = new ArrayList<>();
+        final List<SettleCmd> settlements = new ArrayList<>();
 
         @Override
-        public byte freezeForOrder(
-                long accountId, long orderId, long freezeId, int symbolId, byte side, long price, long quantity) {
-            freezeCalls++;
-            return freezeResult;
+        public void freeze(
+                long userId, long orderId, long freezeId, int symbolId, int accountId, long amount) {
+            freezes.add(new FreezeCmd(userId, orderId, accountId, amount));
         }
 
         @Override
-        public byte releaseOrder(long accountId, long orderId) {
-            releaseCalls++;
-            return releaseResult;
+        public void release(long userId, long orderId, int accountId, long amount) {
+            releases.add(new ReleaseCmd(userId, orderId, accountId, amount));
         }
 
         @Override
-        public byte settleTrade(
-                long tradeId,
-                int symbolId,
-                long takerOrderId,
-                long makerOrderId,
-                long takerAccountId,
-                long makerAccountId,
-                long price,
-                long quantity,
-                byte takerSide) {
-            settleCalls++;
-            return settleResult;
+        public void settleFill(
+                long userId, long tradeId, long orderId,
+                int debitAccountId, long debitAmount, int creditAccountId, long creditAmount) {
+            settlements.add(new SettleCmd(
+                    userId, tradeId, orderId,
+                    debitAccountId, debitAmount, creditAccountId, creditAmount));
         }
     }
 
-    private final MockAccountClient account = new MockAccountClient();
-    private final OrderService service =
-            new OrderService(account, Map.of(SYMBOL, new OrderService.EngineSpec(1024, 1024)));
+    private final RecordingAccountPort account = new RecordingAccountPort();
+    private final Map<Long, OrderResult> results = new HashMap<>();
+    private final OrderService service = new OrderServiceImpl(
+            account, results::put,
+            Map.of(SYMBOL, new OrderService.EngineSpec(1024, 1024, 0, 1)),
+            HistorySink.NOOP);
+    private long nextCorrelation = 1_000L;
 
-    private static OrderRequest request(long orderId, long accountId, byte side, long price, long quantity) {
-        return new OrderRequest(orderId, accountId, SYMBOL, side, (byte) 0, price, quantity, "c-" + orderId, 1L);
+    private static OrderRequest request(
+            long orderId, long userId, byte side, long price, long quantity) {
+        return new OrderRequest(
+                orderId, userId, SYMBOL, side, (byte) 0, price, quantity, "c-" + orderId, 1L);
+    }
+
+    /** 提交并立即回成功冻结回执，返回下单受理结果。 */
+    private OrderResult submit(OrderRequest request) {
+        long correlationId = ++nextCorrelation;
+        service.submitAsync(request, correlationId);
+        service.onFreezeAck(
+                request.orderId(), request.orderId(), request.userId(), SYMBOL,
+                AsyncAccountPort.OK);
+        return results.get(correlationId);
     }
 
     @Test
     void restingOrderThenCrossingTradeSettlesAndReportsFill() {
-        OrderResult sell = service.submit(request(1L, 10L, Side.SELL.code(), 100L, 10L));
+        OrderResult sell = submit(request(1L, 10L, Side.SELL.code(), 100L, 10L));
         assertThat(sell.accepted()).isTrue();
         assertThat(sell.status()).isEqualTo(OrderStatus.NEW.code());
-        assertThat(account.freezeCalls).isEqualTo(1);
+        assertThat(account.freezes).hasSize(1);
+        assertThat(account.freezes.get(0)).isEqualTo(new FreezeCmd(10L, 1L, 0, 10L));
 
-        OrderResult buy = service.submit(request(2L, 20L, Side.BUY.code(), 100L, 4L));
+        OrderResult buy = submit(request(2L, 20L, Side.BUY.code(), 100L, 4L));
         assertThat(buy.accepted()).isTrue();
-        assertThat(buy.filledQuantity()).isEqualTo(4L);
-        assertThat(buy.status()).isEqualTo(OrderStatus.FILLED.code());
-        assertThat(buy.trades()).hasSize(1);
-        assertThat(buy.trades().get(0).price()).isEqualTo(100L);
-        assertThat(buy.trades().get(0).quantity()).isEqualTo(4L);
-        assertThat(account.settleCalls).isEqualTo(1);
+        assertThat(buy.status()).isEqualTo(OrderStatus.NEW.code());
+        assertThat(buy.trades()).isEmpty();
+        assertThat(account.settlements).hasSize(2);
+        long tradeId = account.settlements.get(0).tradeId();
+        assertThat(account.settlements.get(0))
+                .isEqualTo(new SettleCmd(20L, tradeId, 2L, 1, 400L, 0, 4L));
+        assertThat(account.settlements.get(1))
+                .isEqualTo(new SettleCmd(10L, tradeId, 1L, 0, 4L, 1, 400L));
         assertThat(service.hasSettlementFailure()).isFalse();
     }
 
     @Test
-    void duplicateSubmitIsIdempotent() {
-        OrderResult first = service.submit(request(3L, 10L, Side.BUY.code(), 99L, 5L));
-        int freezes = account.freezeCalls;
-        OrderResult duplicate = service.submit(request(3L, 10L, Side.BUY.code(), 99L, 5L));
-        assertThat(duplicate).isSameAs(first);
-        assertThat(account.freezeCalls).isEqualTo(freezes);
+    void submitDoesNotDeduplicateOrderIdInOrderModule() {
+        submit(request(3L, 10L, Side.BUY.code(), 99L, 5L));
+        // orderId 重复判断由外部接入模块负责；OrderService 每次都按新委托发起冻结。
+        submit(request(3L, 10L, Side.BUY.code(), 99L, 5L));
+        assertThat(account.freezes).hasSize(2);
     }
 
     @Test
     void insufficientFreezeRejectsOrder() {
-        account.freezeResult = AccountClient.INSUFFICIENT_FUNDS;
-        OrderResult result = service.submit(request(4L, 10L, Side.BUY.code(), 100L, 1L));
+        long correlationId = ++nextCorrelation;
+        service.submitAsync(request(4L, 10L, Side.BUY.code(), 100L, 1L), correlationId);
+        service.onFreezeAck(4L, 4L, 10L, SYMBOL, AsyncAccountPort.INSUFFICIENT_FUNDS);
+        OrderResult result = results.get(correlationId);
         assertThat(result.accepted()).isFalse();
         assertThat(result.reason()).isEqualTo(RejectReason.INSUFFICIENT_FUNDS.code());
     }
 
     @Test
-    void cancelAndExpireReleaseFrozenFunds() {
-        service.submit(request(5L, 10L, Side.SELL.code(), 101L, 5L));
-        OrderResult canceled = service.cancel(5L, 10L, SYMBOL);
+    void cancelReleasesFrozenFunds() {
+        submit(request(5L, 10L, Side.SELL.code(), 101L, 5L));
+        long correlationId = ++nextCorrelation;
+        service.cancelAsync(5L, 10L, SYMBOL, correlationId);
+        OrderResult canceled = results.get(correlationId);
         assertThat(canceled.accepted()).isTrue();
         assertThat(canceled.status()).isEqualTo(OrderStatus.CANCELED.code());
-        assertThat(account.releaseCalls).isEqualTo(1);
-
-        service.submit(request(6L, 10L, Side.SELL.code(), 102L, 5L));
-        OrderResult expired = service.expire(6L, 10L, SYMBOL);
-        assertThat(expired.accepted()).isTrue();
-        assertThat(expired.status()).isEqualTo(OrderStatus.CANCELED.code());
-        assertThat(account.releaseCalls).isEqualTo(2);
+        assertThat(account.releases).containsExactly(new ReleaseCmd(10L, 5L, 0, 5L));
     }
 
     @Test
-    void unknownCancelIsRejected() {
-        OrderResult result = service.cancel(999L, 10L, SYMBOL);
-        assertThat(result.accepted()).isFalse();
-        assertThat(result.reason()).isEqualTo(RejectReason.UNKNOWN_ORDER.code());
-    }
-
-    @Test
-    void settlementFailureIsExposed() {
-        account.settleResult = AccountClient.INSUFFICIENT_FROZEN;
-        service.submit(request(7L, 10L, Side.SELL.code(), 100L, 5L));
-        service.submit(request(8L, 20L, Side.BUY.code(), 100L, 5L));
-        assertThat(service.hasSettlementFailure()).isTrue();
+    void unknownCancelIsIgnored() {
+        long correlationId = ++nextCorrelation;
+        service.cancelAsync(999L, 10L, SYMBOL, correlationId);
+        assertThat(results).doesNotContainKey(correlationId);
+        assertThat(account.releases).isEmpty();
     }
 }

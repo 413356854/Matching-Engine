@@ -1,0 +1,50 @@
+package com.exchange.history;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.exchange.common.history.TradeHistoryRecord;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Test;
+
+class QuestDbTradeHistoryWriterTest {
+
+    @Test
+    void writesMatchingTradesAsIlpBatchToMfTrade() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicReference<String> received = new AtomicReference<>("");
+            Thread reader = new Thread(() -> {
+                try (Socket socket = server.accept()) {
+                    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                    socket.getInputStream().transferTo(buffer);
+                    received.set(buffer.toString(StandardCharsets.UTF_8));
+                } catch (IOException ignored) {
+                    // the assertion below fails on empty content
+                }
+            });
+            reader.setDaemon(true);
+            reader.start();
+            QuestDbConfig config = new QuestDbConfig(
+                    "127.0.0.1", 19000, 18812, server.getLocalPort(),
+                    "admin", "quest", "qdb_matching_flash",
+                    true, 1_024, 1, 50, 1_000, 200,
+                    Map.of(1, "BTCUSDT"), Map.of(0, "BTC", 1, "USDT"), false);
+            try (QuestDbTradeHistoryWriter writer = new QuestDbTradeHistoryWriter(config)) {
+                writer.write(List.of(new TradeHistoryRecord(
+                        11L, 1, 100L, 2L, 200L, 7L, 8L, (byte) 0,
+                        1_700_000_000_000_000L)));
+            }
+            reader.join(5_000L);
+
+            assertThat(received.get()).isEqualTo(
+                    "mf_trade,symbol=BTCUSDT,taker_side=BUY trade_id=11i,price=100i,quantity=2i,amount=200i,"
+                            + "taker_order_id=7i,maker_order_id=8i 1700000000000000000\n");
+        }
+    }
+}

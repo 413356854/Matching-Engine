@@ -4,12 +4,18 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
+    <!--
+      开发用单体构建（原父 POM 已备份为 pom.xml.bak）。
+      不搬动、不改写任何原模块源码和模块 POM：这里把所有模块的 src/main/java 作为
+      附加源码目录、把模块资源合并到同一个可执行 JAR，入口为 com.exchange.SingleApplication。
+      需要恢复微服务构建时，把本文件移走、把 pom.xml.bak 还原为 pom.xml 即可。
+    -->
     <groupId>com.exchange</groupId>
-    <artifactId>exchange-parent</artifactId>
+    <artifactId>exchange-monolith</artifactId>
     <version>1.0.0-SNAPSHOT</version>
-    <packaging>pom</packaging>
-    <name>exchange-parent</name>
-    <description>Matching Flash trading system parent (JDK 21 + Maven 3.9.11)</description>
+    <packaging>jar</packaging>
+    <name>exchange-monolith</name>
+    <description>Matching Flash trading system monolith (single JVM dev build, JDK 21 + Maven 3.9.11)</description>
 
     <properties>
         <!-- ===== 工具链基线：本机 Oracle JDK 21.0.9 + Apache Maven 3.9.11 ===== -->
@@ -18,7 +24,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
-        <!-- ===== 第三方版本（全部经官网/Central 2026-12-13 核实） ===== -->
+        <!-- ===== 第三方版本（沿用原父 POM） ===== -->
         <spring-boot.version>4.2.0</spring-boot.version>
         <netty.version>4.2.22.Final</netty.version>
         <aeron.version>1.54.4</aeron.version>
@@ -26,16 +32,10 @@
         <disruptor.version>4.0.0</disruptor.version>
         <sbe.version>1.42.1</sbe.version>
         <jmh.version>1.37</jmh.version>
-
-        <!--
-          MySQL 驱动版本覆盖说明：
-          Boot 4.2.0 BOM 托管 mysql-connector-j:26.10.0，但 26.10.0 仅支持 MySQL 8.4+；
-          本地开发库为 MySQL 8.0.17，因此显式覆盖为 9.7.0（9.x 最后一个支持 MySQL 8.0 的 GA）。
-          生产库升级到 MySQL 8.4 LTS 后，删除本覆盖并回归即可切回 BOM 版本。
-        -->
         <mysql-connector-j.version>9.7.0</mysql-connector-j.version>
+        <jjwt.version>0.12.6</jjwt.version>
 
-        <!-- ===== Maven 插件版本（Central 最新 stable，2026-12-13） ===== -->
+        <!-- ===== Maven 插件版本（沿用原父 POM） ===== -->
         <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
         <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
         <maven-jar-plugin.version>3.5.1</maven-jar-plugin.version>
@@ -47,93 +47,13 @@
         <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
         <exec-maven-plugin.version>3.8.0</exec-maven-plugin.version>
         <build-helper-maven-plugin.version>3.9.0</build-helper-maven-plugin.version>
-
-        <!-- 核心模块默认启用“禁 Spring”规则；admin/monitor 在各自 POM 中置为 true -->
-        <enforcer.ban.spring.skip>false</enforcer.ban.spring.skip>
     </properties>
-
-    <modules>
-        <module>exchange-common</module>
-        <module>exchange-transport</module>
-        <module>exchange-wal</module>
-        <module>exchange-order</module>
-        <module>exchange-account</module>
-        <module>exchange-shadow</module>
-        <module>exchange-gateway</module>
-        <module>exchange-marketdata</module>
-        <module>exchange-admin</module>
-        <module>exchange-monitor</module>
-        <module>exchange-bootstrap</module>
-    </modules>
 
     <dependencyManagement>
         <dependencies>
             <!--
-              1) 内部模块：统一由父 POM 管理版本。
-                 注意：必须在父 POM 中管理，否则子模块引用 com.exchange:* 时会因缺少 version 报错。
-                 所有模块版本必须与父 POM 一致（统一改 version 升级）。
-            -->
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-common</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-transport</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-wal</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-order</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-account</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-shadow</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-gateway</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-marketdata</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-admin</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-monitor</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.exchange</groupId>
-                <artifactId>exchange-bootstrap</artifactId>
-                <version>${project.version}</version>
-            </dependency>
-
-            <!--
-              2) Netty BOM 必须排在 Spring Boot BOM 之前：
-                 Maven 对多个 import BOM 的同名依赖以“先导入者为准”，
-                 这样 netty 使用 4.2.22.Final，而不是 Boot 4.2.0 默认的 4.2.20.Final。
+              Netty BOM 必须排在 Spring Boot BOM 之前：Maven 对多个 import BOM 的同名依赖
+              以“先导入者为准”，保证 netty 使用 4.2.22.Final。
             -->
             <dependency>
                 <groupId>io.netty</groupId>
@@ -143,7 +63,7 @@
                 <scope>import</scope>
             </dependency>
 
-            <!-- 3) Spring Boot BOM：统一管理 Spring/Jackson/Kafka/Micrometer/Hikari/JUnit/Flyway 等版本 -->
+            <!-- Spring Boot BOM：统一管理 Spring/Jackson/Kafka/Micrometer/Hikari/JUnit/Flyway 等版本 -->
             <dependency>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-dependencies</artifactId>
@@ -152,10 +72,7 @@
                 <scope>import</scope>
             </dependency>
 
-            <!--
-              4) 无官方 BOM 的组件：逐项锁定。
-                 特别注意：io.aeron:aeron-bom 在 Maven Central 不存在（404），不要照搬方案文档示例。
-            -->
+            <!-- 无官方 BOM 的组件：逐项锁定 -->
             <dependency>
                 <groupId>io.aeron</groupId>
                 <artifactId>aeron-client</artifactId>
@@ -169,6 +86,11 @@
             <dependency>
                 <groupId>io.aeron</groupId>
                 <artifactId>aeron-annotations</artifactId>
+                <version>${aeron.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.aeron</groupId>
+                <artifactId>aeron-archive</artifactId>
                 <version>${aeron.version}</version>
             </dependency>
             <dependency>
@@ -197,7 +119,7 @@
                 <version>${jmh.version}</version>
             </dependency>
 
-            <!-- 5) MySQL 驱动覆盖（原因见 properties 注释） -->
+            <!-- MySQL 驱动覆盖：Boot 4.2.0 托管 26.10.0，开发库为 MySQL 8.0.17，沿用 9.7.0 -->
             <dependency>
                 <groupId>com.mysql</groupId>
                 <artifactId>mysql-connector-j</artifactId>
@@ -206,8 +128,133 @@
         </dependencies>
     </dependencyManagement>
 
-    <!-- 全模块统一测试依赖：子模块无需重复声明 -->
+    <!-- 所有原模块的依赖并集（admin/monitor 的 Spring 依赖与核心模块的非 Spring 依赖在同一构建里） -->
     <dependencies>
+        <!-- Spring Boot（原 exchange-admin / exchange-monitor） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-flyway</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-mysql</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-crypto</artifactId>
+        </dependency>
+        <!-- 登录 JWT（HS256）签发与校验 -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>${jjwt.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- 核心模块：网络 / 消息 / 存储 / 日志 -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-handler</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-codec-base</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-codec-http</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-transport</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.agrona</groupId>
+            <artifactId>agrona</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.lmax</groupId>
+            <artifactId>disruptor</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.aeron</groupId>
+            <artifactId>aeron-client</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.aeron</groupId>
+            <artifactId>aeron-driver</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.aeron</groupId>
+            <artifactId>aeron-archive</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>uk.co.real-logic</groupId>
+            <artifactId>sbe-tool</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>jul-to-slf4j</artifactId>
+        </dependency>
+
+        <!-- 测试依赖（与原父 POM 及 admin/monitor 保持一致） -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
@@ -218,9 +265,38 @@
             <artifactId>assertj-core</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
+        <!--
+          admin 的 application.yml 留在 classpath 根（原 AdminApplication 直接可用）；
+          monitor 的 application.yml 同名但不能覆盖 admin 的配置，因此复制到独立目录，
+          由 SingleApplication 启动 monitor 子应用时通过 spring.config.location 引用。
+        -->
+        <resources>
+            <resource>
+                <directory>${project.basedir}/src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/exchange-admin/src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/exchange-bootstrap/src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/exchange-transport/src/main/resources</directory>
+            </resource>
+            <resource>
+                <directory>${project.basedir}/exchange-monitor/src/main/resources</directory>
+                <targetPath>monitor-config</targetPath>
+            </resource>
+        </resources>
+
         <pluginManagement>
             <plugins>
                 <plugin>
@@ -237,12 +313,7 @@
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>${maven-surefire-plugin.version}</version>
                     <configuration>
-                        <!--
-                          Aeron/Agrona 在 JDK 17+ 运行时需要 add-opens 参数（见 argLine）。
-                          同时限制 fork JVM 内存：本机 7.9GB + 页面文件 8GB，默认堆下 surefire fork
-                          会因提交内存不足而初始化失败（实测 G1 mark stack 分配失败）。
-                        -->
-                        <argLine>--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util.zip=ALL-UNNAMED -Xms32m -Xmx256m -Xss512k -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=128m -XX:ReservedCodeCacheSize=48m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1</argLine>
+                        <argLine>--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util.zip=ALL-UNNAMED -Xms32m -Xmx256m -Xss512k -XX:MaxMetaspaceSize=128m -XX:MaxDirectMemorySize=128m -XX:ReservedCodeCacheSize=48m -XX:+UseG1GC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1</argLine>
                         <useModulePath>false</useModulePath>
                     </configuration>
                 </plugin>
@@ -300,11 +371,11 @@
         </pluginManagement>
 
         <plugins>
+            <!-- 单体入口：将全部模块源码 + SBE 生成源码编译为同一个 JAR -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-enforcer-plugin</artifactId>
                 <executions>
-                    <!-- 规则一：工具链锁定（所有模块生效） -->
                     <execution>
                         <id>enforce-toolchain</id>
                         <goals><goal>enforce</goal></goals>
@@ -321,24 +392,103 @@
                             </rules>
                         </configuration>
                     </execution>
-                    <!-- 规则二：核心模块禁止依赖 Spring（admin/monitor 通过属性跳过） -->
+                </executions>
+            </plugin>
+
+            <!-- 沿用原 exchange-transport 的 SBE codec 生成流程 -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <executions>
                     <execution>
-                        <id>ban-spring-in-core</id>
-                        <goals><goal>enforce</goal></goals>
+                        <id>sbe-generate-codecs</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>java</goal></goals>
                         <configuration>
-                            <skip>${enforcer.ban.spring.skip}</skip>
-                            <rules>
-                                <bannedDependencies>
-                                    <searchTransitive>true</searchTransitive>
-                                    <message>核心模块禁止依赖 Spring；Spring 只允许出现在 exchange-admin / exchange-monitor</message>
-                                    <excludes>
-                                        <exclude>org.springframework:*</exclude>
-                                        <exclude>org.springframework.boot:*</exclude>
-                                        <exclude>org.springframework.data:*</exclude>
-                                    </excludes>
-                                </bannedDependencies>
-                            </rules>
+                            <mainClass>uk.co.real_logic.sbe.SbeTool</mainClass>
+                            <classpathScope>compile</classpathScope>
+                            <systemProperties>
+                                <systemProperty>
+                                    <key>sbe.target.language</key>
+                                    <value>Java</value>
+                                </systemProperty>
+                                <systemProperty>
+                                    <key>sbe.output.dir</key>
+                                    <value>${project.build.directory}/generated-sources/sbe</value>
+                                </systemProperty>
+                                <systemProperty>
+                                    <key>sbe.generate.ir</key>
+                                    <value>false</value>
+                                </systemProperty>
+                            </systemProperties>
+                            <arguments>
+                                <argument>${project.basedir}/exchange-transport/src/main/resources/sbe/exchange-messages.xml</argument>
+                            </arguments>
                         </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>add-monolith-sources</id>
+                        <phase>generate-sources</phase>
+                        <goals><goal>add-source</goal></goals>
+                        <configuration>
+                            <sources>
+                                <source>${project.build.directory}/generated-sources/sbe</source>
+                                <source>${project.basedir}/exchange-common/src/main/java</source>
+                                <source>${project.basedir}/exchange-transport/src/main/java</source>
+                                <source>${project.basedir}/exchange-wal/src/main/java</source>
+                                <source>${project.basedir}/exchange-order/src/main/java</source>
+                                <source>${project.basedir}/exchange-account/src/main/java</source>
+                                <source>${project.basedir}/exchange-shadow/src/main/java</source>
+                                <source>${project.basedir}/exchange-gateway/src/main/java</source>
+                                <source>${project.basedir}/exchange-marketdata/src/main/java</source>
+                                <source>${project.basedir}/exchange-websocket/src/main/java</source>
+                                <source>${project.basedir}/exchange-history/src/main/java</source>
+                                <source>${project.basedir}/exchange-admin/src/main/java</source>
+                                <source>${project.basedir}/exchange-monitor/src/main/java</source>
+                                <source>${project.basedir}/exchange-bootstrap/src/main/java</source>
+                            </sources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+              压测/冒烟工具（MainchainLoadTestMain、BatchTestLoadMain 等）通过
+              target\classes + target\dist\lib\* 启动，沿用原 exchange-bootstrap 的分发方式。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>copy-runtime-dependencies</id>
+                        <phase>package</phase>
+                        <goals><goal>copy-dependencies</goal></goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/dist/lib</outputDirectory>
+                            <includeScope>runtime</includeScope>
+                            <overWriteReleases>false</overWriteReleases>
+                            <overWriteSnapshots>true</overWriteSnapshots>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <mainClass>com.exchange.SingleApplication</mainClass>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals><goal>repackage</goal></goals>
                     </execution>
                 </executions>
             </plugin>

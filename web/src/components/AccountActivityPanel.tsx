@@ -1,0 +1,488 @@
+import { useMemo, useState } from 'react';
+import {
+  ApiError,
+  cancelOrder as cancelOrderApi,
+  compactSymbol,
+  type FundsFlow,
+  type OrderHistory,
+  type OrderStatus,
+  type OrderView,
+  type TradingPair,
+  type UserTrade,
+} from '../api';
+import { describeError } from '../errors';
+import {
+  formatDateTime,
+  formatDateTimeMs,
+  formatDisplayUnits,
+  formatPrice,
+  formatQuantity,
+  formatUnits,
+} from '../format';
+import { RefreshIcon } from './icons';
+import type { ToastKind } from './ToastStack';
+
+interface AccountActivityPanelProps {
+  pairs: TradingPair[];
+  orders: OrderView[];
+  ordersError: string | null;
+  history: OrderHistory[];
+  historyError: string | null;
+  trades: UserTrade[];
+  tradesError: string | null;
+  flows: FundsFlow[];
+  flowsError: string | null;
+  currencyScales: Record<string, number>;
+  currencyDisplayScales: Record<string, number>;
+  userId: number;
+  onOrderCanceled: () => void;
+  /** 手动刷新当前委托、历史委托、历史成交与历史流水。 */
+  onRefreshActivity: () => Promise<void>;
+  notify: (kind: ToastKind, text: string) => void;
+}
+
+type ActivityTab = 'orders' | 'history' | 'trades' | 'flows';
+
+const HISTORY_STATUS_LABEL: Partial<Record<OrderStatus, string>> = {
+  FILLED: '撮合完成',
+  PARTIALLY_FILLED: '部分成交',
+  CANCELED: '已撤销',
+  REJECTED: '已拒绝',
+};
+
+const STATUS_LABEL: Record<OrderStatus, string> = {
+  FREEZE_PENDING: '等待冻结',
+  NEW: '撮合中',
+  PARTIALLY_FILLED: '部分成交',
+  FILLED: '已成交',
+  CANCELED: '已撤销',
+  REJECTED: '已拒绝',
+};
+
+const STATUS_CLASS: Record<OrderStatus, string> = {
+  FREEZE_PENDING: 'pending',
+  NEW: 'live',
+  PARTIALLY_FILLED: 'partial',
+  FILLED: 'done',
+  CANCELED: 'flat',
+  REJECTED: 'down',
+};
+
+/** Matching Flash 资金流水类型：充值/解冻为资金增加，冻结为占用，结算（扣冻结/入账）不标方向。 */
+function flowDirection(op: string): 'up' | 'down' | 'flat' {
+  if (op === 'DEPOSIT' || op === 'RELEASE') {
+    return 'up';
+  }
+  if (op === 'FREEZE') {
+    return 'down';
+  }
+  return 'flat';
+}
+
+function flowSign(op: string): string {
+  const direction = flowDirection(op);
+  return direction === 'up' ? '+' : direction === 'down' ? '−' : '';
+}
+
+export function AccountActivityPanel({
+  pairs,
+  orders,
+  ordersError,
+  history,
+  historyError,
+  trades,
+  tradesError,
+  flows,
+  flowsError,
+  currencyScales,
+  currencyDisplayScales,
+  userId,
+  onOrderCanceled,
+  onRefreshActivity,
+  notify,
+}: AccountActivityPanelProps) {
+  const [tab, setTab] = useState<ActivityTab>('orders');
+  const [cancelingOrderId, setCancelingOrderId] = useState<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const pairMap = useMemo(
+    () => new Map(pairs.map((item) => [item.symbol, item])),
+    [pairs],
+  );
+  const pairByCompact = useMemo(
+    () => new Map(pairs.map((item) => [compactSymbol(item.symbol), item])),
+    [pairs],
+  );
+  const findPair = (symbol: string): TradingPair | undefined =>
+    pairMap.get(symbol) ?? pairByCompact.get(compactSymbol(symbol));
+
+  // 与 Order 状态机一致：已冻结进入撮合（NEW）或部分成交的委托可以撤单；
+  // FREEZE_PENDING 仍在冻结回执途中，等待即可。
+  const cancelable = (order: OrderView) =>
+    order.status === 'NEW' || order.status === 'PARTIALLY_FILLED';
+
+  const handleCancel = async (order: OrderView) => {
+    if (cancelingOrderId !== null) {
+      return;
+    }
+    setCancelingOrderId(order.orderId);
+    try {
+      const response = await cancelOrderApi({
+        requestId: crypto.randomUUID(),
+        userId,
+        symbol: order.symbol,
+        orderId: order.orderId,
+      });
+      if (!response.success) {
+        throw new ApiError(response.reason ?? 'CANCEL_REJECTED', 400, response);
+      }
+      notify('success', `撤单指令已提交：#${order.orderId}`);
+      onOrderCanceled();
+    } catch (error) {
+      notify('error', describeError(error));
+    } finally {
+      setCancelingOrderId(null);
+    }
+  };
+
+  const handleRefresh = async () => {
+    if (refreshing) {
+      return;
+    }
+    setRefreshing(true);
+    try {
+      await onRefreshActivity();
+    } catch {
+      // 各列表的加载错误会显示在对应面板的空状态里。
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const count =
+    tab === 'orders'
+      ? orders.length
+      : tab === 'history'
+        ? history.length
+        : tab === 'trades'
+          ? trades.length
+          : flows.length;
+  const error =
+    tab === 'orders'
+      ? ordersError
+      : tab === 'history'
+        ? historyError
+        : tab === 'trades'
+          ? tradesError
+          : flowsError;
+
+  return (
+    <section className="panel open-orders-panel">
+      <div className="panel-header book-trades-header">
+        <div
+          className="book-trades-tabs"
+          role="tablist"
+          aria-label="当前委托、历史委托、历史成交与历史流水"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'orders'}
+            className={`book-trades-tab ${tab === 'orders' ? 'active' : ''}`}
+            onClick={() => setTab('orders')}
+          >
+            当前委托
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'history'}
+            className={`book-trades-tab ${tab === 'history' ? 'active' : ''}`}
+            onClick={() => setTab('history')}
+          >
+            历史委托
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'trades'}
+            className={`book-trades-tab ${tab === 'trades' ? 'active' : ''}`}
+            onClick={() => setTab('trades')}
+          >
+            历史成交
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'flows'}
+            className={`book-trades-tab ${tab === 'flows' ? 'active' : ''}`}
+            onClick={() => setTab('flows')}
+          >
+            历史流水
+          </button>
+        </div>
+
+        <div className="open-orders-meta">
+          <span className="orders-count">{count}</span>
+          <button
+            type="button"
+            className="activity-refresh"
+            disabled={refreshing}
+            onClick={() => void handleRefresh()}
+            title="手动刷新当前委托、历史委托、历史成交与历史流水"
+          >
+            <RefreshIcon spinning={refreshing} />
+            {refreshing ? '刷新中…' : '刷新'}
+          </button>
+        </div>
+      </div>
+
+      <div className="orders-scroll">
+        {tab === 'orders' ? (
+          <table className="orders-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>交易对</th>
+                <th>方向</th>
+                <th className="align-right">价格</th>
+                <th className="align-right">数量</th>
+                <th className="align-right">已成交</th>
+                <th>状态</th>
+                <th className="align-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {orders.map((order) => {
+                const orderPair = findPair(order.symbol);
+                const priceScale = orderPair?.priceScale ?? 0;
+                const quantityScale = orderPair?.quantityScale ?? 0;
+                const side = order.side === 'BUY' ? 'up' : 'down';
+                return (
+                  <tr
+                    key={order.orderId}
+                    className="order-row"
+                    title={`orderId: ${order.orderId} · ${formatDateTime(order.createdAt)}`}
+                  >
+                    <td className="mono muted">{formatDateTime(order.createdAt)}</td>
+                    <td>{orderPair?.symbol ?? order.symbol}</td>
+                    <td>
+                      <span className={`side-pill ${side}`}>
+                        {order.side === 'BUY' ? '买入' : '卖出'}
+                      </span>
+                    </td>
+                    <td className="mono align-right">
+                      {order.type === 'MARKET'
+                        ? '市价'
+                        : formatPrice(order.price, priceScale)}
+                    </td>
+                    <td className="mono align-right">
+                      {formatQuantity(order.quantity, quantityScale)}
+                    </td>
+                    <td className="mono align-right">
+                      {formatQuantity(order.filledQuantity, quantityScale)}
+                    </td>
+                    <td>
+                      <span className={`order-status ${STATUS_CLASS[order.status]}`}>
+                        {STATUS_LABEL[order.status]}
+                      </span>
+                    </td>
+                    <td className="align-right">
+                      <button
+                        type="button"
+                        className="cancel-order-button"
+                        disabled={!cancelable(order) || cancelingOrderId !== null}
+                        onClick={() => void handleCancel(order)}
+                        title={
+                          cancelable(order)
+                            ? '撤销该委托并解冻剩余资金'
+                            : order.status === 'FREEZE_PENDING'
+                              ? '等待资金冻结完成，暂不能撤单'
+                              : '当前状态不可撤单'
+                        }
+                      >
+                        {cancelingOrderId === order.orderId ? '撤单中…' : '撤单'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        ) : tab === 'history' ? (
+          <table className="orders-table">
+            <thead>
+              <tr>
+                <th>成交/撤单时间</th>
+                <th>交易对</th>
+                <th>方向</th>
+                <th className="align-right">价格</th>
+                <th className="align-right">数量</th>
+                <th className="align-right">已成交</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((order) => {
+                const orderPair = findPair(order.symbol);
+                const priceScale = orderPair?.priceScale ?? order.priceScale;
+                const quantityScale = orderPair?.quantityScale ?? order.baseRawScale;
+                const side = order.side === 'BUY' ? 'up' : 'down';
+                const statusLabel =
+                  HISTORY_STATUS_LABEL[order.status] ??
+                  STATUS_LABEL[order.status] ??
+                  order.status;
+                const statusClass = STATUS_CLASS[order.status] ?? 'flat';
+                return (
+                  <tr
+                    key={order.orderId}
+                    className="order-row"
+                    title={`orderId: ${order.orderId}\n创建 ${formatDateTime(
+                      order.createdAt,
+                    )} · 终态 ${formatDateTime(order.finalAt)}`}
+                  >
+                    <td className="mono muted">{formatDateTime(order.finalAt)}</td>
+                    <td>{orderPair?.symbol ?? order.symbol}</td>
+                    <td>
+                      <span className={`side-pill ${side}`}>
+                        {order.side === 'BUY' ? '买入' : '卖出'}
+                      </span>
+                    </td>
+                    <td className="mono align-right">
+                      {order.type === 'MARKET'
+                        ? '市价'
+                        : formatPrice(order.price, priceScale)}
+                    </td>
+                    <td className="mono align-right">
+                      {formatQuantity(order.quantity, quantityScale)}
+                    </td>
+                    <td className="mono align-right">
+                      {formatQuantity(order.filledQuantity, quantityScale)}
+                    </td>
+                    <td>
+                      <span className={`order-status ${statusClass}`}>
+                        {statusLabel}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        ) : tab === 'trades' ? (
+          <table className="orders-table trade-history-table">
+            <thead>
+              <tr>
+                <th className="align-right">价格</th>
+                <th className="align-right">数量</th>
+                <th className="align-right">成交额</th>
+                <th>成交时间</th>
+                <th>交易对</th>
+                <th>方向</th>
+                <th>角色</th>
+              </tr>
+            </thead>
+            <tbody>
+              {trades.map((trade) => {
+                const tradePair = findPair(trade.symbol);
+                const priceScale = tradePair?.priceScale ?? 0;
+                const quantityScale = tradePair?.quantityScale ?? 0;
+                const quoteCurrency =
+                  tradePair?.quoteCurrency ?? trade.symbol.split('-')[1] ?? '';
+                const amountRawScale = currencyScales[quoteCurrency] ?? 0;
+                return (
+                  <tr
+                    key={`${trade.tradeId}-${trade.orderId}`}
+                    className="order-row"
+                    title={`tradeId: ${trade.tradeId}\norderId: ${trade.orderId}\n对手单: ${trade.counterOrderId}\n${trade.role}`}
+                  >
+                    <td className="mono align-right">
+                      {formatPrice(trade.price, priceScale)}
+                    </td>
+                    <td className="mono align-right">
+                      {formatQuantity(trade.quantity, quantityScale)}
+                    </td>
+                    <td className="mono align-right">
+                      {formatDisplayUnits(trade.amount, amountRawScale, priceScale)}
+                    </td>
+                    <td className="mono muted">{formatDateTime(trade.executedAt)}</td>
+                    <td>{tradePair?.symbol ?? trade.symbol}</td>
+                    <td>
+                      {trade.side ? (
+                        <span className={`side-pill ${trade.side === 'BUY' ? 'up' : 'down'}`}>
+                          {trade.side === 'BUY' ? '买入' : '卖出'}
+                        </span>
+                      ) : (
+                        <span className="muted">--</span>
+                      )}
+                    </td>
+                    <td>
+                      <span className="admin-type">{trade.role}</span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        ) : (
+          <table className="orders-table flow-history-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>币种</th>
+                <th>日志类型</th>
+                <th className="align-right">金额</th>
+                <th className="align-right">可用余额</th>
+                <th className="align-right">冻结余额</th>
+              </tr>
+            </thead>
+            <tbody>
+              {flows.map((flow) => {
+                const rawScale = currencyScales[flow.currency] ?? 0;
+                const displayScale = currencyDisplayScales[flow.currency] ?? rawScale;
+                const direction = flowDirection(flow.op);
+                return (
+                  <tr
+                    key={`${flow.eventId}-${flow.occurredAt}`}
+                    className="order-row"
+                    title={`eventId: ${flow.eventId}${flow.requestId ? `\n${flow.requestId}` : ''}`}
+                  >
+                    <td className="mono muted">{formatDateTimeMs(flow.occurredAt)}</td>
+                    <td>{flow.currency}</td>
+                    <td>
+                      <span className="admin-type">{flow.logDesc}</span>
+                    </td>
+                    <td className={`mono align-right flow-amount ${direction}`}>
+                      {flowSign(flow.op)}
+                      {formatDisplayUnits(flow.amount, rawScale, displayScale)}
+                    </td>
+                    <td className="mono align-right" title={`可用余额 ${flow.availableAfter}（最小单位）`}>
+                      {formatDisplayUnits(flow.availableAfter, rawScale, displayScale)}
+                    </td>
+                    <td className="mono align-right" title={`冻结余额 ${flow.frozenAfter}（最小单位）`}>
+                      {formatDisplayUnits(flow.frozenAfter, rawScale, displayScale)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+
+        {count === 0 && (
+          <div className="empty-hint orders-empty">
+            {error
+              ? error
+              : tab === 'orders'
+                ? '暂无当前委托。下单成功后会自动出现在这里。'
+                : tab === 'history'
+                  ? '暂无历史委托。撤单或撮合完成的委托会异步归档到这里（需 history 服务与 QuestDB）。'
+                  : tab === 'trades'
+                    ? '暂无历史成交。撮合产生的成交会异步归档到这里（需 history 服务与 QuestDB）。'
+                    : '暂无历史流水。充值、冻结或成交产生的流水会异步归档到这里（需 history 服务与 QuestDB）。'}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

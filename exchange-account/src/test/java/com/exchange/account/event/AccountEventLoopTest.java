@@ -3,16 +3,13 @@ package com.exchange.account.event;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.account.partition.AccountEngine;
-import com.exchange.account.settlement.SymbolAssets;
-import com.exchange.common.market.Side;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.Test;
 
 class AccountEventLoopTest {
 
     private AccountEngine engine() {
-        SymbolAssets assets = new SymbolAssets(2, 2);
-        assets.register(1, 0, 1);
-        return new AccountEngine(16, 2, 2, assets, 512, 4_096);
+        return new AccountEngine(2, 2);
     }
 
     @Test
@@ -21,12 +18,12 @@ class AccountEventLoopTest {
         engine.deposit(2L, 0, 1_000L); // account 2 -> slot 0
         try (AccountEventLoop loop = new AccountEventLoop(engine, 0, 64)) {
             loop.start();
-            assertThat(loop.tryPublishFreeze(2L, 1L, 11L, 0, 400L)).isTrue();
+            assertThat(loop.tryPublishFreeze(2L, 1L, 0, 400L)).isTrue();
             assertThat(loop.awaitProcessed(1L, 5_000L)).isTrue();
             assertThat(engine.account(2L).frozen(0)).isEqualTo(400L);
             assertThat(engine.account(2L).available(0)).isEqualTo(600L);
 
-            assertThat(loop.tryPublishRelease(2L, 1L)).isTrue();
+            assertThat(loop.tryPublishRelease(2L, 1L, 0, 400L)).isTrue();
             assertThat(loop.awaitProcessed(2L, 5_000L)).isTrue();
             assertThat(engine.account(2L).frozen(0)).isZero();
             assertThat(engine.account(2L).available(0)).isEqualTo(1_000L);
@@ -40,9 +37,9 @@ class AccountEventLoopTest {
         AccountEventLoop loop = new AccountEventLoop(engine, 0, 8);
         try {
             for (int i = 0; i < 8; i++) {
-                assertThat(loop.tryPublishFreeze(2L, i + 1L, i + 1L, 0, 1L)).isTrue();
+                assertThat(loop.tryPublishFreeze(2L, i + 1L, 0, 1L)).isTrue();
             }
-            assertThat(loop.tryPublishFreeze(2L, 99L, 99L, 0, 1L)).isFalse();
+            assertThat(loop.tryPublishFreeze(2L, 99L, 0, 1L)).isFalse();
         } finally {
             loop.close();
         }
@@ -69,12 +66,12 @@ class AccountEventLoopTest {
         }
     }
 
-    private static Thread publisher(AccountEventLoop loop, long accountId) {
+    private static Thread publisher(AccountEventLoop loop, long userId) {
         return new Thread(() -> {
             for (int i = 0; i < 100; i++) {
-                long sequence = accountId * 1_000L + i;
-                while (!loop.tryPublishFreeze(accountId, sequence, sequence, 0, 10L)) {
-                    Thread.onSpinWait();
+                long sequence = userId * 1_000L + i;
+                while (!loop.tryPublishFreeze(userId, sequence, 0, 10L)) {
+                    LockSupport.parkNanos(200L);
                 }
             }
         });
@@ -83,8 +80,8 @@ class AccountEventLoopTest {
     @Test
     void parallelSlotsProcessIndependently() throws Exception {
         AccountEngine engine = engine();
-        for (long accountId = 1; accountId <= 4; accountId++) {
-            engine.deposit(accountId, 0, 10_000L);
+        for (long userId = 1; userId <= 4; userId++) {
+            engine.deposit(userId, 0, 10_000L);
         }
         try (AccountEventLoop slot0 = new AccountEventLoop(engine, 0, 128);
                 AccountEventLoop slot1 = new AccountEventLoop(engine, 1, 128)) {
@@ -93,21 +90,21 @@ class AccountEventLoopTest {
             // accounts 2,4 -> slot 0; accounts 1,3 -> slot 1
             Thread slot0Publisher = new Thread(() -> {
                 for (int i = 1; i <= 50; i++) {
-                    while (!slot0.tryPublishFreeze(2L, i, i, 0, 5L)) {
-                        Thread.onSpinWait();
+                    while (!slot0.tryPublishFreeze(2L, i, 0, 5L)) {
+                        LockSupport.parkNanos(200L);
                     }
-                    while (!slot0.tryPublishFreeze(4L, 1_000L + i, 1_000L + i, 0, 5L)) {
-                        Thread.onSpinWait();
+                    while (!slot0.tryPublishFreeze(4L, 1_000L + i, 0, 5L)) {
+                        LockSupport.parkNanos(200L);
                     }
                 }
             });
             Thread slot1Publisher = new Thread(() -> {
                 for (int i = 1; i <= 50; i++) {
-                    while (!slot1.tryPublishFreeze(1L, i, i, 0, 5L)) {
-                        Thread.onSpinWait();
+                    while (!slot1.tryPublishFreeze(1L, i, 0, 5L)) {
+                        LockSupport.parkNanos(200L);
                     }
-                    while (!slot1.tryPublishFreeze(3L, 1_000L + i, 1_000L + i, 0, 5L)) {
-                        Thread.onSpinWait();
+                    while (!slot1.tryPublishFreeze(3L, 1_000L + i, 0, 5L)) {
+                        LockSupport.parkNanos(200L);
                     }
                 }
             });

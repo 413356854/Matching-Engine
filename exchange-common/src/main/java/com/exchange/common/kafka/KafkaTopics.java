@@ -16,7 +16,7 @@ public final class KafkaTopics {
 
     /** Allowed business modules (must stay in sync with the development plan, section 4.8). */
     public static final Set<String> MODULES =
-            Set.of("account", "order", "trade", "marketdata", "audit", "admin");
+            Set.of("account", "order", "trade", "marketdata", "audit", "history", "admin");
 
     private static final Pattern ROOT_PREFIX_PATTERN = Pattern.compile("[a-z][a-z0-9]*\\.");
     private static final Pattern NAME_PATTERN = Pattern.compile("[a-z0-9]+(\\.[a-z0-9]+)*");
@@ -65,6 +65,10 @@ public final class KafkaTopics {
 
     public String auditOperations() {
         return topic("audit", "operations");
+    }
+
+    public String historyEvents() {
+        return topic("history", "events");
     }
 
     public String adminDlq() {

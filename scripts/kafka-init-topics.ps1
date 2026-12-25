@@ -1,4 +1,4 @@
-﻿# 创建本项目 Kafka 主题（幂等）；直接调用 Kafka 工具类，避免 Windows 批处理命令行过长问题。
+# 创建本项目 Kafka 主题（幂等）；直接调用 Kafka 工具类，避免 Windows 批处理命令行过长问题。
 param(
     [string]$KafkaHome = $env:KAFKA_HOME,
     [string]$BootstrapServers = "localhost:9092",
@@ -16,11 +16,12 @@ if (-not $JavaExecutable) {
 $topics = @(
     "mftp.trade.fills",
     "mftp.order.events",
+    "mftp.history.events",
     "mftp.marketdata.depth",
     "mftp.audit.operations",
     "mftp.admin.dlq"
 )
-$allowed = '^mftp\.(account|order|trade|marketdata|audit|admin)\.[a-z0-9]+(\.[a-z0-9]+)*$'
+$allowed = '^mftp\.(account|order|trade|marketdata|audit|history|admin)\.[a-z0-9]+(\.[a-z0-9]+)*$'
 foreach ($topic in $topics) {
     if ($topic -notmatch $allowed) { throw "主题不符合 mftp.<module>.<name> 规范：$topic" }
 }
@@ -38,11 +39,11 @@ if ($ValidateOnly) {
 }
 
 foreach ($topic in $topics) {
-    & $JavaExecutable -Xms32m -Xmx128m -cp $classpath org.apache.kafka.tools.TopicCommand `
+    & $JavaExecutable -Xms32m -Xmx128m -XX:+UseG1GC -cp $classpath org.apache.kafka.tools.TopicCommand `
         --bootstrap-server $BootstrapServers --create --if-not-exists `
         --topic $topic --partitions $Partitions --replication-factor $ReplicationFactor
     if ($LASTEXITCODE -ne 0) { throw "创建主题失败：$topic" }
 }
-& $JavaExecutable -Xms32m -Xmx128m -cp $classpath org.apache.kafka.tools.TopicCommand `
+& $JavaExecutable -Xms32m -Xmx128m -XX:+UseG1GC -cp $classpath org.apache.kafka.tools.TopicCommand `
     --bootstrap-server $BootstrapServers --list
 Write-Host "Kafka 主题初始化完成。"

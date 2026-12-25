@@ -17,20 +17,35 @@ public final class GatewayServer implements AutoCloseable {
     private final int configuredPort;
     private final GatewayOrderHandler orderHandler;
     private final int maxRequestsPerSecond;
+    private final int workerThreads;
     private MultiThreadIoEventLoopGroup bossGroup;
     private MultiThreadIoEventLoopGroup workerGroup;
     private Channel channel;
 
     public GatewayServer(int port, GatewayOrderHandler orderHandler, int maxRequestsPerSecond) {
+        this(port, orderHandler, maxRequestsPerSecond, 2);
+    }
+
+    /**
+     * @param workerThreads Netty worker 线程数；事件循环里会同步等待 Order Slot 的结果
+     *                      （Order/Account 之间的冻结确认已是异步队列），
+     *                      高并发/压测时需要按连接数调大（默认 2）
+     */
+    public GatewayServer(
+            int port, GatewayOrderHandler orderHandler, int maxRequestsPerSecond, int workerThreads) {
+        if (workerThreads <= 0) {
+            throw new IllegalArgumentException("workerThreads must be > 0");
+        }
         this.configuredPort = port;
         this.orderHandler = orderHandler;
         this.maxRequestsPerSecond = maxRequestsPerSecond;
+        this.workerThreads = workerThreads;
     }
 
     /** Starts the server and returns the actual bound port. */
     public int start() throws InterruptedException {
         bossGroup = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-        workerGroup = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        workerGroup = new MultiThreadIoEventLoopGroup(workerThreads, NioIoHandler.newFactory());
         ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap.group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)

@@ -18,6 +18,8 @@ public final class OrderStateMachine implements WalStateMachine {
     public static final int EVENT_NEW_ORDER = 1;
     public static final int EVENT_CANCEL_ORDER = 2;
     public static final int EVENT_MODIFY_ORDER = 3;
+    /** 市价单（IOC）：payload = orderId, userId, quantity, budget, side。 */
+    public static final int EVENT_NEW_MARKET_ORDER = 4;
 
     private static final int SNAPSHOT_VERSION = 1;
 
@@ -67,6 +69,14 @@ public final class OrderStateMachine implements WalStateMachine {
             case EVENT_CANCEL_ORDER -> engine.cancel(buffer.getLong());
             case EVENT_MODIFY_ORDER -> engine.modify(
                     buffer.getLong(), buffer.getLong(), buffer.getLong());
+            case EVENT_NEW_MARKET_ORDER -> {
+                long orderId = buffer.getLong();
+                long userId = buffer.getLong();
+                long quantity = buffer.getLong();
+                long budget = buffer.getLong();
+                byte side = buffer.get();
+                engine.submitMarket(orderId, userId, quantity, side, budget);
+            }
             default -> throw new WalCorruptionException(
                     "unknown order WAL event type: " + record.eventType());
         }
@@ -94,10 +104,10 @@ public final class OrderStateMachine implements WalStateMachine {
     }
 
     public static byte[] encodeNewOrder(
-            long orderId, long accountId, long price, long quantity, byte side) {
+            long orderId, long userId, long price, long quantity, byte side) {
         return ByteBuffer.allocate(33)
                 .putLong(orderId)
-                .putLong(accountId)
+                .putLong(userId)
                 .putLong(price)
                 .putLong(quantity)
                 .put(side)
@@ -110,5 +120,16 @@ public final class OrderStateMachine implements WalStateMachine {
 
     public static byte[] encodeModifyOrder(long orderId, long price, long quantity) {
         return ByteBuffer.allocate(24).putLong(orderId).putLong(price).putLong(quantity).array();
+    }
+
+    public static byte[] encodeMarketOrder(
+            long orderId, long userId, long quantity, long budget, byte side) {
+        return ByteBuffer.allocate(33)
+                .putLong(orderId)
+                .putLong(userId)
+                .putLong(quantity)
+                .putLong(budget)
+                .put(side)
+                .array();
     }
 }

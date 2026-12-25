@@ -13,6 +13,6 @@ public final class AeronSupport {
     public static Aeron connect(Path aeronDir) {
         return Aeron.connect(new Aeron.Context()
                 .aeronDirectoryName(aeronDir.toAbsolutePath().toString())
-                .idleStrategy(new org.agrona.concurrent.SleepingIdleStrategy(100)));
+                .idleStrategy(AeronIdleStrategies.create()));
     }
 }

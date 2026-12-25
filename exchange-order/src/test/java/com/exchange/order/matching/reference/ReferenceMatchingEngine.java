@@ -21,7 +21,7 @@ public final class ReferenceMatchingEngine {
 
     private static final class RefOrder {
         long orderId;
-        long accountId;
+        long userId;
         long price;
         long quantity;
         long filled;
@@ -42,8 +42,8 @@ public final class ReferenceMatchingEngine {
         this.symbolId = symbolId;
     }
 
-    public boolean submit(long orderId, long accountId, long price, long quantity, byte side) {
-        if (orderId <= 0L || accountId <= 0L || price <= 0L || quantity <= 0L
+    public boolean submit(long orderId, long userId, long price, long quantity, byte side) {
+        if (orderId <= 0L || userId <= 0L || price <= 0L || quantity <= 0L
                 || (side != 0 && side != 1)) {
             return false;
         }
@@ -52,7 +52,7 @@ public final class ReferenceMatchingEngine {
         }
         RefOrder order = new RefOrder();
         order.orderId = orderId;
-        order.accountId = accountId;
+        order.userId = userId;
         order.price = price;
         order.quantity = quantity;
         order.side = side;

@@ -22,13 +22,13 @@ public final class KafkaOrderEventProducerMain {
     public static void main(String[] args) throws Exception {
         if (args.length < 9) {
             throw new IllegalArgumentException(
-                    "usage: <bootstrap> <topic> <orderId> <accountId> <symbolId> <status> "
+                    "usage: <bootstrap> <topic> <orderId> <userId> <symbolId> <status> "
                             + "<filled> <remaining> <price>");
         }
         String bootstrap = args[0];
         String topic = args[1];
         long orderId = Long.parseLong(args[2]);
-        long accountId = Long.parseLong(args[3]);
+        long userId = Long.parseLong(args[3]);
         int symbolId = Integer.parseInt(args[4]);
         short status = Short.parseShort(args[5]);
         long filled = Long.parseLong(args[6]);
@@ -40,7 +40,7 @@ public final class KafkaOrderEventProducerMain {
         MessageHeaderEncoder header = new MessageHeaderEncoder();
         OrderUpdateEncoder encoder = new OrderUpdateEncoder().wrapAndApplyHeader(buffer, 0, header);
         encoder.orderId(orderId)
-                .accountId(accountId)
+                .userId(userId)
                 .symbolId(symbolId)
                 .status(OrderStatus.get(status))
                 .filledQuantity(filled)
