@@ -5,6 +5,7 @@ import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.OrderSummary;
 import com.exchange.common.api.TradeFill;
+import com.exchange.common.time.HighResClock;
 import com.exchange.transport.sbe.MessageHeaderEncoder;
 import com.exchange.transport.sbe.NewOrderEncoder;
 import com.exchange.transport.sbe.OrderAcceptedEncoder;
@@ -100,7 +101,7 @@ public final class GatewayFrames {
                 .orderType(OrderType.get(orderType))
                 .price(result.price())
                 .quantity(result.quantity())
-                .timestamp(System.currentTimeMillis());
+                .timestamp(HighResClock.epochMicros());
         return Arrays.copyOf(out, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
     }
 
@@ -112,7 +113,7 @@ public final class GatewayFrames {
                 .userId(result.userId())
                 .symbolId(result.symbolId())
                 .reason(RejectReason.get((short) result.reason()))
-                .timestamp(System.currentTimeMillis());
+                .timestamp(HighResClock.epochMicros());
         return Arrays.copyOf(out, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
     }
 
@@ -127,7 +128,7 @@ public final class GatewayFrames {
                 .takerOrderId(fill.takerOrderId())
                 .makerOrderId(fill.makerOrderId())
                 .takerSide(Side.get(fill.takerSide()))
-                .timestamp(System.currentTimeMillis());
+                .timestamp(HighResClock.epochMicros());
         return Arrays.copyOf(out, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
     }
 
@@ -192,7 +193,7 @@ public final class GatewayFrames {
                 .filledQuantity(result.filledQuantity())
                 .remainingQuantity(result.remainingQuantity())
                 .price(result.price())
-                .timestamp(System.currentTimeMillis());
+                .timestamp(HighResClock.epochMicros());
         return Arrays.copyOf(out, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
     }
 }

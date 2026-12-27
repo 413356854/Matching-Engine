@@ -1,6 +1,7 @@
 package com.exchange.websocket;
 
 import com.exchange.common.kline.KlineInterval;
+import com.exchange.common.notify.OrderNotificationRecord;
 import com.exchange.marketdata.trade.RecentTradeCache;
 import com.exchange.websocket.config.WebSocketProperties;
 import com.exchange.websocket.handler.OrderBookWebSocketHandler;
@@ -10,6 +11,7 @@ import com.exchange.websocket.service.OrderBookPushService;
 import com.exchange.websocket.service.OrderBookSessionSender;
 import com.exchange.websocket.service.OrderBookSnapshotCache;
 import com.exchange.websocket.service.OrderBookSubscriptionRegistry;
+import com.exchange.websocket.service.OrderNotificationPushService;
 import com.exchange.websocket.service.SymbolDirectory;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
@@ -51,6 +53,7 @@ public final class OrderBookWebSocketServer implements AutoCloseable {
     private final OrderBookMessageCodec codec;
     private final OrderBookSessionSender sender;
     private final OrderBookPushService pushService;
+    private final OrderNotificationPushService notificationPushService;
     private final SymbolDirectory symbols;
     private MultiThreadIoEventLoopGroup bossGroup;
     private MultiThreadIoEventLoopGroup workerGroup;
@@ -90,6 +93,8 @@ public final class OrderBookWebSocketServer implements AutoCloseable {
         this.pushService = new OrderBookPushService(
                 cache, tradeCache, klineCache, registry, codec, sender,
                 properties.pushIntervalMs());
+        this.notificationPushService = new OrderNotificationPushService(
+                registry, codec, symbols, sender);
     }
 
     /** 启动服务并返回实际绑定端口（配置端口为 0 时由系统分配随机端口）。 */
@@ -143,6 +148,15 @@ public final class OrderBookWebSocketServer implements AutoCloseable {
 
     public OrderBookPushService pushService() {
         return pushService;
+    }
+
+    public OrderNotificationPushService orderNotificationPushService() {
+        return notificationPushService;
+    }
+
+    /** 消费队列解码出的单条委托通知：按 userId 推给已订阅连接，无订阅直接丢弃。 */
+    public void onOrderNotification(int slot, long position, OrderNotificationRecord record) {
+        notificationPushService.dispatch(slot, position, record);
     }
 
     /** 握手 Origin 白名单匹配：逗号分隔，支持精确匹配与 {@code *} 通配。 */

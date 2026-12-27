@@ -193,7 +193,7 @@ class OrderServiceMatchingRulesTest {
         });
         assertThat(account.releases).containsExactly(new ReleaseCmd(20L, 32L, 1, 5_000_000_000L));
         OrderHistoryRecord taker = historyOf(32L);
-        assertThat(taker.status()).isEqualTo(OrderStatus.CANCELED.code());
+        assertThat(taker.status()).isEqualTo(OrderStatus.PARTIALLY_FILLED.code());
         assertThat(taker.filledQuantity()).isEqualTo(ONE_BTC);
         assertThat(taker.remainingQuantity()).isEqualTo(ONE_BTC);
         assertThat(historyOf(31L).status()).isEqualTo(OrderStatus.FILLED.code());
@@ -211,7 +211,7 @@ class OrderServiceMatchingRulesTest {
             assertThat(trade.amount()).isEqualTo(10_000_000_000L);
         });
         assertThat(account.releases).isEmpty();
-        assertThat(historyOf(42L).status()).isEqualTo(OrderStatus.CANCELED.code());
+        assertThat(historyOf(42L).status()).isEqualTo(OrderStatus.PARTIALLY_FILLED.code());
         assertThat(historyOf(42L).filledQuantity()).isEqualTo(ONE_BTC);
         assertThat(service.queryAdminOrders(SYMBOL, 0L, 0, 0, 20).orders())
                 .singleElement()
@@ -234,7 +234,7 @@ class OrderServiceMatchingRulesTest {
             assertThat(trade.amount()).isEqualTo(10_000_000_000L);
         });
         assertThat(account.releases).containsExactly(new ReleaseCmd(20L, 52L, 0, ONE_BTC / 2));
-        assertThat(historyOf(52L).status()).isEqualTo(OrderStatus.CANCELED.code());
+        assertThat(historyOf(52L).status()).isEqualTo(OrderStatus.PARTIALLY_FILLED.code());
         assertThat(historyOf(51L).status()).isEqualTo(OrderStatus.FILLED.code());
     }
 

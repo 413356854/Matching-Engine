@@ -5,6 +5,7 @@ import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.OrderSummary;
 import com.exchange.common.backup.BackupModule;
 import com.exchange.common.backup.BackupRecord;
+import com.exchange.common.entity.OrderRecord;
 import com.exchange.common.routing.SlotRouter;
 import com.exchange.common.history.HistoryBatchBuffer;
 import com.exchange.common.history.HistorySink;
@@ -12,7 +13,10 @@ import com.exchange.common.history.OrderHistoryRecord;
 import com.exchange.common.history.TradeHistoryRecord;
 import com.exchange.common.market.MarketDataTick;
 import com.exchange.common.market.OrderBookSnapshot;
+import com.exchange.common.market.OrderStatus;
+import com.exchange.common.market.RejectReason;
 import com.exchange.common.metrics.FlowTiming;
+import com.exchange.common.notify.OrderNotificationRecord;
 import com.exchange.common.rpc.AccountCommandBatchCodec;
 import com.exchange.common.rpc.AccountCommandCodec;
 import com.exchange.common.rpc.FreezeBatchRecordCodec;
@@ -20,6 +24,7 @@ import com.exchange.common.rpc.MarketDataTickCodec;
 import com.exchange.common.rpc.OrderBookSnapshotCodec;
 import com.exchange.common.rpc.OrderHistoryBatchCodec;
 import com.exchange.common.rpc.OrderIngressCodec;
+import com.exchange.common.rpc.OrderNotificationBatchCodec;
 import com.exchange.common.rpc.OrderResultBatchCodec;
 import com.exchange.common.rpc.OrderRpcCodec;
 import com.exchange.common.rpc.OrderSlotBatchCodec;
@@ -27,9 +32,11 @@ import com.exchange.common.rpc.SettleAckBatchRecordCodec;
 import com.exchange.common.rpc.SettleBatchRecordCodec;
 import com.exchange.common.rpc.TradeHistoryBatchCodec;
 import com.exchange.common.rpc.RestartReplayControlRecords;
+import com.exchange.common.time.HighResClock;
 import com.exchange.marketdata.stream.MarketDataAggregator;
 import com.exchange.order.entrust.AsyncAccountPort;
 import com.exchange.order.entrust.OrderHistorySink;
+import com.exchange.order.entrust.OrderNotificationSink;
 import com.exchange.order.entrust.OrderResultSink;
 import com.exchange.order.entrust.OrderService;
 import com.exchange.order.entrust.TradeHistorySink;
@@ -51,6 +58,7 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -86,7 +94,8 @@ import org.agrona.concurrent.UnsafeBuffer;
  * <p>insert 线程收到新单后只做“以 FREEZE_PENDING 状态写入 orders + 收集冻结请求”，
  * 不等待冻结回执；update 线程独占冻结回执、撤单和撮合，订单仍为 FREEZE_PENDING 时撤单直接忽略。
  * 出站队列背压时阻塞
- * 重试发送。收到 {@code FREEZE_ACK} 成功后先把“下单成功”结果帧（只含 orderId 等受理信息，
+ * 重试发送；委托通知队列（Stream 1950）是 best-effort 例外：无订阅者/背压直接丢弃，
+ * 不阻塞 Order 主线程。收到 {@code FREEZE_ACK} 成功后先把“下单成功”结果帧（只含 orderId 等受理信息，
  * 不带成交明细）加入当前批次的结果列表，再进入撮合并生成结算账单（设计文档 §4 的完整消息流）；
  * 所有出站批次在当前入站批次执行完后统一发送。</p>
  */
@@ -104,6 +113,8 @@ public final class AeronOrderServer implements AutoCloseable {
     private final Publication settleAckPublication;
     private final Publication marketDataPublication;
     private final Publication orderBookPublication;
+    /** Order update → websocket 的委托通知队列（best-effort，不阻塞撮合线程）。 */
+    private final Publication orderNotifyPublication;
     private final int orderBookDepth;
     private final int accountSlotCount;
     private final Aeron ownedAeron;
@@ -117,6 +128,7 @@ public final class AeronOrderServer implements AutoCloseable {
             Publication settleAckPublication,
             Publication marketDataPublication,
             Publication orderBookPublication,
+            Publication orderNotifyPublication,
             int orderBookDepth,
             int accountSlotCount,
             Aeron ownedAeron) {
@@ -126,6 +138,7 @@ public final class AeronOrderServer implements AutoCloseable {
         this.settleAckPublication = settleAckPublication;
         this.marketDataPublication = marketDataPublication;
         this.orderBookPublication = orderBookPublication;
+        this.orderNotifyPublication = orderNotifyPublication;
         this.orderBookDepth = orderBookDepth;
         this.accountSlotCount = accountSlotCount;
         this.ownedAeron = ownedAeron;
@@ -172,6 +185,7 @@ public final class AeronOrderServer implements AutoCloseable {
         Publication settleAckPublication = null;
         Publication marketDataPublication = null;
         Publication orderBookPublication = null;
+        Publication orderNotifyPublication = null;
         SlotAgent[] agents = new SlotAgent[orderSlotCount];
         try {
             accountFreezeWalPublication = aeron.addPublication(
@@ -184,6 +198,8 @@ public final class AeronOrderServer implements AutoCloseable {
                     settings.channel(), settings.marketDataStream());
             orderBookPublication = aeron.addPublication(
                     settings.channel(), settings.orderBookStream());
+            orderNotifyPublication = aeron.addPublication(
+                    settings.channel(), settings.orderNotifyStream());
             for (int slot = 0; slot < orderSlotCount; slot++) {
                 Subscription insertIngress = aeron.addSubscription(
                         settings.channel(), settings.orderInsertStream(slot));
@@ -207,6 +223,7 @@ public final class AeronOrderServer implements AutoCloseable {
                         settleAckPublication,
                         marketDataPublication,
                         orderBookPublication,
+                        orderNotifyPublication,
                         orderBookDepth,
                         grouped.get(slot),
                         history);
@@ -220,13 +237,13 @@ public final class AeronOrderServer implements AutoCloseable {
             closeAll(new Object[] {
                     accountFreezeWalPublication, accountSettleWalPublication,
                     settleAckPublication,
-                    marketDataPublication, orderBookPublication});
+                    marketDataPublication, orderBookPublication, orderNotifyPublication});
             throw e;
         }
         AeronOrderServer server = new AeronOrderServer(
                 agents, accountFreezeWalPublication, accountSettleWalPublication,
-                settleAckPublication, marketDataPublication, orderBookPublication, orderBookDepth,
-                accountSlotCount, null);
+                settleAckPublication, marketDataPublication, orderBookPublication,
+                orderNotifyPublication, orderBookDepth, accountSlotCount, null);
         return server;
     }
 
@@ -267,7 +284,8 @@ public final class AeronOrderServer implements AutoCloseable {
                     server.agents, server.accountFreezeWalPublication,
                     server.accountSettleWalPublication, server.settleAckPublication,
                     server.marketDataPublication,
-                    server.orderBookPublication, server.orderBookDepth,
+                    server.orderBookPublication, server.orderNotifyPublication,
+                    server.orderBookDepth,
                     server.accountSlotCount, aeron);
             owned.agentsStarted = true;
             return owned;
@@ -388,6 +406,11 @@ public final class AeronOrderServer implements AutoCloseable {
         return orderBookPublication.streamId();
     }
 
+    /** 委托通知队列 Stream（websocket 模块消费）。 */
+    public int orderNotifyStreamId() {
+        return orderNotifyPublication.streamId();
+    }
+
     /** 该 Slot 入口队列已处理的消息数（新单 + 撤单 + 回执）。 */
     public long handledCount(int slot) {
         return agents[slot].handled.get();
@@ -415,6 +438,16 @@ public final class AeronOrderServer implements AutoCloseable {
     /** 盘口快照因无订阅者或队列背压被丢弃的次数（不阻塞撮合线程，下一批盘口变化时重发）。 */
     public long orderBookDroppedCount(int slot) {
         return agents[slot].orderBookDropped.get();
+    }
+
+    /** 委托通知因 websocket 未订阅或队列背压被丢弃的条数（best-effort，不阻塞撮合线程）。 */
+    public long orderNotifyDroppedCount(int slot) {
+        return agents[slot].orderNotifyDropped.get();
+    }
+
+    /** 委托通知已成功写入委托通知队列的条数。 */
+    public long orderNotifySentCount(int slot) {
+        return agents[slot].orderNotifySent.get();
     }
 
     /**
@@ -649,7 +682,8 @@ public final class AeronOrderServer implements AutoCloseable {
         json.append(',');
         appendCoarseFlowJson(json, "order.update", updateActiveSlots, updateRecords,
                 updateLoopBusyNanos, updateLoopIdleNanos, elapsedNanos, updateTaskNanos);
-        json.append("],\"threads\":[").append(threadsJson).append("]}");
+        json.append("],\"threads\":[").append(threadsJson).append("]")
+                .append('}');
         return json.toString();
     }
 
@@ -787,7 +821,7 @@ public final class AeronOrderServer implements AutoCloseable {
         closeAll(new Object[] {
                 accountFreezeWalPublication, accountSettleWalPublication,
                 settleAckPublication,
-                marketDataPublication, orderBookPublication});
+                marketDataPublication, orderBookPublication, orderNotifyPublication});
         if (ownedAeron != null) {
             ownedAeron.close();
         }
@@ -796,11 +830,115 @@ public final class AeronOrderServer implements AutoCloseable {
     /** 一个 Order Slot：insert/update 各自轮询独立入口队列并执行的固定线程。 */
     private static final class SlotAgent
             implements AsyncAccountPort, OrderResultSink, HistorySink, OrderHistorySink,
-            TradeHistorySink {
+            TradeHistorySink, OrderNotificationSink {
 
         /** 出站结果帧/Account 命令按全流程统一每批记录数切批；与入站执行节奏无关。 */
         private static final int OUTBOUND_BATCH_RECORDS =
                 com.exchange.common.rpc.BatchLimits.BATCH_MAX_RECORDS;
+
+        /** 单 lane 通知批次：原始 long 键开放寻址索引 + 插入序紧凑数组 + 池化记录实例。 */
+        private static final class NotificationBatch {
+            private static final int INITIAL_TABLE_CAPACITY = 2048;
+
+            private OrderNotificationRecord[] records = new OrderNotificationRecord[1024];
+            private long[] tableKeys = new long[INITIAL_TABLE_CAPACITY];
+            private int[] tableSlots = new int[INITIAL_TABLE_CAPACITY];
+            private int[] tableGenerations = new int[INITIAL_TABLE_CAPACITY];
+            private int generation = 1;
+            private int size;
+
+            boolean isEmpty() {
+                return size == 0;
+            }
+
+            int size() {
+                return size;
+            }
+
+            OrderNotificationRecord[] records() {
+                return records;
+            }
+
+            OrderNotificationRecord get(long orderId) {
+                if (size == 0) {
+                    return null;
+                }
+                long[] keys = tableKeys;
+                int[] generations = tableGenerations;
+                int mask = keys.length - 1;
+                int slot = hash(orderId) & mask;
+                while (generations[slot] == generation) {
+                    if (keys[slot] == orderId) {
+                        return records[tableSlots[slot]];
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                return null;
+            }
+
+            OrderNotificationRecord add(long orderId) {
+                if (size == records.length) {
+                    records = Arrays.copyOf(records, records.length << 1);
+                }
+                ensureTableCapacity(size + 1);
+                long[] keys = tableKeys;
+                int mask = keys.length - 1;
+                int slot = hash(orderId) & mask;
+                while (tableGenerations[slot] == generation) {
+                    if (keys[slot] == orderId) {
+                        return records[tableSlots[slot]];
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                int index = size++;
+                OrderNotificationRecord record = records[index];
+                if (record == null) {
+                    record = new OrderNotificationRecord();
+                    records[index] = record;
+                }
+                keys[slot] = orderId;
+                tableSlots[slot] = index;
+                tableGenerations[slot] = generation;
+                return record;
+            }
+
+            void clear() {
+                size = 0;
+                if (++generation == 0) {
+                    Arrays.fill(tableGenerations, 0);
+                    generation = 1;
+                }
+            }
+
+            private void ensureTableCapacity(int needed) {
+                if (needed * 2 <= tableKeys.length) {
+                    return;
+                }
+                int newCapacity = tableKeys.length << 1;
+                long[] keys = new long[newCapacity];
+                int[] slots = new int[newCapacity];
+                int[] generations = new int[newCapacity];
+                int mask = newCapacity - 1;
+                for (int i = 0; i < size; i++) {
+                    long key = records[i].orderId();
+                    int slot = hash(key) & mask;
+                    while (generations[slot] == generation) {
+                        slot = (slot + 1) & mask;
+                    }
+                    keys[slot] = key;
+                    slots[slot] = i;
+                    generations[slot] = generation;
+                }
+                tableKeys = keys;
+                tableSlots = slots;
+                tableGenerations = generations;
+            }
+
+            private static int hash(long key) {
+                long h = key * 0x9E3779B97F4A7C15L;
+                return (int) (h ^ (h >>> 32));
+            }
+        }
 
         /** 一条执行线程在当前入站批次内的独立出站缓冲，避免两条线并发写同一列表/发送缓冲。 */
         private final class LaneBuffers {
@@ -819,6 +957,17 @@ public final class AeronOrderServer implements AutoCloseable {
             final List<OrderHistoryRecord> orderHistory = new ArrayList<>();
             /** 本线程当前批次产生的撮合成交记录，批次结束后发 order-slot-N-trade-aeron。 */
             final List<TradeHistoryRecord> tradeHistory = new ArrayList<>();
+            /**
+             * 本线程当前批次的委托通知结果集：按 orderId 原值索引的紧凑数组 + 池化复用记录，
+             * 无 LinkedHashMap 节点/Long 装箱/逐单对象分配；freezeAck 成功/失败写入一条可变
+             * 通知消息，同批 taker/maker 成交取出复用并累加成交量/金额、更新状态；批次结束
+             * 直接按数组顺序编码发送。
+             */
+            final NotificationBatch notifications = new NotificationBatch();
+            /** 通知批次复用编码缓冲区（单帧最大 14 + 70×1000 字节），编码后直接 offer。 */
+            final byte[] notifyEncodeBytes =
+                    new byte[OrderNotificationBatchCodec.MAX_ENVELOPE_LENGTH];
+            final UnsafeBuffer notifyEncodeBuffer = new UnsafeBuffer(notifyEncodeBytes);
             final AtomicLong records = new AtomicLong();
             final LongAdder loopBusyNanos = new LongAdder();
             final LongAdder loopIdleNanos = new LongAdder();
@@ -846,6 +995,7 @@ public final class AeronOrderServer implements AutoCloseable {
         private final Publication settleAckPublication;
         private final Publication marketDataPublication;
         private final Publication orderBookPublication;
+        private final Publication orderNotifyPublication;
         private final int orderBookDepth;
         /** 每个交易对最近一次发布的盘口版本号；只由 update 线程读写。 */
         private final Map<Integer, Long> publishedBookVersions = new HashMap<>();
@@ -865,6 +1015,8 @@ public final class AeronOrderServer implements AutoCloseable {
         final AtomicLong freezeAcks = new AtomicLong();
         final AtomicLong dropped = new AtomicLong();
         final AtomicLong orderBookDropped = new AtomicLong();
+        final AtomicLong orderNotifyDropped = new AtomicLong();
+        final AtomicLong orderNotifySent = new AtomicLong();
         final AtomicLong settleAckDropped = new AtomicLong();
         final AtomicLong decodeErrors = new AtomicLong();
         final FlowTiming newOrderTiming = new FlowTiming();
@@ -884,6 +1036,7 @@ public final class AeronOrderServer implements AutoCloseable {
                 Publication settleAckPublication,
                 Publication marketDataPublication,
                 Publication orderBookPublication,
+                Publication orderNotifyPublication,
                 int orderBookDepth,
                 Map<Integer, OrderService.EngineSpec> engineSpecs,
                 HistorySink history) {
@@ -898,13 +1051,14 @@ public final class AeronOrderServer implements AutoCloseable {
             this.settleAckPublication = settleAckPublication;
             this.marketDataPublication = marketDataPublication;
             this.orderBookPublication = orderBookPublication;
+            this.orderNotifyPublication = orderNotifyPublication;
             this.orderBookDepth = orderBookDepth;
             this.historySink = history == null ? HistorySink.NOOP : history;
             this.insertLane = new LaneBuffers("insert", historySink);
             this.updateLane = new LaneBuffers("update", historySink);
             this.lanes = new OrderSlotLaneExecutor(slot);
             this.service = new OrderServiceImpl(
-                    this, this, engineSpecs, this, this, this);
+                    this, this, engineSpecs, this, this, this, this);
         }
 
         void start() {
@@ -1143,6 +1297,16 @@ public final class AeronOrderServer implements AutoCloseable {
                         slot, lane.name, e);
             }
             try {
+                // 委托通知优先于历史/行情等下游队列发送：延迟口径只关心用户收到状态通知的这段时间，
+                // 下发等待或历史/持久化下游背压不能排在下单通知前面。
+                offerOrderNotifications(lane);
+            } catch (RuntimeException e) {
+                decodeErrors.incrementAndGet();
+                LOG.log(Level.ERROR,
+                        "order slot {0} {1}: failed to offer order notification batch",
+                        slot, lane.name, e);
+            }
+            try {
                 flushHistoryBatch(lane);
             } catch (RuntimeException e) {
                 decodeErrors.incrementAndGet();
@@ -1330,7 +1494,7 @@ public final class AeronOrderServer implements AutoCloseable {
          * <p>版本号未变化的交易对不重复发布；发送失败只会影响盘口推送，不改变撮合/结算结果。</p>
          */
         private void offerOrderBookSnapshots(LaneBuffers lane) {
-            long timestampMicros = System.currentTimeMillis() * 1_000L;
+            long timestampMicros = HighResClock.epochMicros();
             for (Integer symbolId : service.symbolIds()) {
                 long version = service.bookVersion(symbolId);
                 Long published = publishedBookVersions.get(symbolId);
@@ -1653,6 +1817,178 @@ public final class AeronOrderServer implements AutoCloseable {
         @Override
         public void onTradeHistory(TradeHistoryRecord record) {
             currentLane().tradeHistory.add(record);
+        }
+
+        /**
+         * 无法形成 OrderRecord 的请求级拒单（下单校验失败等）：由出口直接构建 REJECTED
+         * 通知消息存入本批次结果集（调用方不再构造通知记录）。
+         */
+        @Override
+        public void onRequestRejected(
+                long orderId,
+                long userId,
+                int symbolId,
+                byte rejectReason,
+                long quantity,
+                long submittedAtMicros,
+                long submittedAtNanos,
+                long updatedAtMicros) {
+            LaneBuffers lane = currentLane();
+            lane.notifications.add(orderId).reset(
+                    orderId,
+                    userId,
+                    symbolId,
+                    OrderStatus.REJECTED.code(),
+                    rejectReason,
+                    quantity,
+                    0L,
+                    0L,
+                    submittedAtMicros,
+                    submittedAtNanos,
+                    updatedAtMicros);
+        }
+
+        /**
+         * 冻结成功或冻结失败：直接生成一条 {@link OrderNotificationRecord} 作为本批次该委托的
+         * 可变通知消息存入（不经过临时 Record→Draft 复制）；同 orderId 已有消息时原地覆盖。
+         */
+        @Override
+        public void onOrderCreated(
+                OrderRecord record,
+                byte rejectReason,
+                long updatedAtMicros) {
+            if (record == null) {
+                return;
+            }
+            LaneBuffers lane = currentLane();
+            OrderNotificationRecord existing = lane.notifications.get(record.orderId);
+            if (existing != null) {
+                existing.overwriteFromOrder(record, rejectReason, updatedAtMicros);
+            } else {
+                lane.notifications.add(record.orderId).reset(
+                        record.orderId,
+                        record.userId,
+                        record.symbolId,
+                        record.status,
+                        rejectReason,
+                        record.quantity,
+                        record.filledQuantity,
+                        record.filledAmount,
+                        record.submittedAtMicros > 0L
+                                ? record.submittedAtMicros : record.createdAtMicros,
+                        record.submittedAtNanos,
+                        updatedAtMicros);
+            }
+        }
+
+        /** 非成交状态更新（拒单/撤单/尘量关闭/无成交 IOC 取消）：复用已有消息原地更新。 */
+        @Override
+        public void onOrderStatus(
+                OrderRecord record,
+                byte rejectReason,
+                long updatedAtMicros) {
+            if (record == null) {
+                return;
+            }
+            LaneBuffers lane = currentLane();
+            OrderNotificationRecord existing = lane.notifications.get(record.orderId);
+            if (existing != null) {
+                existing.overwriteFromOrder(record, rejectReason, updatedAtMicros);
+            } else {
+                lane.notifications.add(record.orderId).reset(
+                        record.orderId,
+                        record.userId,
+                        record.symbolId,
+                        record.status,
+                        rejectReason,
+                        record.quantity,
+                        record.filledQuantity,
+                        record.filledAmount,
+                        record.submittedAtMicros > 0L
+                                ? record.submittedAtMicros : record.createdAtMicros,
+                        record.submittedAtNanos,
+                        updatedAtMicros);
+            }
+        }
+
+        /**
+         * 成交事件（taker/maker）：取出本批次已有通知消息复用，修改状态为部分成交/完全成交，
+         * 累加成交数量与成交金额、更新状态与更新时间；本批次没有该委托的通知消息时
+         * （例如跨批次挂单被后续 taker 成交）按订单当前累计状态新建一条。
+         */
+        @Override
+        public void onOrderFill(
+                OrderRecord record,
+                long fillQuantity,
+                long fillAmount,
+                long updatedAtMicros) {
+            if (record == null) {
+                return;
+            }
+            LaneBuffers lane = currentLane();
+            OrderNotificationRecord existing = lane.notifications.get(record.orderId);
+            if (existing != null) {
+                existing.applyFill(fillQuantity, fillAmount, record.status, updatedAtMicros);
+            } else {
+                lane.notifications.add(record.orderId).reset(
+                        record.orderId,
+                        record.userId,
+                        record.symbolId,
+                        record.status,
+                        RejectReason.NONE.code(),
+                        record.quantity,
+                        record.filledQuantity,
+                        record.filledAmount,
+                        record.submittedAtMicros > 0L
+                                ? record.submittedAtMicros : record.createdAtMicros,
+                        record.submittedAtNanos,
+                        updatedAtMicros);
+            }
+        }
+
+        /**
+         * 把本批次委托通知结果集发到 order-notify-aeron（默认 Stream 1950）。
+         *
+         * <p>通知是 best-effort 实时消息：websocket 未启动/无订阅者或队列背压时直接丢弃，
+         * 绝不阻塞 Order update 主线程。启动回放产生的历史通知不补发。</p>
+         */
+        private void offerOrderNotifications(LaneBuffers lane) {
+            int recordCount = lane.notifications.size();
+            if (recordCount == 0) {
+                return;
+            }
+            try {
+                if (replayOutputs.get() != null) {
+                    // 启动回放的旧批次不向 websocket 重放实时通知。
+                    return;
+                }
+                OrderNotificationRecord[] records = lane.notifications.records();
+                for (int from = 0; from < recordCount;
+                        from += OrderNotificationBatchCodec.MAX_RECORDS) {
+                    int to = Math.min(recordCount,
+                            from + OrderNotificationBatchCodec.MAX_RECORDS);
+                    int length = OrderNotificationBatchCodec.encode(
+                            slot, records, from, to, lane.notifyEncodeBytes);
+                    if (tryOfferNotification(
+                            orderNotifyPublication, lane.notifyEncodeBuffer, length)) {
+                        orderNotifySent.addAndGet(to - from);
+                    } else {
+                        orderNotifyDropped.addAndGet(to - from);
+                    }
+                }
+            } finally {
+                lane.notifications.clear();
+            }
+        }
+
+        /**
+         * 委托通知专用非阻塞 offer：无订阅者（NOT_CONNECTED）或背压时直接返回 false 丢弃，
+         * 与盘口快照队列一样不控流、不阻塞 Order update 主线程；payload 已在 lane 复用编码
+         * 缓冲中，直接 offer 不再二次拷贝。
+         */
+        private boolean tryOfferNotification(
+                Publication publication, UnsafeBuffer payload, int length) {
+            return publication.offer(payload, 0, length) >= 0L;
         }
 
         /**

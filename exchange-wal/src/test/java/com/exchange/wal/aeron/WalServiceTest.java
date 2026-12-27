@@ -191,7 +191,6 @@ class WalServiceTest {
             FragmentAssembler updateAssembler = new FragmentAssembler(
                     (buffer, offset, length, header) -> updateReceived.add(
                             OrderSlotBatchCodec.decode(bytes(buffer, offset, length))));
-            // 给一个足够长的尾批兜底窗口，避免测试中因等待过久触发非满批投送。
             WalService service = WalService.start(
                     aeron, CHANNEL, topology, walRoot,
                     WalService.DEFAULT_MESSAGES_PER_FILE,
@@ -199,16 +198,16 @@ class WalServiceTest {
                     WalService.DEFAULT_RING_CAPACITY,
                     WalService.DEFAULT_BATCH_RECORDS,
                     WalService.DEFAULT_BATCH_MAX_WAIT_MILLIS,
-                    60_000L);
+                    WalService.DEFAULT_ORDER_BATCH_MAX_WAIT_MILLIS);
             Publication submitWal = aeron.addPublication(
                     CHANNEL, topology.orderSubmitWalStream());
             Publication freezeAckWal = aeron.addPublication(
                     CHANNEL, topology.orderFreezeAckWalStream());
             try {
                 // 1400 freezeAck + 1000 newOrder + 600 cancelOrder：
-                // update 列表应满两批（首批纯 freezeAck；第二批 400 freezeAck + 600 cancelOrder
-                // 来自同一个累加列表），insert 满一批。若 ack/cancel 被拆到互不累加的列表，
-                // 600 cancel 永远凑不满 1000，本测试会超时失败。
+                // update 列表承载 freezeAck/cancelOrder（自适应等待下可能拆成多个批次），
+                // insert 列表承载 newOrder；若 ack/cancel 被拆到互不累加的列表或丢失，
+                // 记录总数与顺序校验会失败。
                 for (int i = 0; i < 1_400; i++) {
                     long orderId = i + 1L;
                     offer(freezeAckWal, OrderIngressCodec.encodeFreezeAck(
@@ -247,8 +246,6 @@ class WalServiceTest {
 
                 assertThat(orderRecordCount(insertReceived)).isEqualTo(1_000);
                 assertThat(orderRecordCount(updateReceived)).isEqualTo(2_000);
-                assertThat(insertReceived).hasSize(1);
-                assertThat(updateReceived).hasSize(2);
                 insertReceived.sort(java.util.Comparator.comparingLong(
                         OrderSlotBatchCodec.Batch::sequence));
                 updateReceived.sort(java.util.Comparator.comparingLong(
@@ -260,37 +257,30 @@ class WalServiceTest {
                 assertThat(insertRecords).allSatisfy(record ->
                         assertThat(OrderIngressCodec.decode(record.payload()))
                                 .isInstanceOf(OrderIngressCodec.NewOrder.class));
-                assertThat(updateReceived.get(0).records()).allSatisfy(record ->
+                // update 批次按共享序列号排序后：前 1400 条 freezeAck，后 600 条 cancelOrder。
+                assertThat(updateRecords.subList(0, 1_400)).allSatisfy(record ->
                         assertThat(OrderIngressCodec.decode(record.payload()))
                                 .isInstanceOf(OrderIngressCodec.FreezeAck.class));
-                List<OrderSlotBatchCodec.Record> secondUpdateRecords =
-                        updateReceived.get(1).records();
-                assertThat(secondUpdateRecords.subList(0, 400)).allSatisfy(record ->
-                        assertThat(OrderIngressCodec.decode(record.payload()))
-                                .isInstanceOf(OrderIngressCodec.FreezeAck.class));
-                assertThat(secondUpdateRecords.subList(400, 1_000)).allSatisfy(record ->
+                assertThat(updateRecords.subList(1_400, 2_000)).allSatisfy(record ->
                         assertThat(OrderIngressCodec.decode(record.payload()))
                                 .isInstanceOf(OrderIngressCodec.Cancel.class));
 
-                // 序列号按批次记录分配：3 个批次共 3000 条业务消息，只占用 1/2/3 三个批次号。
+                // 共享序列号按批次递增分配：所有批次序列号唯一且连续，批次记录总数与消息数一致。
                 List<OrderSlotBatchCodec.Batch> allBatches = new ArrayList<>();
                 allBatches.addAll(insertReceived);
                 allBatches.addAll(updateReceived);
                 allBatches.sort(java.util.Comparator.comparingLong(
                         OrderSlotBatchCodec.Batch::sequence));
-                assertThat(allBatches).extracting(OrderSlotBatchCodec.Batch::sequence)
-                        .containsExactly(1L, 2L, 3L);
-                assertThat(allBatches).extracting(OrderSlotBatchCodec.Batch::recordCount)
-                        .containsExactly(1_000, 1_000, 1_000);
-                assertThat(allBatches.get(0).lane()).isEqualTo(OrderSlotBatchCodec.Lane.UPDATE);
-                assertThat(allBatches.get(1).lane()).isEqualTo(OrderSlotBatchCodec.Lane.INSERT);
-                assertThat(allBatches.get(2).lane()).isEqualTo(OrderSlotBatchCodec.Lane.UPDATE);
-                for (OrderSlotBatchCodec.Batch batch : allBatches) {
+                assertThat(allBatches).isNotEmpty();
+                for (int i = 0; i < allBatches.size(); i++) {
+                    OrderSlotBatchCodec.Batch batch = allBatches.get(i);
+                    assertThat(batch.sequence()).isEqualTo(i + 1L);
                     assertThat(batch.slot()).isEqualTo(1);
                     assertThat(batch.recordCount())
                             .isBetween(1, OrderSlotBatchCodec.MAX_RECORDS);
                 }
-                assertThat(service.orderSequence(1)).isEqualTo(3L);
+                assertThat(allBatches.get(0).lane()).isEqualTo(OrderSlotBatchCodec.Lane.UPDATE);
+                assertThat(service.orderSequence(1)).isEqualTo(allBatches.size());
                 assertThat(service.orderConsumed()).isEqualTo(totalRecords);
                 assertThat(service.orderDistributed()).isEqualTo(totalRecords);
                 awaitWalsFlushed(service, totalRecords, 0L);
@@ -314,19 +304,23 @@ class WalServiceTest {
                 }
                 // WAL 文件由批次帧组成：批次元信息保留 sequence/recordCount/
                 // typeSource/slotSource，按批次序列号与顺序一一对应下发批次。
-                assertThat(slot1Wal.batches()).hasSize(3);
+                assertThat(slot1Wal.batches()).hasSize(allBatches.size());
                 List<WalBatchRecord> storedBatches = new ArrayList<>(slot1Wal.batches());
                 storedBatches.sort(java.util.Comparator.comparingLong(
                         WalBatchRecord::sequence));
                 assertThat(storedBatches).extracting(WalBatchRecord::sequence)
-                        .containsExactly(1L, 2L, 3L);
+                        .containsExactlyElementsOf(allBatches.stream()
+                                .map(OrderSlotBatchCodec.Batch::sequence).toList());
                 assertThat(storedBatches).extracting(WalBatchRecord::recordCount)
-                        .containsExactly(1_000, 1_000, 1_000);
+                        .containsExactlyElementsOf(allBatches.stream()
+                                .map(OrderSlotBatchCodec.Batch::recordCount).toList());
                 assertThat(storedBatches).extracting(WalBatchRecord::typeSource)
-                        .containsExactly(
-                                WalBatchRecord.TypeSource.ORDER_UPDATE,
-                                WalBatchRecord.TypeSource.ORDER_INSERT,
-                                WalBatchRecord.TypeSource.ORDER_UPDATE);
+                        .containsExactlyElementsOf(allBatches.stream()
+                                .map(batch -> batch.lane()
+                                        == OrderSlotBatchCodec.Lane.INSERT
+                                        ? WalBatchRecord.TypeSource.ORDER_INSERT
+                                        : WalBatchRecord.TypeSource.ORDER_UPDATE)
+                                .toList());
                 assertThat(storedBatches).allSatisfy(batch ->
                         assertThat(batch.slotSource()).isEqualTo(1));
             } finally {
@@ -1761,19 +1755,21 @@ class WalServiceTest {
 
                 awaitCondition("order consumer stats flushed", () -> {
                     String snapshot = service.orderConsumerStatsJson();
-                    return snapshot.contains("\"batchesInsert\":1")
-                            && snapshot.contains("\"batchesUpdate\":1")
-                            && snapshot.contains("\"recordsNewOrder\":1000")
+                    return snapshot.contains("\"recordsNewOrder\":1000")
                             && snapshot.contains("\"recordsFreezeAck\":1000")
                             && snapshot.contains(
                                     "\"flow\":\"order-wal.insert.ingress.total\",\"count\":1000,")
                             && snapshot.contains(
                                     "\"flow\":\"order-wal.insert.ingress.header\",\"count\":1000,")
                             && snapshot.contains(
-                                    "\"flow\":\"order-wal.update.flush.offer\",\"count\":1,")
+                                    "\"flow\":\"order-wal.update.flush.offer\"")
                             && snapshot.contains("\"flow\":\"order-wal.loop.busy\"");
                 });
                 String json = service.orderConsumerStatsJson();
+                long batchesInsert = jsonLong(json, "batchesInsert");
+                long batchesUpdate = jsonLong(json, "batchesUpdate");
+                assertThat(batchesInsert).isPositive();
+                assertThat(batchesUpdate).isPositive();
                 assertThat(json).contains(
                         "\"service\":\"wal\"",
                         "\"consumer\":\"wal-order-consumer\"",
@@ -1789,9 +1785,7 @@ class WalServiceTest {
                         "\"recordsNewOrder\":1000",
                         "\"recordsFreezeAck\":1000",
                         "\"recordsCancel\":0",
-                        "\"batchesInsert\":1",
                         "\"recordsInsert\":1000",
-                        "\"batchesUpdate\":1",
                         "\"recordsUpdate\":1000",
                         "\"decodedRecords\":2000",
                         "\"consumedRecords\":2000",
@@ -1800,12 +1794,15 @@ class WalServiceTest {
                         "\"errors\":0",
                         "\"flow\":\"order-wal.insert.ingress.total\",\"count\":1000,",
                         "\"flow\":\"order-wal.insert.ingress.header\",\"count\":1000,",
-                        "\"flow\":\"order-wal.insert.flush.total\",\"count\":1,",
+                        "\"flow\":\"order-wal.insert.flush.total\",\"count\":" + batchesInsert + ",",
                         "\"flow\":\"order-wal.update.ingress.total\",\"count\":1000,",
                         "\"flow\":\"order-wal.update.ingress.header\",\"count\":1000,",
-                        "\"flow\":\"order-wal.update.flush.ring_publish\",\"count\":1,",
-                        "\"flow\":\"order-wal.update.flush.encode\",\"count\":1,",
-                        "\"flow\":\"order-wal.update.flush.offer\",\"count\":1,",
+                        "\"flow\":\"order-wal.update.flush.ring_publish\",\"count\":"
+                                + batchesUpdate + ",",
+                        "\"flow\":\"order-wal.update.flush.encode\",\"count\":"
+                                + batchesUpdate + ",",
+                        "\"flow\":\"order-wal.update.flush.offer\",\"count\":"
+                                + batchesUpdate + ",",
                         "\"settleWatermark\":",
                         "\"freezeAckPollSkippedRounds\":",
                         "\"submitSettlePollSkippedRounds\":",
@@ -2189,5 +2186,15 @@ class WalServiceTest {
                                 || name.startsWith("wal-account-slot-"))
                         && name.endsWith("-writer"))
                 .toList();
+    }
+
+    private static long jsonLong(String json, String field) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("\"" + java.util.regex.Pattern.quote(field) + "\":(\\d+)")
+                .matcher(json);
+        if (!matcher.find()) {
+            throw new AssertionError("json field not found: " + field + " in " + json);
+        }
+        return Long.parseLong(matcher.group(1));
     }
 }

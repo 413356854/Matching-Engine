@@ -16,6 +16,7 @@ import com.exchange.websocket.service.KlineSnapshotCache;
 import com.exchange.websocket.service.KlineSnapshotConsumer;
 import com.exchange.websocket.service.OrderBookSnapshotCache;
 import com.exchange.websocket.service.OrderBookSnapshotConsumer;
+import com.exchange.websocket.service.OrderNotificationConsumer;
 import com.exchange.websocket.service.SymbolDirectory;
 import io.aeron.Aeron;
 import java.lang.System.Logger;
@@ -26,8 +27,10 @@ import java.util.concurrent.CountDownLatch;
 /**
  * WebSocket 行情推送服务：消费 Order update 线程发到 {@code orderbook-aeron}
  * （默认 Stream 1800）的前 N 档盘口快照、成交历史流 {@code order-slot-N-trade-aeron}
- * （默认 Stream 1400+N）的最新成交，以及 marketdata 发到 {@code kline-aeron}
- * （默认 Stream 1900）的最新 K 线快照，写入内存缓存并按固定周期随盘口帧推送给订阅用户。
+ * （默认 Stream 1400+N）的最新成交、marketdata 发到 {@code kline-aeron}
+ * （默认 Stream 1900）的最新 K 线快照，以及 Order update 线程发到 {@code order-notify-aeron}
+ * （默认 Stream 1950）的委托通知，写入内存缓存并按固定周期随盘口帧推送给订阅用户；
+ * 委托通知按已订阅 userId 推送，无订阅用户直接丢弃（复用 WAL 模块内嵌 Aeron MediaDriver）。
  *
  * <p>配置：{@code config/websocket.properties}（端口、路径、推送间隔、档位数、Origin 白名单、
  * 观测端口）；Aeron 拓扑与 {@code config/order.properties} 共用（{@code aeron.dir} /
@@ -79,6 +82,7 @@ public final class WebSocketMain {
         OrderBookSnapshotConsumer consumer = null;
         TradeStreamConsumer tradeConsumer = null;
         KlineSnapshotConsumer klineConsumer = null;
+        OrderNotificationConsumer notificationConsumer = null;
         OrderBookWebSocketServer server = null;
         MetricsHttpServer metrics = null;
         try {
@@ -98,6 +102,14 @@ public final class WebSocketMain {
             TradeCacheWarmup.warmAsync(tradeCache, HistorySupport.config(), LOG);
             server = new OrderBookWebSocketServer(
                     properties, symbols, cache, tradeCache, klineCache);
+            OrderBookWebSocketServer notificationTarget = server;
+            notificationConsumer = new OrderNotificationConsumer(
+                    aeron,
+                    settings.channel(),
+                    settings.orderNotifyStream(),
+                    notificationTarget::onOrderNotification,
+                    userId -> notificationTarget.registry().hasOrderSubscriber(userId));
+            notificationConsumer.start();
             int boundPort = server.start();
             final OrderBookSnapshotCache finalCache = cache;
             final RecentTradeCache finalTradeCache = tradeCache;
@@ -105,17 +117,19 @@ public final class WebSocketMain {
             final OrderBookSnapshotConsumer startedConsumer = consumer;
             final TradeStreamConsumer startedTradeConsumer = tradeConsumer;
             final KlineSnapshotConsumer startedKlineConsumer = klineConsumer;
+            final OrderNotificationConsumer startedNotificationConsumer = notificationConsumer;
             final OrderBookWebSocketServer startedServer = server;
             metrics = MetricsHttpServer.start(
                     config.getInt("metrics.port", DEFAULT_METRICS_PORT),
                     Map.of("/websocket", () -> statusJson(
                             settings, startedServer, startedConsumer, startedTradeConsumer,
-                            startedKlineConsumer, finalCache, finalTradeCache, finalKlineCache)));
+                            startedKlineConsumer, startedNotificationConsumer,
+                            finalCache, finalTradeCache, finalKlineCache)));
             LOG.log(Level.INFO,
                     "websocket service listening: port={0} path={1} pushIntervalMs={2} "
                             + "defaultDepth={3} maxDepth={4} orderBookStream={5} "
-                            + "klineStream={6} tradeStreams={7}~{8} snapshots={9} "
-                            + "metricsPort={10}",
+                            + "klineStream={6} orderNotifyStream={7} tradeStreams={8}~{9} "
+                            + "snapshots={10} metricsPort={11}",
                     Integer.toString(boundPort),
                     properties.path(),
                     Integer.toString(properties.pushIntervalMs()),
@@ -123,6 +137,7 @@ public final class WebSocketMain {
                     Integer.toString(properties.maxDepth()),
                     Integer.toString(settings.orderBookStream()),
                     Integer.toString(settings.klineStream()),
+                    Integer.toString(settings.orderNotifyStream()),
                     Integer.toString(tradeStreamIds[0]),
                     Integer.toString(tradeStreamIds[tradeStreamIds.length - 1]),
                     Integer.toString(symbols.size()),
@@ -130,6 +145,7 @@ public final class WebSocketMain {
         } catch (RuntimeException | InterruptedException e) {
             closeQuietly(metrics, "metrics");
             closeQuietly(server, "websocket-server");
+            closeQuietly(notificationConsumer, "order-notification-consumer");
             closeQuietly(klineConsumer, "kline-snapshot-consumer");
             closeQuietly(tradeConsumer, "trade-stream-consumer");
             closeQuietly(consumer, "orderbook-snapshot-consumer");
@@ -140,10 +156,12 @@ public final class WebSocketMain {
         final OrderBookSnapshotConsumer finalConsumer = consumer;
         final TradeStreamConsumer finalTradeConsumer = tradeConsumer;
         final KlineSnapshotConsumer finalKlineConsumer = klineConsumer;
+        final OrderNotificationConsumer finalNotificationConsumer = notificationConsumer;
         final MetricsHttpServer finalMetrics = metrics;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             closeQuietly(finalMetrics, "metrics");
             closeQuietly(finalServer, "websocket-server");
+            closeQuietly(finalNotificationConsumer, "order-notification-consumer");
             closeQuietly(finalKlineConsumer, "kline-snapshot-consumer");
             closeQuietly(finalTradeConsumer, "trade-stream-consumer");
             closeQuietly(finalConsumer, "orderbook-snapshot-consumer");
@@ -158,6 +176,7 @@ public final class WebSocketMain {
             OrderBookSnapshotConsumer consumer,
             TradeStreamConsumer tradeConsumer,
             KlineSnapshotConsumer klineConsumer,
+            OrderNotificationConsumer notificationConsumer,
             OrderBookSnapshotCache cache,
             RecentTradeCache tradeCache,
             KlineSnapshotCache klineCache) {
@@ -170,14 +189,21 @@ public final class WebSocketMain {
                 .append(",\"framesSent\":").append(server.pushService().framesSent())
                 .append(",\"connections\":").append(server.registry().connectionCount())
                 .append(",\"subscribers\":").append(server.registry().subscriberCount())
+                .append(",\"orderSubscribers\":")
+                .append(server.registry().orderSubscriberCount())
                 .append(",\"cachedSnapshots\":").append(cache.size())
                 .append(",\"cachedTrades\":").append(tradeCache.size())
                 .append(",\"cachedKlines\":").append(klineCache.size())
                 .append(",\"orderBookStream\":").append(settings.orderBookStream())
                 .append(",\"klineStream\":").append(settings.klineStream())
+                .append(",\"orderNotifyStream\":").append(settings.orderNotifyStream())
                 .append(",\"consumer\":").append(consumer.statusJson())
                 .append(",\"tradeConsumer\":").append(tradeConsumer.statusJson())
                 .append(",\"klineConsumer\":").append(klineConsumer.statusJson())
+                .append(",\"notificationConsumer\":")
+                .append(notificationConsumer.statusJson())
+                .append(",\"orderNotifications\":")
+                .append(server.orderNotificationPushService().statusJson())
                 .append('}')
                 .toString();
     }

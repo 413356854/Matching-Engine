@@ -184,8 +184,10 @@ import org.agrona.concurrent.UnsafeBuffer;
  * {@link OrderIngressCodec#symbolId(byte[])}）识别类型和 symbolId，不在此处做全量 decode，
  * 随后按目标 Order Slot 放入两条累加列表：
  * Freeze-Ack 与 Submit 的 cancelOrder 进入 update 列表，Submit 的 newOrder 进入 insert 列表。
- * 任一列表达到 {@value OrderSlotBatchCodec#MAX_RECORDS} 条立即投送；未满批尾单由
- * {@link #DEFAULT_ORDER_BATCH_MAX_WAIT_MILLIS}ms 兜底；关闭时强制刷新全部尾单。投送时只为
+ * 任一列表达到 {@value OrderSlotBatchCodec#MAX_RECORDS} 条立即投送；未满批尾单采用自适应
+ * 等待兜底：每提交一批按“批记录数/100 ms”计算下一批等待时长（上限
+ * {@link #DEFAULT_ORDER_BATCH_MAX_WAIT_MILLIS}ms），本轮取不到消息时等待置 0 立即刷新尾单；
+ * 关闭时强制刷新全部尾单。投送时只为
  * 本次列表从该 Slot 的共享序列号取一个批次 sequence，记录先作为一个 Ring 事件写进该 Slot 的
  * Disruptor RingBuffer（WAL 文件），再把同一列表编码为
  * {@link OrderSlotBatchCodec} 发往 {@code order-insert-slot-N} 或
@@ -248,11 +250,20 @@ public final class WalService implements AutoCloseable {
     /** Account Slot 默认未满批记录的最长等待时间（ms），到期后按当前条数提交批次。 */
     public static final long DEFAULT_BATCH_MAX_WAIT_MILLIS = 1L;
     /**
-     * Order insert/update 列表默认的未满 1000 条兜底等待（ms）。正常负载下任一列表达到
-     * {@value OrderSlotBatchCodec#MAX_RECORDS} 条立即投送；只有流量不足以凑满时才按此时间
-     * 提交当前条数，避免低流量尾单永久滞留。
+     * Order insert/update 列表未满 1000 条时自适应等待的上限（ms）。正常负载下任一列表达到
+     * {@value OrderSlotBatchCodec#MAX_RECORDS} 条立即投送；未满批时下一批等待时长按上一批
+     * 记录数/100 ms 计算并以上限截断（默认 10ms），取不到消息时等待置 0 立即提交尾单。
      */
-    public static final long DEFAULT_ORDER_BATCH_MAX_WAIT_MILLIS = 50L;
+    public static final long DEFAULT_ORDER_BATCH_MAX_WAIT_MILLIS = 10L;
+
+    /** Order WAL 自适应凑批等待时长：批记录数/100 ms，上限 maxWaitNanos；非正输入返回 0。 */
+    static long adaptiveOrderBatchWaitNanos(int recordCount, long maxWaitNanos) {
+        if (recordCount <= 0 || maxWaitNanos <= 0L) {
+            return 0L;
+        }
+        long waitNanos = recordCount * 10_000L; // recordCount / 100 ms
+        return Math.min(maxWaitNanos, waitNanos);
+    }
     /** 上游消费闸门关闭（重启申请等待收口）时，消费线程的休眠间隔。 */
     private static final long UPSTREAM_PAUSED_POLL_NANOS = 1_000_000L;
     /** 重启申请等待 consumed tracker 处理完已发布事件的最长时间。 */
@@ -528,9 +539,10 @@ public final class WalService implements AutoCloseable {
     }
 
     /**
-     * 指定 Account 与 Order 各自的未满批兜底等待时间。Order 的 insert/update 列表均以
-     * {@value OrderSlotBatchCodec#MAX_RECORDS} 条为满批阈值；达到阈值立即投送，未被阈值触发
-     * 的尾批由 {@code orderBatchMaxWaitMillis} 兜底。
+     * 指定 Account 与 Order 各自的未满批兜底等待上限。Order 的 insert/update 列表均以
+     * {@value OrderSlotBatchCodec#MAX_RECORDS} 条为满批阈值；达到阈值立即投送，未满批尾批
+     * 按上一批记录数/100 ms 自适应等待（上限 {@code orderBatchMaxWaitMillis}），无消息时
+     * 等待置 0 立即刷新。
      */
     public static WalService start(
             Aeron aeron, String channel, SlotStreamTopology topology, Path walRoot,
@@ -1450,7 +1462,14 @@ public final class WalService implements AutoCloseable {
         private final AtomicLong[] sequences;
         private final int batchRecords;
         private final long batchMaxWaitNanos;
+        /** Order 列表自适应等待上限（配置 wal.order-batch-max-wait-ms，默认 10ms）。 */
         private final long orderBatchMaxWaitNanos;
+        /**
+         * 当前 Order 下一批未满批时的等待时长（纳秒）：每次提交批次前按
+         * 批记录数/100 ms 计算（上限 orderBatchMaxWaitNanos）；本轮取不到消息时置 0。
+         * 仅 Order consumer 线程读写。
+         */
+        private long orderBatchWaitNanos;
         private final PendingBatch[] pendingBatches;
         /** Order consumer：按目标 Slot 暂存的待满 1000 条或超时投送的 newOrder 列表。 */
         private final PendingBatch[] orderInsertPending;
@@ -1668,8 +1687,17 @@ public final class WalService implements AutoCloseable {
                                 }
                             }
                             fragments = freezeAckFragments + submitFragments;
+                            boolean emptyPoll = fragments == 0;
+                            if (emptyPoll) {
+                                // 取不到消息：取消凑批等待，已有尾批立即刷新。
+                                orderBatchWaitNanos = 0L;
+                            }
                             long flushDueStart = System.nanoTime();
                             flushDueOrderBatches(flushDueStart);
+                            if (emptyPoll) {
+                                // 空轮询刷新尾批后仍将下一批等待置 0，下一条到达消息直接提交。
+                                orderBatchWaitNanos = 0L;
+                            }
                             long flushDueEnd = System.nanoTime();
                             stats.recordFlushDue(flushDueEnd - flushDueStart);
                             stats.recordLoopIteration(fragments);
@@ -2131,7 +2159,9 @@ public final class WalService implements AutoCloseable {
             }
         }
 
-        /** 未满 1000 条的 insert/update 列表在达到各自的首条等待上限后按当前条数兜底提交。 */
+        /**
+         * 未满 1000 条的 insert/update 列表在超过当前自适应等待时长后按当前条数兜底提交。
+         */
         private void flushDueOrderBatches(long nowNanos) {
             for (int slot = 0; slot < rings.length; slot++) {
                 flushOrderLaneIfDue(
@@ -2147,7 +2177,7 @@ public final class WalService implements AutoCloseable {
                 PendingBatch pending,
                 long nowNanos) {
             if (!pending.isEmpty()
-                    && nowNanos - pending.firstQueuedNanos() >= orderBatchMaxWaitNanos) {
+                    && nowNanos - pending.firstQueuedNanos() >= orderBatchWaitNanos) {
                 flushOrderLane(slot, lane, pending.take());
             }
         }
@@ -2184,6 +2214,9 @@ public final class WalService implements AutoCloseable {
                     throw new IllegalStateException("invalid order " + lane + " batch size: "
                             + recordCount + ", slot=" + slot);
                 }
+                // 每次提交批次前，按本批记录数/100 ms 计算下一批自适应等待时长（上限 10ms）。
+                orderBatchWaitNanos = adaptiveOrderBatchWaitNanos(
+                        recordCount, orderBatchMaxWaitNanos);
                 long assignStartNanos = stats != null ? System.nanoTime() : 0L;
                 long batchSequence = sequences[slot].incrementAndGet();
 

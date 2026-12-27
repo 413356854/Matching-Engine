@@ -13,6 +13,7 @@ import com.exchange.common.routing.SlotRouter;
  *   Account Settle WAL    3101（Order 解冻/结算合批 + Admin 充值）
  *   Order   Slot i：insert 入口队列 1000+i、update 入口队列 1200+i，结果流 1100+i
  *   Order   Slot i：委托历史流 1300+i、成交流 1400+i；行情队列（单条）1700、盘口快照队列（单条）1800
+ *   委托通知队列（单条）1950（Order update 线程 → websocket，best-effort）
  *   Account Slot i：命令队列 2000+i（由 WAL 模块分发），admin 充值应答 2100+i
  *   Account 资金流水流（单条）1600
  * </pre>
@@ -60,6 +61,9 @@ public final class AeronStreams {
     /** 盘口快照队列（Order update 线程 → websocket 模块，前 N 档盘口）。 */
     public static final int ORDER_BOOK_STREAM =
             SlotStreamTopology.DEFAULT_ORDER_BOOK_STREAM;
+    /** 委托通知队列（Order update 线程 → websocket 模块，best-effort 实时委托状态通知）。 */
+    public static final int ORDER_NOTIFY_STREAM =
+            SlotStreamTopology.DEFAULT_ORDER_NOTIFY_STREAM;
 
     /** 并行链路默认 Order Slot 数。 */
     public static final int DEFAULT_ORDER_SLOT_COUNT = SlotRouter.DEFAULT_ORDER_SLOT_COUNT;

@@ -42,6 +42,7 @@ class SlotStreamTopologyTest {
         assertThat(topology.orderBookStream()).isEqualTo(1_800);
         assertThat(topology.klineStream()).isEqualTo(1_900);
         assertThat(topology.orderSettleAckStream()).isEqualTo(3_102);
+        assertThat(topology.orderNotifyStream()).isEqualTo(1_950);
         assertThat(topology.singleSlot()).isFalse();
     }
 

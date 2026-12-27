@@ -48,6 +48,9 @@ import java.util.Arrays;
  *       读取每个变化交易对的前 N 档盘口（{@code OrderBookSnapshotCodec}），发往 websocket 模块消费；</li>
  *   <li>最新 K 线队列（{@code klineStream}，单条）：marketdata 模块把内存中发生变化的当前
  *       K 线快照（{@code KlineSnapshotCodec}）发往 websocket 模块，随盘口帧实时推送；</li>
+ *   <li>委托通知队列（{@code orderNotifyStream}，单条）：Order update 线程把本批 freezeAck
+ *       下单成功/失败与撮合后的委托状态结果集（{@code OrderNotificationBatchCodec}）以
+ *       best-effort 方式发往 websocket 模块，无订阅者/背压直接丢弃，不阻塞撮合主线程；</li>
  * </ul>
  *
  * <p>默认布局：</p>
@@ -60,6 +63,7 @@ import java.util.Arrays;
  *   Order   Slot i 委托历史流 = 1300 + i (1300~1301)
  *   Order   Slot i 成交流 = 1400 + i (1400~1401)
  *   Account 资金流水流 = 1600       行情队列 = 1700       盘口快照队列 = 1800       最新 K 线队列 = 1900
+ *   委托通知队列 = 1950
  *   Account Slot i 命令队列 = 2000 + i (2000~2001)   Account Slot i admin 应答 = 2100 + i (2100~2101)
  * </pre>
  *
@@ -84,7 +88,8 @@ public record SlotStreamTopology(
         int marketDataStream,
         int orderBookStream,
         int klineStream,
-        int orderSettleAckStream) {
+        int orderSettleAckStream,
+        int orderNotifyStream) {
 
     /** 默认 Order Slot 数。 */
     public static final int DEFAULT_ORDER_SLOT_COUNT = SlotRouter.DEFAULT_ORDER_SLOT_COUNT;
@@ -109,6 +114,8 @@ public record SlotStreamTopology(
     public static final int DEFAULT_ORDER_BOOK_STREAM = 1_800;
     /** 最新 K 线队列 Stream ID（单条，marketdata 模块 → websocket 模块）。 */
     public static final int DEFAULT_KLINE_STREAM = 1_900;
+    /** 委托通知队列 Stream ID（单条，Order update 线程 → websocket 模块，best-effort）。 */
+    public static final int DEFAULT_ORDER_NOTIFY_STREAM = 1_950;
     /** Order settle ack 控制流 Stream ID（单条，Order update → WAL；不写 WAL）。 */
     public static final int DEFAULT_ORDER_SETTLE_ACK_STREAM = 3_102;
     /**
@@ -130,6 +137,37 @@ public record SlotStreamTopology(
     public static final int DEFAULT_ACCOUNT_FREEZE_WAL_STREAM = 3_100;
     /** Account Settle WAL 入口队列（Order update 解冻/结算合批 + Admin 充值 → WAL 模块）。 */
     public static final int DEFAULT_ACCOUNT_SETTLE_WAL_STREAM = 3_101;
+
+    /**
+     * 兼容增加委托通知队列之前的 18 参数构造：委托通知队列使用默认 Stream ID（1950）。
+     */
+    public SlotStreamTopology(
+            int orderSlotCount,
+            int orderInsertStreamBase,
+            int orderUpdateStreamBase,
+            int orderReplyStreamBase,
+            int orderHistoryStreamBase,
+            int orderTradeStreamBase,
+            int accountSlotCount,
+            int accountRequestStreamBase,
+            int accountReplyStreamBase,
+            int orderSubmitWalStream,
+            int orderFreezeAckWalStream,
+            int accountFreezeWalStream,
+            int accountSettleWalStream,
+            int accountFundsStream,
+            int marketDataStream,
+            int orderBookStream,
+            int klineStream,
+            int orderSettleAckStream) {
+        this(orderSlotCount, orderInsertStreamBase, orderUpdateStreamBase,
+                orderReplyStreamBase, orderHistoryStreamBase, orderTradeStreamBase,
+                accountSlotCount, accountRequestStreamBase, accountReplyStreamBase,
+                orderSubmitWalStream, orderFreezeAckWalStream,
+                accountFreezeWalStream, accountSettleWalStream, accountFundsStream,
+                marketDataStream, orderBookStream, klineStream, orderSettleAckStream,
+                DEFAULT_ORDER_NOTIFY_STREAM);
+    }
 
     /**
      * 兼容增加 Order settle ack 控制流之前的 17 参数构造：该控制流使用默认 Stream ID。
@@ -368,7 +406,7 @@ public record SlotStreamTopology(
                 || accountFreezeWalStream <= 0 || accountSettleWalStream <= 0
                 || accountFundsStream <= 0 || marketDataStream <= 0
                 || orderBookStream <= 0 || klineStream <= 0
-                || orderSettleAckStream <= 0) {
+                || orderSettleAckStream <= 0 || orderNotifyStream <= 0) {
             throw new IllegalArgumentException("stream base ids must be > 0");
         }
         requireAllDisjoint(
@@ -377,7 +415,8 @@ public record SlotStreamTopology(
                 accountSlotCount, accountRequestStreamBase, accountReplyStreamBase,
                 orderSubmitWalStream, orderFreezeAckWalStream,
                 accountFreezeWalStream, accountSettleWalStream, accountFundsStream,
-                marketDataStream, orderBookStream, klineStream, orderSettleAckStream);
+                marketDataStream, orderBookStream, klineStream, orderSettleAckStream,
+                orderNotifyStream);
     }
 
     /** 默认 2 + 2 Slot 布局 + 四条 WAL 入口队列。 */
@@ -400,7 +439,8 @@ public record SlotStreamTopology(
                 DEFAULT_MARKET_DATA_STREAM,
                 DEFAULT_ORDER_BOOK_STREAM,
                 DEFAULT_KLINE_STREAM,
-                DEFAULT_ORDER_SETTLE_ACK_STREAM);
+                DEFAULT_ORDER_SETTLE_ACK_STREAM,
+                DEFAULT_ORDER_NOTIFY_STREAM);
     }
 
     /** 单 Slot 兼容布局（升级前的 1001/1007 + 1002/1003）。 */
@@ -496,6 +536,11 @@ public record SlotStreamTopology(
         return orderSettleAckStream;
     }
 
+    /** 委托通知队列（Order update 线程 → websocket 模块，best-effort 实时通知）。 */
+    public int orderNotifyStream() {
+        return orderNotifyStream;
+    }
+
     /** 全部 Order insert 入口队列（升序）。 */
     public int[] orderInsertStreams() {
         return streams(orderInsertStreamBase, orderSlotCount);
@@ -566,13 +611,15 @@ public record SlotStreamTopology(
             int marketDataStream,
             int orderBookStream,
             int klineStream,
-            int orderSettleAckStream) {
+            int orderSettleAckStream,
+            int orderNotifyStream) {
         String[] names = {
                 "order insert", "order update", "order reply", "order history", "order trade",
                 "account request", "account reply",
                 "order submit wal", "order freeze-ack wal",
                 "account freeze wal", "account settle wal",
                 "account funds", "market data", "order book", "kline", "order settle ack",
+                "order notify",
         };
         int[] bases = {
                 orderInsertStreamBase, orderUpdateStreamBase, orderReplyStreamBase,
@@ -581,11 +628,13 @@ public record SlotStreamTopology(
                 orderSubmitWalStream, orderFreezeAckWalStream,
                 accountFreezeWalStream, accountSettleWalStream, accountFundsStream,
                 marketDataStream, orderBookStream, klineStream, orderSettleAckStream,
+                orderNotifyStream,
         };
         int[] counts = {
                 orderSlotCount, orderSlotCount, orderSlotCount, orderSlotCount, orderSlotCount,
                 accountSlotCount, accountSlotCount,
                 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1,
         };
         for (int i = 0; i < bases.length; i++) {
             for (int j = i + 1; j < bases.length; j++) {
@@ -625,6 +674,7 @@ public record SlotStreamTopology(
                 + ", orderBook=" + orderBookStream
                 + ", kline=" + klineStream
                 + ", orderSettleAck=" + orderSettleAckStream
+                + ", orderNotify=" + orderNotifyStream
                 + '}';
     }
 }

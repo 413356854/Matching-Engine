@@ -8,6 +8,7 @@ import com.exchange.websocket.service.OrderBookSessionSender;
 import com.exchange.websocket.service.OrderBookSubscriptionRegistry;
 import com.exchange.websocket.service.SymbolDirectory;
 import com.exchange.websocket.vo.OrderBookMessage;
+import com.exchange.websocket.vo.OrderNotificationMessage;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
@@ -30,6 +31,8 @@ public final class OrderBookWebSocketHandler
             System.getLogger(OrderBookWebSocketHandler.class.getName());
     private static final String ACTION_SUBSCRIBE = "subscribe";
     private static final String ACTION_UNSUBSCRIBE = "unsubscribe";
+    private static final String ACTION_SUBSCRIBE_USER = "subscribeuser";
+    private static final String ACTION_UNSUBSCRIBE_USER = "unsubscribeuser";
 
     private final OrderBookSubscriptionRegistry registry;
     private final OrderBookMessageCodec codec;
@@ -84,6 +87,8 @@ public final class OrderBookWebSocketHandler
         switch (action) {
             case ACTION_SUBSCRIBE -> handleSubscribe(channel, command);
             case ACTION_UNSUBSCRIBE -> handleUnsubscribe(channel);
+            case ACTION_SUBSCRIBE_USER -> handleSubscribeUser(channel, command);
+            case ACTION_UNSUBSCRIBE_USER -> handleUnsubscribeUser(channel);
             default -> sendError(channel, null, "ACTION_INVALID");
         }
     }
@@ -115,6 +120,25 @@ public final class OrderBookWebSocketHandler
     private void handleUnsubscribe(Channel channel) {
         registry.unsubscribe(channel);
         sender.send(channel, codec.write(OrderBookMessage.unsubscribed()));
+    }
+
+    private void handleSubscribeUser(Channel channel, OrderBookSubscriptionCommand command) {
+        Long userId = command.userId();
+        if (userId == null) {
+            sendError(channel, null, "USER_REQUIRED");
+            return;
+        }
+        if (userId <= 0L) {
+            sendError(channel, null, "USER_INVALID");
+            return;
+        }
+        registry.subscribeUser(channel, userId);
+        sender.send(channel, codec.write(OrderNotificationMessage.userSubscribed(userId)));
+    }
+
+    private void handleUnsubscribeUser(Channel channel) {
+        registry.unsubscribeUser(channel);
+        sender.send(channel, codec.write(OrderNotificationMessage.userUnsubscribed()));
     }
 
     @Override

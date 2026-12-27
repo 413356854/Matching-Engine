@@ -4,6 +4,7 @@ import com.exchange.account.AccountResult;
 import com.exchange.account.FundsFlowSink;
 import com.exchange.common.history.FundsOp;
 import com.exchange.common.metrics.CoreMetrics;
+import com.exchange.common.time.HighResClock;
 import com.exchange.wal.WalCorruptionException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -179,7 +180,7 @@ public final class AccountEngine {
     }
 
     private static long nowMicros() {
-        return System.currentTimeMillis() * 1_000L;
+        return HighResClock.epochMicros();
     }
 
     /** Serializes all account state (recovery path; not on the hot path). */

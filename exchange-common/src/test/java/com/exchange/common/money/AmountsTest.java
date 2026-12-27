@@ -55,6 +55,24 @@ class AmountsTest {
     }
 
     @Test
+    void floorAveragePriceInvertsFloorAmountWithScales() {
+        // price=10000 (100.00), qty=100_000_000 (1 BTC) -> amount=100_000_000 (100 USDT)
+        assertThat(Amounts.floorAveragePrice(
+                100_000_000L, 100_000_000L, PRICE_SCALE, BASE_SCALE, QUOTE_SCALE))
+                .isEqualTo(10_000L);
+        // 累计两笔 1@100.00 + 1@200.00 -> 均价 150.00
+        long amountA = Amounts.floorAmount(1_000_000L, 100_000_000L,
+                PRICE_SCALE, BASE_SCALE, QUOTE_SCALE);
+        long amountB = Amounts.floorAmount(2_000_000L, 100_000_000L,
+                PRICE_SCALE, BASE_SCALE, QUOTE_SCALE);
+        assertThat(Amounts.floorAveragePrice(
+                amountA + amountB, 200_000_000L, PRICE_SCALE, BASE_SCALE, QUOTE_SCALE))
+                .isEqualTo(1_500_000L);
+        assertThat(Amounts.floorAveragePrice(0L, 1L, 0, 0, 0)).isZero();
+        assertThat(Amounts.floorAveragePrice(1L, 0L, 0, 0, 0)).isZero();
+    }
+
+    @Test
     void rejectsInvalidInputs() {
         assertThatThrownBy(() -> Amounts.floorAmount(0L, 1L, 0, 0, 0))
                 .isInstanceOf(IllegalArgumentException.class);

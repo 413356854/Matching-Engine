@@ -124,6 +124,8 @@ public final class OrderMain {
                 "marketdata-tick-aeron", settings.marketDataStream()));
         aeronStreams.add(new AeronStreamQueueMetrics.StreamQueue(
                 "orderbook-snapshot-aeron", settings.orderBookStream()));
+        aeronStreams.add(new AeronStreamQueueMetrics.StreamQueue(
+                "order-notification-aeron", settings.orderNotifyStream()));
         AeronStreamQueueMetrics aeronQueues =
                 new AeronStreamQueueMetrics(aeron, aeronStreams);
         MetricsHttpServer metrics = MetricsHttpServer.start(
@@ -146,7 +148,7 @@ public final class OrderMain {
                         + "accountFreezeWalStream={10} accountSettleWalStream={11} "
                         + "orderHistoryStreams={12}~{13} assignments={14} history={15} "
                         + "orderTradeStreams={16}~{17} marketDataStream={18} orderBookStream={19}"
-                        + " orderBookDepth={20}",
+                        + " orderBookDepth={20} orderNotifyStream={21}",
                 settings.aeronDir(), settings.channel(),
                 Integer.toString(settings.orderSlotCount()),
                 Integer.toString(settings.orderInsertStream(0)),
@@ -166,7 +168,8 @@ public final class OrderMain {
                 Integer.toString(settings.orderTradeStream(settings.orderSlotCount() - 1)),
                 Integer.toString(settings.marketDataStream()),
                 Integer.toString(settings.orderBookStream()),
-                Integer.toString(orderBookDepth));
+                Integer.toString(orderBookDepth),
+                Integer.toString(settings.orderNotifyStream()));
         new CountDownLatch(1).await();
     }
 

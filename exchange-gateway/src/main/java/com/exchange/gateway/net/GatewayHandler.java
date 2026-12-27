@@ -6,6 +6,7 @@ import com.exchange.common.api.OrderRequest;
 import com.exchange.common.metrics.CoreMetrics;
 import com.exchange.common.api.OrderResult;
 import com.exchange.common.market.RejectReason;
+import com.exchange.common.time.HighResClock;
 import com.exchange.gateway.order.GatewayOrderHandler;
 import com.exchange.transport.sbe.CancelOrderDecoder;
 import com.exchange.transport.sbe.MessageHeaderDecoder;
@@ -32,6 +33,9 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
     @Override
     protected void channelRead0(ChannelHandlerContext context, ByteBuf frame) {
         CoreMetrics.gatewayRequest();
+        // 下单延迟起点：请求到达 Gateway 的高精度单调时间戳（覆盖客户端传入值，复用 timestamp 字段）。
+        long ingressNanos = HighResClock.monotonicNanos();
+        long ingressTimestamp = HighResClock.tagMonotonicNanos(ingressNanos);
         if (frame.readableBytes() < 2) {
             context.close();
             return;
@@ -51,7 +55,8 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
         }
         try {
             switch (type) {
-                case GatewayFrames.TYPE_NEW_ORDER -> handleNewOrder(context, payload);
+                case GatewayFrames.TYPE_NEW_ORDER ->
+                        handleNewOrder(context, payload, ingressTimestamp);
                 case GatewayFrames.TYPE_CANCEL_ORDER -> handleCancel(context, payload);
                 case GatewayFrames.TYPE_ORDER_LIST_QUERY ->
                         handleOrderListQuery(context, payload);
@@ -63,7 +68,8 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
         }
     }
 
-    private void handleNewOrder(ChannelHandlerContext context, byte[] payload) {
+    private void handleNewOrder(
+            ChannelHandlerContext context, byte[] payload, long ingressTimestamp) {
         UnsafeBuffer buffer = new UnsafeBuffer(payload);
         MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
         if (header.templateId() != NewOrderDecoder.TEMPLATE_ID) {
@@ -82,9 +88,10 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 decoder.price(),
                 decoder.quantity(),
                 decoder.clientOrderId(),
-                decoder.timestamp(),
+                ingressTimestamp,
                 decoder.amount());
-        writeResult(context, orderHandler.submit(request), request.orderType());
+        OrderResult result = orderHandler.submit(request);
+        writeResult(context, result, request.orderType());
     }
 
     private void handleCancel(ChannelHandlerContext context, byte[] payload) {
@@ -148,7 +155,7 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
             byte reason) {
         writeResponse(context, GatewayFrames.TYPE_ORDER_LIST_RESPONSE,
                 GatewayFrames.encodeOrderListResponse(
-                        result, userId, symbolId, reason, System.currentTimeMillis()));
+                        result, userId, symbolId, reason, HighResClock.epochMicros()));
     }
 
     private void writeResult(ChannelHandlerContext context, OrderResult result, byte orderType) {

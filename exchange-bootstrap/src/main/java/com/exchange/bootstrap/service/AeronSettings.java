@@ -28,6 +28,7 @@ import java.nio.file.Path;
  *   marketdata.stream            行情队列（Order update 线程 → marketdata 模块，默认 1700）
  *   orderbook.stream             盘口快照队列（Order update 线程 → websocket 模块，默认 1800）
  *   kline.stream                 最新 K 线队列（marketdata 模块 → websocket 模块，默认 1900）
+ *   ordernotify.stream           委托通知队列（Order update 线程 → websocket 模块，默认 1950）
  * </pre>
  *
  * <p>{@code order.request-stream-base} 是拆分前旧键，未配置新键时仍作为 insert 起始值的兼容
@@ -71,6 +72,8 @@ public record AeronSettings(Path aeronDir, String channel, SlotStreamTopology st
                 SlotStreamTopology.DEFAULT_ORDER_BOOK_STREAM);
         int klineStream = config.getInt("kline.stream",
                 SlotStreamTopology.DEFAULT_KLINE_STREAM);
+        int orderNotifyStream = config.getInt("ordernotify.stream",
+                SlotStreamTopology.DEFAULT_ORDER_NOTIFY_STREAM);
         if (legacyOrderRequest != null) {
             return new SlotStreamTopology(
                     1,
@@ -96,7 +99,8 @@ public record AeronSettings(Path aeronDir, String channel, SlotStreamTopology st
                     orderBookStream,
                     klineStream,
                     stream(config, "order.settle-ack-stream", null,
-                            SlotStreamTopology.DEFAULT_ORDER_SETTLE_ACK_STREAM));
+                            SlotStreamTopology.DEFAULT_ORDER_SETTLE_ACK_STREAM),
+                    orderNotifyStream);
         }
         int insertBase = config.get("order.insert-stream-base", null) != null
                 ? config.getInt("order.insert-stream-base",
@@ -131,7 +135,8 @@ public record AeronSettings(Path aeronDir, String channel, SlotStreamTopology st
                 orderBookStream,
                 klineStream,
                 stream(config, "order.settle-ack-stream", null,
-                        SlotStreamTopology.DEFAULT_ORDER_SETTLE_ACK_STREAM));
+                        SlotStreamTopology.DEFAULT_ORDER_SETTLE_ACK_STREAM),
+                orderNotifyStream);
     }
 
     /** 读取 Stream 配置；新键缺失时兼容旧的合并队列配置键。 */
@@ -198,6 +203,11 @@ public record AeronSettings(Path aeronDir, String channel, SlotStreamTopology st
     /** 最新 K 线队列（marketdata 模块 → websocket 模块）。 */
     public int klineStream() {
         return streams.klineStream();
+    }
+
+    /** 委托通知队列（Order update 线程 → websocket 模块）。 */
+    public int orderNotifyStream() {
+        return streams.orderNotifyStream();
     }
 
     /** Order settle ack 控制流（Order update → WAL，仅更新 consumed，不写 WAL）。 */

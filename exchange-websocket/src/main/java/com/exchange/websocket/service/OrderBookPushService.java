@@ -2,6 +2,7 @@ package com.exchange.websocket.service;
 
 import com.exchange.common.kline.KlineSnapshot;
 import com.exchange.common.market.OrderBookSnapshot;
+import com.exchange.common.time.HighResClock;
 import com.exchange.marketdata.trade.RecentTradeCache;
 import com.exchange.marketdata.trade.TradeRecord;
 import com.exchange.marketdata.vo.KlineView;
@@ -138,7 +139,7 @@ public final class OrderBookPushService implements AutoCloseable {
 
     /** 同一帧只构造一次盘口 + 最新成交 + 最新 K 线；尚未收到快照时推送空的买卖梯。 */
     private String buildPayload(int symbolId, String symbol, int depth) {
-        long nowMicros = System.currentTimeMillis() * 1_000L;
+        long nowMicros = HighResClock.epochMicros();
         OrderBookSnapshot snapshot = cache.getOrEmpty(symbolId, nowMicros);
         List<TradeView> trades;
         try {

@@ -2,6 +2,7 @@ package com.exchange.websocket.service;
 
 import com.exchange.websocket.dto.OrderBookSubscriptionCommand;
 import com.exchange.websocket.vo.OrderBookMessage;
+import com.exchange.websocket.vo.OrderNotificationMessage;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -25,6 +26,10 @@ public final class OrderBookMessageCodec {
     }
 
     public String write(OrderBookMessage message) {
+        return MAPPER.writeValueAsString(message);
+    }
+
+    public String write(OrderNotificationMessage message) {
         return MAPPER.writeValueAsString(message);
     }
 }

@@ -28,12 +28,14 @@ public record OrderBackupState(
             long quantity,
             long requestedAmount,
             long filledQuantity,
+            long filledAmount,
             byte status,
             int frozenAccountId,
             long frozenRemaining,
             long freezeId,
             long correlationId,
             long createdAtMicros,
+            long submittedAtMicros,
             long updatedAtMicros,
             boolean archived) {
     }

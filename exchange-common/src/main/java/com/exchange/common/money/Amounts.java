@@ -78,6 +78,57 @@ public final class Amounts {
     }
 
     /**
+     * 由累计成交金额与累计成交数量反推成交均价（价格最小单位，向下取整）。
+     *
+     * <p>与 {@link #floorAmount} 互逆：{@code price = amount × 10^(priceScale +
+     * baseRawScale - quoteRawScale) / quantity}，用于委托通知中的累计成交均价；
+     * 数量或金额非正时返回 0。</p>
+     */
+    public static long floorAveragePrice(long amount, long quantity,
+                                         int priceScale, int baseRawScale, int quoteRawScale) {
+        if (amount <= 0L || quantity <= 0L) {
+            return 0L;
+        }
+        checkScale(priceScale);
+        checkScale(baseRawScale);
+        checkScale(quoteRawScale);
+        int netScale = priceScale + baseRawScale - quoteRawScale;
+        try {
+            if (netScale >= 0) {
+                if (netScale > MAX_SCALE) {
+                    throw new ArithmeticException("scale out of long range");
+                }
+                long numerator = netScale == 0
+                        ? amount
+                        : Math.multiplyExact(amount, POW10[netScale]);
+                return numerator / quantity;
+            }
+            int shift = -netScale;
+            if (shift > MAX_SCALE) {
+                throw new ArithmeticException("scale out of long range");
+            }
+            long denominator = Math.multiplyExact(quantity, POW10[shift]);
+            return amount / denominator;
+        } catch (ArithmeticException e) {
+            return floorAveragePriceWide(amount, quantity, netScale);
+        }
+    }
+
+    /** {@link #floorAveragePrice} 的 BigInteger 回退路径。 */
+    private static long floorAveragePriceWide(long amount, long quantity, int netScale) {
+        BigInteger numerator = BigInteger.valueOf(amount);
+        BigInteger denominator = BigInteger.valueOf(quantity);
+        if (netScale >= 0) {
+            numerator = numerator.multiply(TEN.pow(netScale));
+        } else {
+            denominator = denominator.multiply(TEN.pow(-netScale));
+        }
+        BigInteger result = numerator.divide(denominator);
+        BigInteger longMax = BigInteger.valueOf(Long.MAX_VALUE);
+        return result.compareTo(longMax) > 0 ? Long.MAX_VALUE : result.longValueExact();
+    }
+
+    /**
      * 给定计价币预算，计算在 {@code price} 价位最多可成交的基础币数量。
      *
      * <p>预算约束按精确金额判断：{@code price × q × 10^quoteRawScale ≤ budget ×
