@@ -2,7 +2,7 @@
 
 Matching Flash 是一个基于 **Java 21** 构建的高自主、高性能现货（Spot）交易撮合系统：以 **Aeron** 承载模块间低延迟消息流、**Disruptor** 驱动无锁队列与并行流水线、**SBE** 完成二进制编解码，核心撮合引擎、批次 WAL（`MWBR` v2 / `WCCM` v2）与 2 Order Slot + 2 Account Slot 并行架构均为自研实现，**支持 WAL 备份模式回放与生产模式重启回放恢复**，覆盖下单、冻结、撮合、结算、历史归档、行情 K 线到监控运维全链路；配套 QuestDB 历史库、MySQL、WebSocket 行情推送、Admin 管理后台与 React 币币交易页，支持模块化单体与 13 模块多进程集群两种形态。
 
-在单机 8 逻辑核、`-Xmx3072m` 环境下，主链压测以 **300k/s × 5min（9000 万单）** 全部受理、**0 拒绝、0 失败批次**完成，实测 **299,244 TPS**，batch HTTP P99 1,613.20ms，WAL 落盘速率 116.80 MB/s，全链路 `wal-errors=0`。
+在单机 8 逻辑核、`-Xmx3072m` 环境下，主链压测以 **300k/s × 5min（9000 万单）** 全部受理、**0 拒绝、0 失败批次**完成，实测 **299,313 TPS**，batch HTTP P50 371.67ms / P99 1,744.24ms，WAL 落盘速率 80.95 MB/s，JFR 每单分配 3.49 KB，全链路 `wal-errors=0`。
 
 压测报告：<a href="test-reports/TEST-REPORT.md" style="color:#0969da;text-decoration:underline;"><u>test-reports/TEST-REPORT.md</u></a>（环境前提、压测口径、六流程耗时埋点、WAL / 队列 / GC 数据与瓶颈结论）。
 
@@ -16,17 +16,17 @@ Matching Flash 是一个基于 **Java 21** 构建的高自主、高性能现货�
 | --- | --- |
 | 压测目标 / 结果 | 300k/s × 5min = 9000 万单；**PASS**（`LOADTEST_BATCH_DONE status=OK`，`success_ratio=1.0000`） |
 | 受理 / 拒绝 / 失败批次 | **90,000,000 / 0 / 0**（受理率 100.00%）；批次数 **7,200 / 7,200** |
-| achieved_rate | **299,244/s**（driver elapsed 300.758s） |
-| batch HTTP 延迟 | P50 **503.37ms** / P90 **701.86ms** / P99 **1,613.20ms** / P99.9 2,801.91ms；mean 514.34ms |
-| 六流程驱动窗口 busy | `order.update` **62.06%**、`wal.account` 41.04%、`wal.order` 33.73%、`order.insert` 31.16%、`account.settle` 20.19%、`account.freeze` 18.40% |
-| CPU（8 逻辑核） | 单体平均 **482.46% core**（60.31%，4.82 核）；整机平均 **554.98% core**（69.37%）；整机 ≥90% 累计 20s（6.7%）、≥99% 累计 2s（0.7%） |
-| WAL 落盘 | 454 文件 / **35.134 GB** / **116.80 MB/s**；450,000,036 条记录（1,496,011 记录/s） |
-| 队列 | 仅入口 `order-submit-wal-aeron` 满 80/150 次；4 条 Slot ring 与下游队列全程 0 次满 |
-| GC / 内存 | GC 暂停 1,381 次 / 8,334.4ms（2.77%）；Young 均 8.77ms / 最大 21.57ms；Full GC **0**；无 OOM；0 WARN/ERROR |
+| achieved_rate | **299,313/s**（driver elapsed 300.688s） |
+| batch HTTP 延迟 | P50 **371.67ms** / P90 **525.47ms** / P99 **1,744.24ms** / P99.9 4,708.72ms；mean 391.32ms |
+| 六流程驱动窗口 busy | `order.update` **57.40%**、`wal.account` 37.83%、`wal.order` 30.91%、`order.insert` 28.75%、`account.settle` 8.28%、`account.freeze` 6.01% |
+| CPU（8 逻辑核） | 单体平均 **372.42% core**（46.55%，3.72 核）；整机平均 **404.61% core**（50.58%）；整机 ≥90% 累计 4s（1.3%）、≥99% 累计 0s（0.0%） |
+| WAL 落盘 | 514 文件 / **24.360 GB** / **80.95 MB/s**；450,000,036 条记录（1,495,325 记录/s）；270.67 B/单 |
+| 队列 | 仅入口 `order-submit-wal-aeron` 满 67/149 次；4 条 Slot ring 与下游队列全程 0 次满；writer pending 峰值 2.57×（驱动直采 7.35×，无 ≥10×） |
+| GC / 内存 | GC 暂停 766 次 / 3,576.5ms（1.19%）；Young 均 7.20ms / 最大 14.07ms；Full GC **0**；无 OOM；0 WARN/ERROR；JFR 每单分配 3.49 KB / 每单回收 3.26 KB |
 | 正确性 | `wal-errors=0`；order WAL 180,000,008 条、account WAL 270,000,028 条 `decoded=consumed=distributed=persisted` 全链路闭环 |
-| 瓶颈结论 | 全程稳定约 300k/s 节拍；最热单线程为 `account-slot-1`（驱动窗口 busy **80.09%**）；WAL 稳态带宽达 300k/s 名义需求 **99.7%**，是继续提升吞吐的结构性限制 |
+| 瓶颈结论 | 全程稳定约 300k/s 节拍；最热单线程为 `order-slot-1-update`（驱动窗口 busy **57.61%**，`order-slot-0-update` 57.20%）；`account-slot-1` busy 35.97% 已非瓶颈；分配最大热点 `AccountCommandBatchCodec.decodeBatch:375` 7.25%、`AccountCommandCodec$Freeze` 2.75% |
 
-> 完整报告：[`test-reports/TEST-REPORT.md`](test-reports/TEST-REPORT.md)（基线报告，批次 WAL 前版本）。
+> 完整报告：[`test-reports/TEST-REPORT.md`](test-reports/TEST-REPORT.md)。
 > 口径说明：压测入口为 Gateway 本地批量接口 `POST /batchTest`（即 `GatewayOrderHandler.submit` 正式路径，绕过 TCP/SBE 编解码与 Gateway 限流，写入 Order Submit WAL 后即受理；下游余额 / 撮合拒绝不在该接口响应中统计，报告中为 0 拒绝）。
 
 ---
@@ -377,9 +377,9 @@ curl.exe -X POST "http://127.0.0.1:9105/batchTest?orders=10000&userId=51&symbol=
 - 采集的常开观测数据：Order `/order-lanes`、`/flow-stats`，Account `/flow-stats`，WAL `/order-wal-stats`、`/account-wal-stats`、`/queues`；脚本结束时自动保存对应 JSON。
 - `MainchainLoadTestMain` 读到 `ORDER_ACCEPTED` 即完成，延迟口径为“提交 → Gateway 入队受理”。
 
-### 基线报告
+### 压测报告
 
-完整报告：[test-reports/TEST-REPORT.md](test-reports/TEST-REPORT.md)，结论摘要见上文「性能结果（300k/s × 5min）」：300k/s × 5min = 9000 万单 **PASS**，受理/拒绝/失败批次 90,000,000 / 0 / 0，`achieved_rate=299,244/s`，batch HTTP P50/P90/P99 = 503.37 / 701.86 / 1,613.20ms，WAL 454 文件 / 35.134 GB / 116.80 MB/s。
+完整报告：[test-reports/TEST-REPORT.md](test-reports/TEST-REPORT.md)，结论摘要见上文「性能结果（300k/s × 5min）」：300k/s × 5min = 9000 万单 **PASS**，受理/拒绝/失败批次 90,000,000 / 0 / 0，`achieved_rate=299,313/s`，batch HTTP P50/P90/P99 = 371.67 / 525.47 / 1,744.24ms，WAL 514 文件 / 24.360 GB / 80.95 MB/s。
 
 ### 备份与生产恢复验证
 
