@@ -6,8 +6,6 @@ import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.OrderSummary;
 import com.exchange.common.api.TradeFill;
 import com.exchange.common.history.HistorySink;
-import com.exchange.common.history.OrderHistoryRecord;
-import com.exchange.common.history.TradeHistoryRecord;
 import com.exchange.common.market.OrderBookSnapshot;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.OrderType;
@@ -307,9 +305,9 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         applyFill(maker, quantity, amount);
         CoreMetrics.matchingTrade();
         long now = nowMicros();
-        tradeHistory.onTradeHistory(new TradeHistoryRecord(
+        tradeHistory.onTradeHistory(
                 tradeId, symbolId, price, quantity, amount,
-                takerOrderId, makerOrderId, takerSide, now));
+                takerOrderId, makerOrderId, takerSide, now);
         long takerUserId = taker != null ? taker.userId : 0L;
         long makerUserId = maker != null ? maker.userId : 0L;
         boolean settled = settleTrade(
@@ -650,7 +648,8 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     private void archiveRecord(OrderRecord record, byte status) {
         record.archived = true;
         record.updatedAtMicros = nowMicros();
-        OrderHistoryRecord historyRecord = new OrderHistoryRecord(
+        removeOrder(record);
+        orderHistory.onOrderHistory(
                 record.orderId,
                 record.userId,
                 record.symbolId,
@@ -662,8 +661,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
                 record.quantity - record.filledQuantity,
                 record.createdAtMicros,
                 record.updatedAtMicros);
-        removeOrder(record);
-        orderHistory.onOrderHistory(historyRecord);
     }
 
     // ------------------------------------------------------------------

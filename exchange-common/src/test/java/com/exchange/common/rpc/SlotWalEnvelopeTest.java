@@ -89,6 +89,107 @@ class SlotWalEnvelopeTest {
     }
 
     @Test
+    void encodeBatchIntoMatchesEncodeAndHonorsTargetCapacity() {
+        byte[] first = "first".getBytes(StandardCharsets.UTF_8);
+        byte[] second = new byte[0];
+        List<SlotWalEnvelope.SourceProgress> sources = List.of(
+                new SlotWalEnvelope.SourceProgress(
+                        1, OrderSlotBatchCodec.Lane.UPDATE, 9L));
+        byte[] expected = SlotWalEnvelope.encodeBatch(2, 33L, List.of(first, second), sources);
+        assertThat(SlotWalEnvelope.encodedBatchLength(
+                2, 33L, List.of(first, second), sources)).isEqualTo(expected.length);
+
+        byte[] target = new byte[expected.length + 7];
+        java.util.Arrays.fill(target, (byte) 0x7F);
+        int length = SlotWalEnvelope.encodeBatchInto(
+                2, 33L, List.of(first, second), sources, target);
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(java.util.Arrays.copyOf(target, length)).isEqualTo(expected);
+        assertThat(target[length]).isEqualTo((byte) 0x7F);
+        assertThat(SlotWalEnvelope.decode(java.util.Arrays.copyOf(target, length)).sequence())
+                .isEqualTo(33L);
+
+        assertThatThrownBy(() -> SlotWalEnvelope.encodeBatchInto(
+                2, 33L, List.of(first), List.of(), new byte[4]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+    }
+
+    @Test
+    void decodedViewReturnsZeroCopySlicesAndReusesScratchAcrossMessages() {
+        byte[] first = "first-payload".getBytes(StandardCharsets.UTF_8);
+        byte[] second = new byte[0];
+        byte[] third = "third".getBytes(StandardCharsets.UTF_8);
+        List<SlotWalEnvelope.SourceProgress> sources = List.of(
+                new SlotWalEnvelope.SourceProgress(1, OrderSlotBatchCodec.Lane.UPDATE, 7L));
+        byte[] encoded = SlotWalEnvelope.encodeBatch(
+                2, 42L, List.of(first, second, third), sources);
+        byte[] buffer = new byte[encoded.length + 17];
+        java.util.Arrays.fill(buffer, (byte) 0x7F);
+        System.arraycopy(encoded, 0, buffer, 0, encoded.length);
+
+        SlotWalEnvelope.DecodedView view = new SlotWalEnvelope.DecodedView();
+        assertThat(view.decode(buffer, encoded.length)).isSameAs(view);
+        assertThat(view.source()).isSameAs(buffer);
+        assertThat(view.slot()).isEqualTo(2);
+        assertThat(view.sequence()).isEqualTo(42L);
+        assertThat(view.recordCount()).isEqualTo(3);
+        assertThat(view.sources()).containsExactlyElementsOf(sources);
+        assertThat(java.util.Arrays.copyOfRange(
+                buffer, view.recordOffset(0), view.recordOffset(0) + view.recordLength(0)))
+                .isEqualTo(first);
+        assertThat(view.recordLength(1)).isZero();
+        assertThat(java.util.Arrays.copyOfRange(
+                buffer, view.recordOffset(2), view.recordOffset(2) + view.recordLength(2)))
+                .isEqualTo(third);
+
+        // 复用同一 view 解码更长的新消息：扩容 offsets/lengths 并清空 sources。
+        java.util.List<byte[]> big = new java.util.ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            big.add(new byte[i + 1]);
+        }
+        byte[] next = SlotWalEnvelope.encodeBatch(0, 100L, big);
+        assertThat(view.decode(next, next.length)).isSameAs(view);
+        assertThat(view.slot()).isZero();
+        assertThat(view.sequence()).isEqualTo(100L);
+        assertThat(view.recordCount()).isEqualTo(40);
+        assertThat(view.sources()).isEmpty();
+        for (int i = 0; i < 40; i++) {
+            assertThat(view.recordLength(i)).isEqualTo(i + 1);
+        }
+
+        // 旧单条 v1 信封也可视图解码。
+        byte[] legacyPayload = "legacy".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer legacy = ByteBuffer.allocate(SlotWalEnvelope.HEADER_LENGTH + legacyPayload.length)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putInt(SlotWalEnvelope.MAGIC)
+                .putShort(SlotWalEnvelope.LEGACY_SINGLE_VERSION)
+                .putInt(3)
+                .putLong(9L)
+                .put(legacyPayload);
+        assertThat(view.decode(legacy.array(), legacy.capacity())).isSameAs(view);
+        assertThat(view.slot()).isEqualTo(3);
+        assertThat(view.sequence()).isEqualTo(9L);
+        assertThat(view.recordCount()).isEqualTo(1);
+        assertThat(java.util.Arrays.copyOfRange(
+                legacy.array(), view.recordOffset(0),
+                view.recordOffset(0) + view.recordLength(0)))
+                .isEqualTo(legacyPayload);
+
+        // 与 decode 一致：损坏/尾部多余/版本不支持均拒绝。
+        assertThatThrownBy(() -> view.decode(encoded, encoded.length + 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> view.decode(
+                java.util.Arrays.copyOf(encoded, encoded.length - 1), encoded.length - 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        byte[] wrongVersion = encoded.clone();
+        ByteBuffer.wrap(wrongVersion).order(ByteOrder.BIG_ENDIAN).putShort(4, (short) 2);
+        assertThatThrownBy(() -> view.decode(wrongVersion, wrongVersion.length))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("version");
+    }
+
+    @Test
     void rejectsOldPerRecordSequenceVersionAndInvalidEnvelope() {
         byte[] oldVersion = SlotWalEnvelope.encodeBatch(0, 1L, List.of(new byte[] {1}));
         ByteBuffer.wrap(oldVersion).order(ByteOrder.BIG_ENDIAN).putShort(4, (short) 2);

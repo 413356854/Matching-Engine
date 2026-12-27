@@ -13,6 +13,31 @@ import org.junit.jupiter.api.Test;
 class MessageWalBatchCodecTest {
 
     @Test
+    void encodeIntoMatchesEncodeAndRejectsSmallOrNullTarget() {
+        byte[] first = "first".getBytes(StandardCharsets.UTF_8);
+        byte[] second = "second-record".getBytes(StandardCharsets.UTF_8);
+        WalBatchRecord batch = WalBatchRecord.of(
+                41L, 2, WalBatchRecord.TypeSource.ORDER_UPDATE, List.of(first, second));
+        byte[] expected = MessageWalBatchCodec.encode(batch);
+        assertThat(MessageWalBatchCodec.encodedLength(batch)).isEqualTo(expected.length);
+
+        byte[] target = new byte[expected.length + 9];
+        java.util.Arrays.fill(target, (byte) 0x7F);
+        int length = MessageWalBatchCodec.encodeInto(batch, target);
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(java.util.Arrays.copyOf(target, length)).isEqualTo(expected);
+        assertThat(target[length]).isEqualTo((byte) 0x7F);
+
+        assertThatThrownBy(() -> MessageWalBatchCodec.encodeInto(batch, new byte[4]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> MessageWalBatchCodec.encodeInto(batch, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MessageWalBatchCodec.encodedLength(null))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void roundTripPreservesBatchSequenceMetadataAndRecordOrder() {
         byte[] first = "first".getBytes(StandardCharsets.UTF_8);
         byte[] second = "second-record".getBytes(StandardCharsets.UTF_8);

@@ -458,6 +458,18 @@ public final class AeronAccountServer implements AutoCloseable {
         private final long[] orderUpdateApplied;
         private final Thread thread;
         private final UnsafeBuffer sendBuffer = new UnsafeBuffer(new byte[1_024]);
+        /** FREEZE_ACK 定长复用缓冲：编码后由 offerAck 同步拷入 sendBuffer（或回放 clone），可反复覆盖。 */
+        private final byte[] freezeAckBuffer = new byte[OrderIngressCodec.FREEZE_ACK_LENGTH];
+        /**
+         * 入站 WAL 信封复用缓冲：handler 内 decode（零拷贝视图）→ dispatch 全部同步完成后即可覆盖；
+         * 典型信封 ~50–70 KB，初始 64 KB，按需增长。
+         */
+        private byte[] inboundBuffer = new byte[64 * 1024];
+        /** 入站信封零拷贝视图解码器（offsets/lengths 数组与 sources 列表逐消息复用）。 */
+        private final SlotWalEnvelope.DecodedView decodedView = new SlotWalEnvelope.DecodedView();
+        /** Account Slot 单线程逐条 dispatch 复用：SettleFill 解码后立即消费、不跨条持有。 */
+        private final AccountCommandCodec.SettleFill settleFillSlot =
+                new AccountCommandCodec.SettleFill();
         /** 非 null 时处于启动回放：回执等 Aeron 出站只收集到本地，不直接写 Publication。 */
         private final ThreadLocal<Consumer<AeronReplayOutput>> replayOutputs = new ThreadLocal<>();
         private volatile boolean running = true;
@@ -631,10 +643,13 @@ public final class AeronAccountServer implements AutoCloseable {
                 if (length <= 0) {
                     return;
                 }
-                byte[] payload = new byte[length];
-                buffer.getBytes(offset, payload);
+                if (length > inboundBuffer.length) {
+                    inboundBuffer = new byte[length];
+                }
+                byte[] payload = inboundBuffer;
+                buffer.getBytes(offset, payload, 0, length);
                 try {
-                    SlotWalEnvelope.Envelope envelope = SlotWalEnvelope.decode(payload);
+                    SlotWalEnvelope.DecodedView envelope = decodedView.decode(payload, length);
                     if (envelope.slot() != slot) {
                         decodeErrors++;
                         LOG.log(Level.WARNING,
@@ -643,9 +658,9 @@ public final class AeronAccountServer implements AutoCloseable {
                         return;
                     }
                     try {
-                        for (SlotWalEnvelope.Record record : envelope.records()) {
+                        for (int i = 0, count = envelope.recordCount(); i < count; i++) {
                             handled++;
-                            dispatch(record.payload());
+                            dispatch(payload, envelope.recordOffset(i), envelope.recordLength(i));
                         }
                     } finally {
                         try {
@@ -655,7 +670,7 @@ public final class AeronAccountServer implements AutoCloseable {
                             // 无论本批是否产生 FREEZE_ACK 消息，都返回一条 freeze-ack 批次记录
                             // （批次序列号 + 消费消息数），供 WAL 释放 freeze-ack 水位。
                             applySourceProgress(envelope.sources());
-                            offerFreezeAckBatchRecord(envelope);
+                            offerFreezeAckBatchRecord(envelope.sequence(), envelope.recordCount());
                         }
                     }
                 } catch (RuntimeException e) {
@@ -685,9 +700,7 @@ public final class AeronAccountServer implements AutoCloseable {
          * 向 order-freeze-ack-wal（3001）发送本入站批次的 freeze-ack 批次记录；即使本批没有
          * FREEZE 命令（未产生 FREEZE_ACK）也必须发送，WAL 据此按消费消息数回补 freeze-ack 水位。
          */
-        private void offerFreezeAckBatchRecord(SlotWalEnvelope.Envelope envelope) {
-            int count = envelope.recordCount();
-            long sequence = envelope.sequence();
+        private void offerFreezeAckBatchRecord(long sequence, int count) {
             java.util.List<FreezeAckBatchRecordCodec.OrderApplied> applied =
                     new java.util.ArrayList<>(orderInsertApplied.length);
             for (int orderSlot = 0; orderSlot < orderInsertApplied.length; orderSlot++) {
@@ -725,27 +738,39 @@ public final class AeronAccountServer implements AutoCloseable {
         }
 
         private void dispatch(byte[] payload) {
+            dispatch(payload, 0, payload.length);
+        }
+
+        private void dispatch(byte[] src, int offset, int length) {
             FlowTiming.Batch flowBatch = null;
             long startedNanos = System.nanoTime();
             try {
-                AccountCommandCodec.Command command;
-                command = AccountCommandCodec.decode(payload);
-                switch (command) {
-                    case AccountCommandCodec.Freeze freeze -> {
-                        flowBatch = freezeBatch;
-                        handleFreeze(freeze);
-                    }
-                    case AccountCommandCodec.Release release -> {
-                        flowBatch = releaseBatch;
-                        handleRelease(release);
-                    }
-                    case AccountCommandCodec.SettleFill settleFill -> {
-                        flowBatch = settleBatch;
-                        handleSettleFill(settleFill);
-                    }
-                    case AccountCommandCodec.Deposit deposit -> {
-                        flowBatch = depositBatch;
-                        handleDeposit(deposit);
+                byte type = AccountCommandCodec.type(src, offset, length);
+                if (type == AccountCommandCodec.TYPE_SETTLE_FILL) {
+                    // 最热命令：解码进本 Slot 复用实例（逐条消费、不跨条持有），不再逐条分配对象。
+                    AccountCommandCodec.decodeSettleFillInto(src, offset, length, settleFillSlot);
+                    flowBatch = settleBatch;
+                    handleSettleFill(settleFillSlot);
+                } else {
+                    AccountCommandCodec.Command command =
+                            AccountCommandCodec.decode(src, offset, length);
+                    switch (command) {
+                        case AccountCommandCodec.Freeze freeze -> {
+                            flowBatch = freezeBatch;
+                            handleFreeze(freeze);
+                        }
+                        case AccountCommandCodec.Release release -> {
+                            flowBatch = releaseBatch;
+                            handleRelease(release);
+                        }
+                        case AccountCommandCodec.SettleFill settleFill -> {
+                            flowBatch = settleBatch;
+                            handleSettleFill(settleFill);
+                        }
+                        case AccountCommandCodec.Deposit deposit -> {
+                            flowBatch = depositBatch;
+                            handleDeposit(deposit);
+                        }
                     }
                 }
             } catch (RuntimeException e) {
@@ -765,10 +790,10 @@ public final class AeronAccountServer implements AutoCloseable {
                     freeze.orderId(),
                     freeze.accountId(),
                     freeze.amount());
-            byte[] ack = OrderIngressCodec.encodeFreezeAck(
+            OrderIngressCodec.encodeFreezeAckInto(
                     freeze.orderId(), freeze.freezeId(), freeze.userId(),
-                    freeze.symbolId(), result, slot);
-            offerAck(orderFreezeAckWalPublication, ack);
+                    freeze.symbolId(), result, slot, freezeAckBuffer);
+            offerAck(orderFreezeAckWalPublication, freezeAckBuffer);
         }
 
         private void handleRelease(AccountCommandCodec.Release release) {

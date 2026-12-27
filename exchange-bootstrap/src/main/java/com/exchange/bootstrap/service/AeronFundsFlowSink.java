@@ -2,6 +2,7 @@ package com.exchange.bootstrap.service;
 
 import com.exchange.account.FundsFlowSink;
 import com.exchange.common.history.FundsFlowRecord;
+import com.exchange.common.history.FundsFlowRecordPool;
 import com.exchange.common.rpc.FundsFlowBatchCodec;
 import io.aeron.Publication;
 import java.lang.System.Logger;
@@ -20,16 +21,32 @@ import org.agrona.concurrent.UnsafeBuffer;
  * {@link FundsFlowBatchCodec#MAX_RECORDS} 条封装为批次信封 offer 到共享的
  * {@code account-funds-flow-aeron} Publication。下游背压时阻塞重试，不静默丢弃（与 Order
  * 两条历史流一致）。多个 Account Slot 复用同一个 {@link Publication}（Aeron Publication
- * 支持多线程并发 offer），每个 Slot 各自持有待发列表与发送缓冲。</p>
+ * 支持多线程并发 offer），每个 Slot 各自持有待发列表、复用记录池与复用编码缓冲。</p>
+ *
+ * <p>资金流水记录通过 {@link FundsFlowRecordPool} 按批次复用：启动时预分配
+ * {@code 2 × MAX_RECORDS} 个对象（一次入站信封最多 1000 条命令，每条 SETTLE 产生 2 行流水），
+ * {@link #onFundsFlow} 原地写入池对象，{@link #flushBatch} 编码完成后统一归还。正常发送路径
+ * 直接编码进本 Slot 的复用编码缓冲（{@link FundsFlowBatchCodec#MAX_ENVELOPE_LENGTH}）并
+ * offer，不再分配批次 {@code byte[]}、不再经发送缓冲二次拷贝。记录与编码缓冲只在本 Slot
+ * 线程内使用（回放与正常运行串行），不跨线程共享。</p>
  */
 public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
 
     private static final Logger LOG = System.getLogger(AeronFundsFlowSink.class.getName());
 
+    /**
+     * 单个入站信封最多 {@link FundsFlowBatchCodec#MAX_RECORDS} 条命令，其中每条 SETTLE_FILL
+     * 产生 2 行流水（借记 + 贷记），因此一次 flush 的待发记录上限为 2 倍。
+     */
+    private static final int RECORD_POOL_CAPACITY = 2 * FundsFlowBatchCodec.MAX_RECORDS;
+
     private final Publication publication;
     private final int slot;
-    private final List<FundsFlowRecord> pending = new ArrayList<>(1_024);
-    private UnsafeBuffer sendBuffer = new UnsafeBuffer(new byte[8 * 1_024]);
+    private final List<FundsFlowRecord> pending = new ArrayList<>(RECORD_POOL_CAPACITY);
+    private final FundsFlowRecordPool recordPool = new FundsFlowRecordPool(RECORD_POOL_CAPACITY);
+    /** 复用编码缓冲：单帧最大（69,014 B），编码后直接 offer；Aeron offer 同步拷贝，返回后可复用。 */
+    private final byte[] encodeBytes = new byte[FundsFlowBatchCodec.MAX_ENVELOPE_LENGTH];
+    private final UnsafeBuffer encodeBuffer = new UnsafeBuffer(encodeBytes);
     private long sequence;
     private volatile boolean running = true;
     private long sentBatches;
@@ -66,9 +83,11 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
         }
         sequence++;
         long eventId = ((long) slot << 48) | (sequence & 0x0000_FFFF_FFFF_FFFFL);
-        pending.add(new FundsFlowRecord(
+        FundsFlowRecord record = recordPool.acquire();
+        record.set(
                 eventId, userId, accountId, op, orderId, tradeId,
-                amount, availableAfter, frozenAfter, occurredAtMicros));
+                amount, availableAfter, frozenAfter, occurredAtMicros);
+        pending.add(record);
     }
 
     @Override
@@ -76,9 +95,9 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
         if (pending.isEmpty()) {
             return;
         }
-        Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
-        if (replayOutput != null) {
-            try {
+        try {
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            if (replayOutput != null) {
                 for (int from = 0; from < pending.size();
                         from += FundsFlowBatchCodec.MAX_RECORDS) {
                     int to = Math.min(pending.size(), from + FundsFlowBatchCodec.MAX_RECORDS);
@@ -87,26 +106,23 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
                     replayOutput.accept(new AeronReplayOutput(
                             slot, publication, envelope, false));
                 }
-            } finally {
-                pending.clear();
+                return;
             }
-            return;
-        }
-        try {
             for (int from = 0; from < pending.size();
                     from += FundsFlowBatchCodec.MAX_RECORDS) {
                 int to = Math.min(pending.size(), from + FundsFlowBatchCodec.MAX_RECORDS);
-                List<FundsFlowRecord> chunk = pending.subList(from, to);
-                byte[] envelope = FundsFlowBatchCodec.encode(slot, chunk);
-                if (offer(envelope)) {
+                int length = FundsFlowBatchCodec.encodeInto(slot, pending, from, to, encodeBytes);
+                if (offer(encodeBuffer, length)) {
                     sentBatches++;
-                    sentRecords += chunk.size();
+                    sentRecords += to - from;
                 } else {
-                    droppedRecords += chunk.size();
+                    droppedRecords += to - from;
                 }
             }
         } finally {
+            // encode 已把字段拷入 byte[] / 回放输出只保留 envelope 字节，记录可整批归还池。
             pending.clear();
+            recordPool.reset();
         }
     }
 
@@ -122,17 +138,12 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
     @Override
     public void clearBatch() {
         pending.clear();
+        recordPool.reset();
     }
 
-    private boolean offer(byte[] payload) {
-        UnsafeBuffer buffer = sendBuffer;
-        if (payload.length > buffer.capacity()) {
-            buffer = new UnsafeBuffer(new byte[payload.length]);
-            sendBuffer = buffer;
-        }
-        buffer.putBytes(0, payload, 0, payload.length);
+    private boolean offer(UnsafeBuffer buffer, int length) {
         while (running) {
-            long result = publication.offer(buffer, 0, payload.length);
+            long result = publication.offer(buffer, 0, length);
             if (result >= 0L) {
                 return true;
             }

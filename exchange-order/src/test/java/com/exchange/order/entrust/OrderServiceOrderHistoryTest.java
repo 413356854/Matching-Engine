@@ -39,13 +39,19 @@ class OrderServiceOrderHistoryTest {
     }
 
     private final List<OrderHistoryRecord> history = new ArrayList<>();
+    private final OrderHistorySink historySink =
+            (orderId, userId, symbolId, side, status, price, quantity,
+                    filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros) ->
+                    history.add(new OrderHistoryRecord(
+                            orderId, userId, symbolId, side, status, price, quantity,
+                            filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros));
     private final Map<Long, OrderResult> results = new HashMap<>();
     private final OrderService service = new OrderServiceImpl(
             new NoopAsyncAccount(),
             results::put,
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),
             HistorySink.NOOP,
-            history::add);
+            historySink);
     private long nextCorrelation = 1_000L;
 
     private static OrderRequest request(
@@ -150,8 +156,17 @@ class OrderServiceOrderHistoryTest {
                 },
                 Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),
                 HistorySink.NOOP,
-                loadTestHistory::add,
-                loadTestTrades::add);
+                (orderId, userId, symbolId, side, status, price, quantity,
+                        filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros) ->
+                        loadTestHistory.add(new OrderHistoryRecord(
+                                orderId, userId, symbolId, side, status, price, quantity,
+                                filledQuantity, remainingQuantity,
+                                createdAtMicros, updatedAtMicros)),
+                (tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,
+                        takerSide, executedAtMicros) ->
+                        loadTestTrades.add(new TradeHistoryRecord(
+                                tradeId, symbolId, price, quantity, amount,
+                                takerOrderId, makerOrderId, takerSide, executedAtMicros)));
         try {
             asyncService.submitAsync(request(1L, 10L, Side.SELL, 100L, 10L), 101L);
             asyncService.onFreezeAck(1L, 1L, 10L, SYMBOL, AsyncAccountPort.OK);

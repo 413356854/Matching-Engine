@@ -40,7 +40,12 @@ class FundsFlowConsumerTest {
             List<FundsFlowRecord> received =
                     Collections.synchronizedList(new ArrayList<FundsFlowRecord>());
             try (FundsFlowConsumer consumer = new FundsFlowConsumer(
-                    aeron, CHANNEL, stream, received::addAll)) {
+                    aeron, CHANNEL, stream, records -> {
+                        // 消费端记录为池化复用对象，断言方保存独立副本。
+                        for (FundsFlowRecord record : records) {
+                            received.add(record.copy());
+                        }
+                    })) {
                 consumer.start();
                 try (Publication publication = aeron.addPublication(CHANNEL, stream)) {
                     FundsFlowRecord first = new FundsFlowRecord(
@@ -57,6 +62,20 @@ class FundsFlowConsumerTest {
                     assertThat(consumer.decodeErrors()).isZero();
                     assertThat(consumer.statusJson())
                             .contains("\"records\":2")
+                            .contains("\"lastSlot\":1");
+
+                    // 第二批：复用池内记录实例后，已保存的断言副本与第二批字段都不串数据。
+                    FundsFlowRecord third = new FundsFlowRecord(
+                            3L, 202L, 2, FundsOp.SETTLE, 11L, 12L,
+                            500L, 4_500L, 250L, 1_700_000_000_002_000L);
+                    offer(publication, FundsFlowBatchCodec.encode(1, List.of(third)));
+                    await(() -> received.size() == 3
+                            && consumer.recordsReceived() == 3L, 5_000L);
+                    assertThat(received).containsExactly(first, second, third);
+                    assertThat(consumer.batchesReceived()).isEqualTo(2L);
+                    assertThat(consumer.decodeErrors()).isZero();
+                    assertThat(consumer.statusJson())
+                            .contains("\"records\":3")
                             .contains("\"lastSlot\":1");
                 }
             }

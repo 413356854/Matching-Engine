@@ -80,6 +80,8 @@ public final class MessageWalWriter implements AutoCloseable {
     private final byte[] crcBytes = new byte[WalFormat.CRC_LENGTH];
     private final ByteBuffer crcBuffer = ByteBuffer.wrap(crcBytes).order(ByteOrder.LITTLE_ENDIAN);
     private final ByteBuffer writeBuffer = ByteBuffer.allocate(WRITE_BUFFER_BYTES);
+    /** 复用批次编码缓冲：编码→CRC→拷入 writeBuffer/写文件 全部同步完成，返回后可覆盖。 */
+    private byte[] encodeBuffer = new byte[WRITE_BUFFER_BYTES];
 
     private FileChannel channel;
     private long fileFrom;
@@ -242,12 +244,16 @@ public final class MessageWalWriter implements AutoCloseable {
         if (recordsInFile >= batchRecordsPerFile) {
             rollFile();
         }
-        byte[] payload = MessageWalBatchCodec.encode(batch);
-        if (payload.length > maxPayloadBytes) {
+        int payloadLength = MessageWalBatchCodec.encodedLength(batch);
+        if (payloadLength > maxPayloadBytes) {
             throw new IllegalArgumentException(
-                    "invalid payload length: batch payload=" + payload.length
+                    "invalid payload length: batch payload=" + payloadLength
                             + " max=" + maxPayloadBytes);
         }
+        if (payloadLength > encodeBuffer.length) {
+            encodeBuffer = new byte[payloadLength];
+        }
+        payloadLength = MessageWalBatchCodec.encodeInto(batch, encodeBuffer);
         headerBuffer.clear();
         headerBuffer
                 .putInt(WalFormat.MAGIC)
@@ -255,20 +261,20 @@ public final class MessageWalWriter implements AutoCloseable {
                 .putInt(slot)
                 .putLong(batch.sequence())
                 .putShort(EVENT_BATCH)
-                .putInt(payload.length)
+                .putInt(payloadLength)
                 .flip();
         crc32c.reset();
         crc32c.update(headerBytes, 0, WalFormat.HEADER_LENGTH);
-        crc32c.update(payload, 0, payload.length);
+        crc32c.update(encodeBuffer, 0, payloadLength);
         crcBuffer.clear();
         crcBuffer.putInt((int) crc32c.getValue()).flip();
-        int recordLength = WalFormat.RECORD_OVERHEAD + payload.length;
+        int recordLength = WalFormat.RECORD_OVERHEAD + payloadLength;
         if (writeBuffer.remaining() < recordLength) {
             flushBuffer();
             if (recordLength > writeBuffer.capacity()) {
                 try {
                     writeFully(headerBuffer);
-                    writeFully(ByteBuffer.wrap(payload));
+                    writeFully(ByteBuffer.wrap(encodeBuffer, 0, payloadLength));
                     writeFully(crcBuffer);
                 } catch (IOException e) {
                     throw new UncheckedIOException("failed to append message WAL batch record", e);
@@ -279,7 +285,7 @@ public final class MessageWalWriter implements AutoCloseable {
             }
         }
         writeBuffer.put(headerBytes);
-        writeBuffer.put(payload);
+        writeBuffer.put(encodeBuffer, 0, payloadLength);
         writeBuffer.put(crcBytes);
         completeAppend(batch);
         return filePosition + writeBuffer.position();

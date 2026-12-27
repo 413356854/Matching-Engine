@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.exchange.common.history.TradeHistoryRecord;
+import com.exchange.common.history.TradeHistoryRecordPool;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -28,6 +30,36 @@ class TradeHistoryBatchCodecTest {
         assertThat(batch.records()).containsExactly(first, second);
         assertThat(payload).hasSize(
                 TradeHistoryBatchCodec.HEADER_LENGTH + 2 * TradeHistoryBatchCodec.RECORD_LENGTH);
+    }
+
+    @Test
+    void decodeIntoReusesPooledRecordsAcrossBatches() {
+        TradeHistoryRecordPool pool = new TradeHistoryRecordPool(4);
+        List<TradeHistoryRecord> out = new ArrayList<>();
+        TradeHistoryRecord first = record(11L, 100L, 4L);
+        TradeHistoryRecord second = record(12L, 99L, 6L);
+        byte[] payload = TradeHistoryBatchCodec.encode(1, List.of(first, second));
+
+        int slot = TradeHistoryBatchCodec.decodeInto(payload, out, pool);
+        assertThat(slot).isEqualTo(1);
+        assertThat(out).containsExactly(first, second);
+        assertThat(pool.used()).isEqualTo(2);
+        TradeHistoryRecord pooledFirst = out.get(0);
+
+        pool.reset();
+        out.clear();
+        TradeHistoryRecord third = record(13L, 98L, 5L);
+        byte[] next = TradeHistoryBatchCodec.encode(0, List.of(third));
+        assertThat(TradeHistoryBatchCodec.decodeInto(next, out, pool)).isZero();
+        assertThat(out).hasSize(1);
+        assertThat(out.get(0)).isSameAs(pooledFirst);
+        assertThat(out.get(0)).isEqualTo(third);
+
+        out.add(new TradeHistoryRecord());
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.decodeInto(
+                new byte[] {1, 2, 3}, out, pool))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(out).isEmpty();
     }
 
     @Test

@@ -1,6 +1,7 @@
 package com.exchange.history;
 
 import com.exchange.common.history.FundsFlowRecord;
+import com.exchange.common.history.FundsFlowRecordPool;
 import com.exchange.common.rpc.FundsFlowBatchCodec;
 import com.exchange.transport.aeron.AeronIdleStrategies;
 import io.aeron.Aeron;
@@ -8,6 +9,7 @@ import io.aeron.FragmentAssembler;
 import io.aeron.Subscription;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.agrona.DirectBuffer;
@@ -29,6 +31,13 @@ public final class FundsFlowConsumer implements AutoCloseable {
     private final Subscription subscription;
     private final FragmentAssembler assembler;
     private final FundsFlowWriter writer;
+    /** 单线程消费（history-funds-flow-consumer）：启动预建记录池，按批复用记录实例。 */
+    private final FundsFlowRecordPool recordPool =
+            new FundsFlowRecordPool(FundsFlowBatchCodec.MAX_RECORDS);
+    private final List<FundsFlowRecord> batchRecords =
+            new ArrayList<>(FundsFlowBatchCodec.MAX_RECORDS);
+    /** payload 复用缓冲（单帧最大 69,014 B）；超长异常帧时按需扩容。 */
+    private byte[] payloadBuffer = new byte[FundsFlowBatchCodec.MAX_ENVELOPE_LENGTH];
     private final Thread thread;
     private final AtomicLong batches = new AtomicLong();
     private final AtomicLong records = new AtomicLong();
@@ -82,28 +91,36 @@ public final class FundsFlowConsumer implements AutoCloseable {
         if (length <= 0) {
             return;
         }
-        byte[] payload = new byte[length];
-        buffer.getBytes(offset, payload);
-        FundsFlowBatchCodec.Batch batch;
+        if (length > payloadBuffer.length) {
+            payloadBuffer = new byte[length];
+        }
+        buffer.getBytes(offset, payloadBuffer, 0, length);
+        int slot;
         try {
-            batch = FundsFlowBatchCodec.decode(payload);
+            slot = FundsFlowBatchCodec.decodeInto(
+                    payloadBuffer, length, batchRecords, recordPool);
         } catch (RuntimeException e) {
+            batchRecords.clear();
+            recordPool.reset();
             decodeErrors.incrementAndGet();
             LOG.log(Level.ERROR, "history funds-flow consumer: invalid batch", e);
             return;
         }
-        List<FundsFlowRecord> recordsInBatch = batch.records();
         try {
-            writer.write(recordsInBatch);
+            writer.write(batchRecords);
+            lastSlot.set(slot);
+            batches.incrementAndGet();
+            records.addAndGet(batchRecords.size());
         } catch (RuntimeException e) {
             decodeErrors.incrementAndGet();
             LOG.log(Level.ERROR, "history funds-flow consumer: writer failed on slot {0}",
-                    batch.slot(), e);
+                    slot, e);
             return;
+        } finally {
+            // writer 必须在返回前消费完列表（见 FundsFlowWriter 约定），此处整批归还池。
+            batchRecords.clear();
+            recordPool.reset();
         }
-        lastSlot.set(batch.slot());
-        batches.incrementAndGet();
-        records.addAndGet(recordsInBatch.size());
     }
 
     /** 已从 Aeron 批次收到并交给 writer 的资金流水行数。 */

@@ -39,7 +39,12 @@ class TradeHistoryConsumerTest {
             List<TradeHistoryRecord> received =
                     Collections.synchronizedList(new ArrayList<TradeHistoryRecord>());
             try (TradeHistoryConsumer consumer = new TradeHistoryConsumer(
-                    aeron, CHANNEL, streams, received::addAll)) {
+                    aeron, CHANNEL, streams, records -> {
+                        // 消费端记录为池化复用对象，断言方保存独立副本。
+                        for (TradeHistoryRecord record : records) {
+                            received.add(record.copy());
+                        }
+                    })) {
                 consumer.start();
                 try (Publication publication = aeron.addPublication(CHANNEL, streams[1])) {
                     TradeHistoryRecord first = new TradeHistoryRecord(
@@ -55,6 +60,18 @@ class TradeHistoryConsumerTest {
                     assertThat(consumer.batchesReceived()).isEqualTo(1L);
                     assertThat(consumer.decodeErrors()).isZero();
                     assertThat(consumer.statusJson()).contains("\"records\":2");
+
+                    // 第二批：复用池内记录实例后，已保存的断言副本与第二批字段都不串数据。
+                    TradeHistoryRecord third = new TradeHistoryRecord(
+                            44L, 2, 97L, 7L, 679L, 23L, 13L, (byte) 1,
+                            1_700_000_000_002_000L);
+                    offer(publication, TradeHistoryBatchCodec.encode(1, List.of(third)));
+                    await(() -> received.size() == 3
+                            && consumer.recordsReceived() == 3L, 5_000L);
+                    assertThat(received).containsExactly(first, second, third);
+                    assertThat(consumer.batchesReceived()).isEqualTo(2L);
+                    assertThat(consumer.decodeErrors()).isZero();
+                    assertThat(consumer.statusJson()).contains("\"records\":3");
                 }
             }
         } finally {

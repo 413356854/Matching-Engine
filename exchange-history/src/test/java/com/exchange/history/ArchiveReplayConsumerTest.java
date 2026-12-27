@@ -364,7 +364,7 @@ class ArchiveReplayConsumerTest {
 
         @Override
         public void write(List<OrderHistoryRecord> records) {
-            received.addAll(records);
+            capture(records);
         }
 
         @Override
@@ -373,8 +373,15 @@ class ArchiveReplayConsumerTest {
             if (failNext.getAndUpdate(value -> value > 0 ? value - 1 : 0) > 0) {
                 return false;
             }
-            received.addAll(records);
+            capture(records);
             return true;
+        }
+
+        /** 回放消费端记录为池化复用对象，断言方保存独立副本。 */
+        private void capture(List<OrderHistoryRecord> records) {
+            for (OrderHistoryRecord record : records) {
+                received.add(record.copy());
+            }
         }
     }
 
@@ -384,13 +391,20 @@ class ArchiveReplayConsumerTest {
 
         @Override
         public void write(List<TradeHistoryRecord> records) {
-            received.addAll(records);
+            capture(records);
         }
 
         @Override
         public boolean tryWrite(List<TradeHistoryRecord> records) {
-            received.addAll(records);
+            capture(records);
             return true;
+        }
+
+        /** 回放消费端记录为池化复用对象，断言方保存独立副本。 */
+        private void capture(List<TradeHistoryRecord> records) {
+            for (TradeHistoryRecord record : records) {
+                received.add(record.copy());
+            }
         }
     }
 
@@ -402,7 +416,7 @@ class ArchiveReplayConsumerTest {
 
         @Override
         public void write(List<FundsFlowRecord> records) {
-            received.addAll(records);
+            capture(records);
         }
 
         @Override
@@ -411,8 +425,15 @@ class ArchiveReplayConsumerTest {
             if (failNext.getAndUpdate(value -> value > 0 ? value - 1 : 0) > 0) {
                 return false;
             }
-            received.addAll(records);
+            capture(records);
             return true;
+        }
+
+        /** 回放消费端记录为池化复用对象，断言方保存独立副本。 */
+        private void capture(List<FundsFlowRecord> records) {
+            for (FundsFlowRecord record : records) {
+                received.add(record.copy());
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package com.exchange.history;
 
 import com.exchange.common.history.TradeHistoryRecord;
+import com.exchange.common.history.TradeHistoryRecordPool;
 import com.exchange.common.rpc.TradeHistoryBatchCodec;
 import com.exchange.transport.aeron.AeronIdleStrategies;
 import io.aeron.Aeron;
@@ -8,6 +9,7 @@ import io.aeron.FragmentAssembler;
 import io.aeron.Subscription;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import org.agrona.DirectBuffer;
@@ -29,6 +31,11 @@ public final class TradeHistoryConsumer implements AutoCloseable {
     private final Subscription[] subscriptions;
     private final FragmentAssembler[] assemblers;
     private final TradeHistoryWriter writer;
+    /** 单线程消费（history-trade-consumer）：启动预建记录池，按批复用记录实例。 */
+    private final TradeHistoryRecordPool recordPool =
+            new TradeHistoryRecordPool(TradeHistoryBatchCodec.MAX_RECORDS);
+    private final List<TradeHistoryRecord> batchRecords =
+            new ArrayList<>(TradeHistoryBatchCodec.MAX_RECORDS);
     private final Thread thread;
     private final AtomicLong batches = new AtomicLong();
     private final AtomicLong records = new AtomicLong();
@@ -98,33 +105,37 @@ public final class TradeHistoryConsumer implements AutoCloseable {
         }
         byte[] payload = new byte[length];
         buffer.getBytes(offset, payload);
-        TradeHistoryBatchCodec.Batch batch;
+        int slot;
         try {
-            batch = TradeHistoryBatchCodec.decode(payload);
+            slot = TradeHistoryBatchCodec.decodeInto(payload, batchRecords, recordPool);
         } catch (RuntimeException e) {
+            batchRecords.clear();
+            recordPool.reset();
             decodeErrors.incrementAndGet();
             LOG.log(Level.ERROR, "history trade consumer: invalid batch on slot {0}",
                     expectedSlot, e);
             return;
         }
-        if (batch.slot() != expectedSlot) {
-            decodeErrors.incrementAndGet();
-            LOG.log(Level.WARNING,
-                    "history trade consumer: batch slot mismatch expected={0} actual={1}",
-                    expectedSlot, batch.slot());
-            return;
-        }
-        List<TradeHistoryRecord> recordsInBatch = batch.records();
         try {
-            writer.write(recordsInBatch);
+            if (slot != expectedSlot) {
+                decodeErrors.incrementAndGet();
+                LOG.log(Level.WARNING,
+                        "history trade consumer: batch slot mismatch expected={0} actual={1}",
+                        expectedSlot, slot);
+                return;
+            }
+            writer.write(batchRecords);
+            batches.incrementAndGet();
+            records.addAndGet(batchRecords.size());
         } catch (RuntimeException e) {
             decodeErrors.incrementAndGet();
             LOG.log(Level.ERROR, "history trade consumer: writer failed on slot {0}",
                     expectedSlot, e);
-            return;
+        } finally {
+            // writer 必须在返回前消费完列表（见 TradeHistoryWriter 约定），此处整批归还池。
+            batchRecords.clear();
+            recordPool.reset();
         }
-        batches.incrementAndGet();
-        records.addAndGet(recordsInBatch.size());
     }
 
     /** 已从 Aeron 批次收到并交给 writer 的成交记录数。 */

@@ -36,11 +36,18 @@ public final class MessageWalBatchCodec {
     }
 
     public static byte[] encode(WalBatchRecord batch) {
+        int length = encodedLength(batch);
+        byte[] bytes = new byte[length];
+        writeBatch(batch, bytes, length);
+        return bytes;
+    }
+
+    /** 编码所需的精确字节数（含批次头与各记录长度前缀），供复用缓冲按需扩容。 */
+    public static int encodedLength(WalBatchRecord batch) {
         if (batch == null) {
             throw new IllegalArgumentException("batch must not be null");
         }
         List<byte[]> records = batch.records();
-        int recordCount = records.size();
         long encodedBytes = HEADER_LENGTH;
         for (byte[] record : records) {
             if (record == null) {
@@ -51,20 +58,38 @@ public final class MessageWalBatchCodec {
         if (encodedBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("WAL batch too large: " + encodedBytes);
         }
-        byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        return (int) encodedBytes;
+    }
+
+    /**
+     * 把批次编码进调用方复用缓冲，返回写入长度（不分配编码数组）。
+     * 供每个 {@link MessageWalWriter} 在自己的同步写路径内复用同一块缓冲。
+     */
+    public static int encodeInto(WalBatchRecord batch, byte[] target) {
+        int length = encodedLength(batch);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "WAL batch encode target too small: required=" + length
+                            + (target == null ? "" : ", capacity=" + target.length));
+        }
+        writeBatch(batch, target, length);
+        return length;
+    }
+
+    private static void writeBatch(WalBatchRecord batch, byte[] target, int length) {
+        List<byte[]> records = batch.records();
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
         out.putInt(MAGIC);
         out.putShort(VERSION);
         out.put(batch.typeSource().code());
         out.put((byte) 0);
         out.putInt(batch.slotSource());
         out.putLong(batch.sequence());
-        out.putInt(recordCount);
+        out.putInt(records.size());
         for (byte[] record : records) {
             out.putInt(record.length);
             out.put(record);
         }
-        return bytes;
     }
 
     public static WalBatchRecord decode(byte[] payload) {

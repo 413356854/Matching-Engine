@@ -1508,6 +1508,13 @@ public final class WalService implements AutoCloseable {
         private final boolean offerBreakdown;
         private final OfferBreakdownProbe offerProbe;
         private volatile boolean forceOperations;
+        /** 信封复用缓冲初始大小（典型信封 ~50–110 KB，预热后不再增长）。 */
+        private static final int ENVELOPE_BUFFER_BYTES = 128 * 1024;
+        /**
+         * 单线程分发信封复用缓冲（Order/Account consumer 实例各自独占）：encode→offer 同步完成，
+         * Aeron offer 同步拷贝后可复用；按本次信封精确长度按需增长。
+         */
+        private byte[] envelopeBuffer = new byte[ENVELOPE_BUFFER_BYTES];
         private final boolean orderTracing;
         private final String messageStage;
         private final String copyStage;
@@ -2247,20 +2254,24 @@ public final class WalService implements AutoCloseable {
                 }
 
                 byte[] envelope;
+                int envelopeLength;
                 long encodeStartNanos = stats != null ? System.nanoTime() : 0L;
                 try (TraceScope ignoredEnvelope = Trace.open(envelopeStages[slot])) {
-                    envelope = OrderSlotBatchCodec.encodePayloads(
+                    int required = OrderSlotBatchCodec.encodedPayloadsLength(
                             slot, lane, batchSequence, payloads);
+                    envelope = envelopeBuffer(required);
+                    envelopeLength = OrderSlotBatchCodec.encodePayloadsInto(
+                            slot, lane, batchSequence, payloads, envelope);
                 }
                 if (stats != null) {
                     stats.recordEncode(lane, System.nanoTime() - encodeStartNanos);
-                    stats.recordEnvelopeBytes(lane, envelope.length);
+                    stats.recordEnvelopeBytes(lane, envelopeLength);
                 }
                 Publication publication = lane == OrderSlotBatchCodec.Lane.INSERT
                         ? orderInsertPublications[slot] : orderUpdatePublications[slot];
                 boolean offered;
                 try (TraceScope ignoredOffer = Trace.open(dispatchOfferStages[slot])) {
-                    offered = offer(publication, envelope, slot, lane, stats);
+                    offered = offer(publication, envelope, envelopeLength, slot, lane, stats);
                 }
                 if (!offered) {
                     if (running || forceOperations) {
@@ -2388,21 +2399,33 @@ public final class WalService implements AutoCloseable {
             return false;
         }
 
+        private byte[] envelopeBuffer(int requiredLength) {
+            if (requiredLength > envelopeBuffer.length) {
+                envelopeBuffer = new byte[requiredLength];
+            }
+            return envelopeBuffer;
+        }
+
         private void distribute(
                 int slot, long batchSequence, List<byte[]> payloads,
                 List<SlotWalEnvelope.SourceProgress> sources) {
             byte[] envelope;
+            int envelopeLength;
             long encodeStartNanos = accountStats != null ? System.nanoTime() : 0L;
             try (TraceScope ignoredEnvelope = Trace.open(envelopeStages[slot])) {
-                envelope = SlotWalEnvelope.encodeBatch(
+                int required = SlotWalEnvelope.encodedBatchLength(
                         slot, batchSequence, payloads, sources);
+                envelope = envelopeBuffer(required);
+                envelopeLength = SlotWalEnvelope.encodeBatchInto(
+                        slot, batchSequence, payloads, sources, envelope);
             }
             if (accountStats != null) {
                 accountStats.recordEnvelopeEncode(System.nanoTime() - encodeStartNanos);
             }
             boolean offered;
             try (TraceScope ignoredOffer = Trace.open(dispatchOfferStages[slot])) {
-                offered = offer(accountPublications[slot], envelope, slot, null, null);
+                offered = offer(
+                        accountPublications[slot], envelope, envelopeLength, slot, null, null);
             }
             if (!offered) {
                 if (running || forceOperations) {
@@ -2417,7 +2440,7 @@ public final class WalService implements AutoCloseable {
         }
 
         private boolean offer(
-                Publication publication, byte[] payload, int slot,
+                Publication publication, byte[] payload, int payloadLength, int slot,
                 OrderSlotBatchCodec.Lane lane, OrderWalConsumerStats orderStats) {
             boolean accountTiming = accountStats != null;
             UnsafeBuffer buffer;
@@ -2442,12 +2465,12 @@ public final class WalService implements AutoCloseable {
                             offerProbe.startAttempt(lane, attemptStartNanos);
                             try {
                                 result = publication.offer(
-                                        buffer, 0, payload.length, offerProbe.supplier());
+                                        buffer, 0, payloadLength, offerProbe.supplier());
                             } finally {
                                 offerProbe.endAttempt(System.nanoTime());
                             }
                         } else {
-                            result = publication.offer(buffer, 0, payload.length);
+                            result = publication.offer(buffer, 0, payloadLength);
                         }
                     }
                     if (orderStats != null) {

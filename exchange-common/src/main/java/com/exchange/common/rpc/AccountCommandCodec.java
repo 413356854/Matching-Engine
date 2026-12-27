@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Objects;
 
 /**
  * Account 单条命令编解码：Order Slot 把一次消息集产出的命令先收集为列表，再通过
@@ -89,15 +90,126 @@ public final class AccountCommandCodec {
     /**
      * 单账户成交结算：先扣减 {@code debitAccountId} 的冻结金额，再给
      * {@code creditAccountId} 增加可用余额。
+     *
+     * <p><b>可变性约定：</b>为配合 Order update lane 出站批次与 Account Slot 解码热路径的对象
+     * 复用，本类型为可变类（字段全部为原始类型）：Order update lane 从 per-lane 池取用并原地
+     * {@link #set}，批次编码/发送完成后整批归还；Account Slot 逐条复用单个实例解码（
+     * {@link AccountCommandCodec#decodeSettleFillInto}）后立即消费。池化路径对象仅在其批次或
+     * 单条 dispatch 内有效；非池化路径仍可通过 7 参构造创建独立实例，需要跨调用保留请使用
+     * {@link #copy()}。</p>
      */
-    public record SettleFill(
-            long userId,
-            long tradeId,
-            long orderId,
-            int debitAccountId,
-            long debitAmount,
-            int creditAccountId,
-            long creditAmount) implements Command {
+    public static final class SettleFill implements Command {
+        private long userId;
+        private long tradeId;
+        private long orderId;
+        private int debitAccountId;
+        private long debitAmount;
+        private int creditAccountId;
+        private long creditAmount;
+
+        /** 供对象池/复用解码预分配的空实例；使用前必须调用 {@link #set} 或使用 7 参构造。 */
+        public SettleFill() {
+        }
+
+        public SettleFill(
+                long userId,
+                long tradeId,
+                long orderId,
+                int debitAccountId,
+                long debitAmount,
+                int creditAccountId,
+                long creditAmount) {
+            set(userId, tradeId, orderId, debitAccountId, debitAmount,
+                    creditAccountId, creditAmount);
+        }
+
+        /** 原地覆盖全部字段（对象池/复用解码）；返回 {@code this} 便于链式调用。 */
+        public SettleFill set(
+                long userId,
+                long tradeId,
+                long orderId,
+                int debitAccountId,
+                long debitAmount,
+                int creditAccountId,
+                long creditAmount) {
+            this.userId = userId;
+            this.tradeId = tradeId;
+            this.orderId = orderId;
+            this.debitAccountId = debitAccountId;
+            this.debitAmount = debitAmount;
+            this.creditAccountId = creditAccountId;
+            this.creditAmount = creditAmount;
+            return this;
+        }
+
+        /** 复制当前字段为独立实例（需要长期持有记录引用时使用）。 */
+        public SettleFill copy() {
+            return new SettleFill(
+                    userId, tradeId, orderId, debitAccountId, debitAmount,
+                    creditAccountId, creditAmount);
+        }
+
+        public long userId() {
+            return userId;
+        }
+
+        public long tradeId() {
+            return tradeId;
+        }
+
+        public long orderId() {
+            return orderId;
+        }
+
+        public int debitAccountId() {
+            return debitAccountId;
+        }
+
+        public long debitAmount() {
+            return debitAmount;
+        }
+
+        public int creditAccountId() {
+            return creditAccountId;
+        }
+
+        public long creditAmount() {
+            return creditAmount;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof SettleFill that)) {
+                return false;
+            }
+            return userId == that.userId
+                    && tradeId == that.tradeId
+                    && orderId == that.orderId
+                    && debitAccountId == that.debitAccountId
+                    && debitAmount == that.debitAmount
+                    && creditAccountId == that.creditAccountId
+                    && creditAmount == that.creditAmount;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(userId, tradeId, orderId, debitAccountId,
+                    debitAmount, creditAccountId, creditAmount);
+        }
+
+        @Override
+        public String toString() {
+            return "SettleFill[userId=" + userId
+                    + ", tradeId=" + tradeId
+                    + ", orderId=" + orderId
+                    + ", debitAccountId=" + debitAccountId
+                    + ", debitAmount=" + debitAmount
+                    + ", creditAccountId=" + creditAccountId
+                    + ", creditAmount=" + creditAmount + ']';
+        }
     }
 
     /** Admin 充值：直接指定用户的币种账户 {@code accountId}，correlationId 用于匹配 admin 应答。 */
@@ -127,12 +239,17 @@ public final class AccountCommandCodec {
      * 用于 WAL/入口路由的快速路径。
      */
     public static byte type(byte[] payload) {
-        if (payload == null || payload.length <= TYPE_OFFSET) {
+        return type(payload, 0, payload == null ? 0 : payload.length);
+    }
+
+    /** 切片版本：只读 {@code src[offset, offset + length)} 的类型字节，不分配对象。 */
+    public static byte type(byte[] src, int offset, int length) {
+        if (src == null || offset < 0 || length <= TYPE_OFFSET
+                || offset > src.length - length) {
             throw new IllegalArgumentException(
-                    "account command payload is empty: "
-                            + (payload == null ? 0 : payload.length));
+                    "account command payload is empty: " + (src == null ? 0 : length));
         }
-        byte type = payload[TYPE_OFFSET];
+        byte type = src[offset + TYPE_OFFSET];
         if (type != TYPE_FREEZE && type != TYPE_RELEASE
                 && type != TYPE_SETTLE_FILL && type != TYPE_DEPOSIT) {
             throw new IllegalArgumentException("unknown account command type: " + type);
@@ -145,38 +262,39 @@ public final class AccountCommandCodec {
      * 调用方通常先用 {@link #type(byte[])} 校验消息类型；本方法仍校验类型与最小长度。
      */
     public static long userId(byte[] payload) {
-        if (payload == null || payload.length <= TYPE_OFFSET) {
-            throw new IllegalArgumentException(
-                    "account command payload is empty: "
-                            + (payload == null ? 0 : payload.length));
-        }
-        byte type = payload[TYPE_OFFSET];
+        return userId(payload, 0, payload == null ? 0 : payload.length);
+    }
+
+    /** 切片版本：只读 {@code src[offset, offset + length)} 的 userId，不分配对象。 */
+    public static long userId(byte[] src, int offset, int length) {
+        byte type = type(src, offset, length);
         return switch (type) {
             case TYPE_FREEZE -> {
-                requireMinLength(payload, FREEZE_LENGTH, "freeze");
-                yield readLong(payload, USER_ID_OFFSET);
+                requireMinLength(src, offset, length, FREEZE_LENGTH, "freeze");
+                yield readLong(src, offset + USER_ID_OFFSET);
             }
             case TYPE_RELEASE -> {
-                requireMinLength(payload, RELEASE_LENGTH, "release");
-                yield readLong(payload, USER_ID_OFFSET);
+                requireMinLength(src, offset, length, RELEASE_LENGTH, "release");
+                yield readLong(src, offset + USER_ID_OFFSET);
             }
             case TYPE_SETTLE_FILL -> {
-                requireMinLength(payload, SETTLE_FILL_LENGTH, "settle fill");
-                yield readLong(payload, USER_ID_OFFSET);
+                requireMinLength(src, offset, length, SETTLE_FILL_LENGTH, "settle fill");
+                yield readLong(src, offset + USER_ID_OFFSET);
             }
             case TYPE_DEPOSIT -> {
-                requireMinLength(payload, DEPOSIT_MIN_LENGTH, "deposit");
-                yield readLong(payload, DEPOSIT_USER_ID_OFFSET);
+                requireMinLength(src, offset, length, DEPOSIT_MIN_LENGTH, "deposit");
+                yield readLong(src, offset + DEPOSIT_USER_ID_OFFSET);
             }
             default -> throw new IllegalArgumentException("unknown account command type: " + type);
         };
     }
 
-    private static void requireMinLength(byte[] payload, int minLength, String kind) {
-        if (payload.length < minLength) {
+    private static void requireMinLength(
+            byte[] src, int offset, int length, int minLength, String kind) {
+        if (length < minLength) {
             throw new IllegalArgumentException(
                     "account command payload too short: kind=" + kind
-                            + ", length=" + payload.length + ", min=" + minLength);
+                            + ", length=" + length + ", min=" + minLength);
         }
     }
 
@@ -189,6 +307,13 @@ public final class AccountCommandCodec {
                 | ((long) (payload[offset + 5] & 0xFF) << 16)
                 | ((long) (payload[offset + 6] & 0xFF) << 8)
                 | (payload[offset + 7] & 0xFF);
+    }
+
+    private static int readInt(byte[] payload, int offset) {
+        return ((payload[offset] & 0xFF) << 24)
+                | ((payload[offset + 1] & 0xFF) << 16)
+                | ((payload[offset + 2] & 0xFF) << 8)
+                | (payload[offset + 3] & 0xFF);
     }
 
     public static byte[] encodeFreeze(
@@ -297,22 +422,92 @@ public final class AccountCommandCodec {
     }
 
     public static Command decode(byte[] payload) {
-        return read(payload, in -> {
-            byte type = in.readByte();
-            return switch (type) {
-                case TYPE_FREEZE -> new Freeze(
-                        in.readLong(), in.readLong(), in.readLong(), in.readInt(),
-                        in.readInt(), in.readLong());
-                case TYPE_RELEASE -> new Release(
-                        in.readLong(), in.readLong(), in.readInt(), in.readLong());
-                case TYPE_SETTLE_FILL -> new SettleFill(
-                        in.readLong(), in.readLong(), in.readLong(), in.readInt(),
-                        in.readLong(), in.readInt(), in.readLong());
-                case TYPE_DEPOSIT -> new Deposit(
-                        in.readLong(), in.readLong(), in.readInt(), in.readLong());
-                default -> throw new IllegalArgumentException("unknown account command type: " + type);
-            };
-        });
+        return decode(payload, 0, payload == null ? 0 : payload.length);
+    }
+
+    /**
+     * 切片版本：直接从 {@code src[offset, offset + length)} 下标读取字段，不创建
+     * {@code ByteArrayInputStream}/{@code DataInputStream}、不拷贝 payload。供 Account Slot
+     * 对入站信封复用缓冲做零拷贝视图解码。
+     */
+    public static Command decode(byte[] src, int offset, int length) {
+        if (src == null || offset < 0 || length <= TYPE_OFFSET
+                || offset > src.length - length) {
+            throw new IllegalArgumentException(
+                    "account command payload is empty: " + (src == null ? 0 : length));
+        }
+        byte type = src[offset + TYPE_OFFSET];
+        return switch (type) {
+            case TYPE_FREEZE -> {
+                requireMinLength(src, offset, length, FREEZE_LENGTH, "freeze");
+                yield new Freeze(
+                        readLong(src, offset + 1),
+                        readLong(src, offset + 9),
+                        readLong(src, offset + 17),
+                        readInt(src, offset + 25),
+                        readInt(src, offset + 29),
+                        readLong(src, offset + 33));
+            }
+            case TYPE_RELEASE -> {
+                requireMinLength(src, offset, length, RELEASE_LENGTH, "release");
+                yield new Release(
+                        readLong(src, offset + 1),
+                        readLong(src, offset + 9),
+                        readInt(src, offset + 17),
+                        readLong(src, offset + 21));
+            }
+            case TYPE_SETTLE_FILL -> {
+                requireMinLength(src, offset, length, SETTLE_FILL_LENGTH, "settle fill");
+                yield new SettleFill(
+                        readLong(src, offset + 1),
+                        readLong(src, offset + 9),
+                        readLong(src, offset + 17),
+                        readInt(src, offset + 25),
+                        readLong(src, offset + 29),
+                        readInt(src, offset + 37),
+                        readLong(src, offset + 41));
+            }
+            case TYPE_DEPOSIT -> {
+                requireMinLength(src, offset, length, DEPOSIT_MIN_LENGTH, "deposit");
+                yield new Deposit(
+                        readLong(src, offset + 1),
+                        readLong(src, offset + 9),
+                        readInt(src, offset + 17),
+                        readLong(src, offset + 21));
+            }
+            default -> throw new IllegalArgumentException("unknown account command type: " + type);
+        };
+    }
+
+    /**
+     * 把一条 {@code SETTLE_FILL} 解码到调用方提供的复用对象（Account Slot 热路径：逐条解码后
+     * 立即消费、单实例复用，零分配）。类型不是 SETTLE_FILL 或数据截断时抛
+     * {@link IllegalArgumentException}。
+     */
+    public static void decodeSettleFillInto(
+            byte[] src, int offset, int length, SettleFill target) {
+        if (target == null) {
+            throw new IllegalArgumentException("target must not be null");
+        }
+        if (src == null || offset < 0 || length <= TYPE_OFFSET
+                || offset > src.length - length) {
+            throw new IllegalArgumentException(
+                    "account command payload is empty: " + (src == null ? 0 : length));
+        }
+        byte type = src[offset + TYPE_OFFSET];
+        if (type != TYPE_SETTLE_FILL) {
+            throw new IllegalArgumentException(
+                    "account command is not settle fill: type=" + type);
+        }
+        requireMinLength(src, offset, length, SETTLE_FILL_LENGTH, "settle fill");
+        target.set(
+                readLong(src, offset + 1),
+                readLong(src, offset + 9),
+                readLong(src, offset + 17),
+                readInt(src, offset + 25),
+                readLong(src, offset + 29),
+                readInt(src, offset + 37),
+                readLong(src, offset + 41));
     }
 
     public static byte[] encodeDepositAck(long correlationId, byte result, int accountId, long available) {

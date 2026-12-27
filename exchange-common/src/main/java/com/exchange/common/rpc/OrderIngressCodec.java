@@ -1,10 +1,8 @@
 package com.exchange.common.rpc;
 
 import com.exchange.common.api.OrderRequest;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.io.UTFDataFormatException;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -127,47 +125,176 @@ public final class OrderIngressCodec {
     }
 
     public static byte[] encodeNewOrder(long correlationId, OrderRequest request) {
-        return encode(out -> {
-            out.writeByte(TYPE_NEW_ORDER);
-            out.writeLong(correlationId);
-            out.writeLong(request.orderId());
-            out.writeLong(request.userId());
-            out.writeInt(request.symbolId());
-            out.writeByte(request.side());
-            out.writeByte(request.orderType());
-            out.writeLong(request.price());
-            out.writeLong(request.quantity());
-            out.writeUTF(request.clientOrderId() == null ? "" : request.clientOrderId());
-            out.writeLong(request.timestamp());
-            // 仅市价买入（amount != 0）在末尾追加 8 字节预算，限价单线格式与旧版保持一致，
-            // 避免改变既有批次字节数与 WAL 水位容量口径；旧消息无该字段时按 0 解码。
-            if (request.amount() != 0L) {
-                out.writeLong(request.amount());
-            }
-        });
+        int length = newOrderLength(request);
+        byte[] bytes = new byte[length];
+        writeNewOrder(bytes, correlationId, request);
+        return bytes;
+    }
+
+    /** NEW_ORDER 编码所需精确字节数（含 clientOrderId 的 modified-UTF8 字节）。 */
+    public static int newOrderLength(OrderRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request must not be null");
+        }
+        String clientOrderId = request.clientOrderId() == null ? "" : request.clientOrderId();
+        int utfLength = modifiedUtf8Length(clientOrderId);
+        if (utfLength > 65535) {
+            throw new UncheckedIOException(
+                    new UTFDataFormatException("encoded string too long: " + utfLength + " bytes"));
+        }
+        return NEW_ORDER_FIXED_PREFIX_LENGTH
+                + Short.BYTES + utfLength + Long.BYTES
+                // 仅市价买入（amount != 0）在末尾追加 8 字节预算，限价单线格式与旧版保持一致，
+                // 避免改变既有批次字节数与 WAL 水位容量口径；旧消息无该字段时按 0 解码。
+                + (request.amount() != 0L ? Long.BYTES : 0);
+    }
+
+    /** 把 NEW_ORDER 编码进调用方复用缓冲，返回写入长度；不再分配 BOAS/DataOutputStream/结果数组。 */
+    public static int encodeNewOrderInto(
+            long correlationId, OrderRequest request, byte[] target) {
+        int length = newOrderLength(request);
+        requireTarget(target, length);
+        writeNewOrder(target, correlationId, request);
+        return length;
     }
 
     public static byte[] encodeCancel(long correlationId, long orderId, long userId, int symbolId) {
-        return encode(out -> {
-            out.writeByte(TYPE_CANCEL);
-            out.writeLong(correlationId);
-            out.writeLong(orderId);
-            out.writeLong(userId);
-            out.writeInt(symbolId);
-        });
+        byte[] bytes = new byte[CANCEL_LENGTH];
+        writeCancel(bytes, correlationId, orderId, userId, symbolId);
+        return bytes;
+    }
+
+    /** 把 CANCEL 编码进调用方复用缓冲，返回写入长度（固定 {@link #CANCEL_LENGTH}）。 */
+    public static int encodeCancelInto(
+            long correlationId, long orderId, long userId, int symbolId, byte[] target) {
+        requireTarget(target, CANCEL_LENGTH);
+        writeCancel(target, correlationId, orderId, userId, symbolId);
+        return CANCEL_LENGTH;
     }
 
     public static byte[] encodeFreezeAck(
             long orderId, long freezeId, long userId, int symbolId, byte result, int accountSlot) {
-        return encode(out -> {
-            out.writeByte(TYPE_FREEZE_ACK);
-            out.writeLong(orderId);
-            out.writeLong(freezeId);
-            out.writeLong(userId);
-            out.writeInt(symbolId);
-            out.writeByte(result);
-            out.writeInt(accountSlot);
-        });
+        byte[] bytes = new byte[FREEZE_ACK_LENGTH];
+        writeFreezeAck(bytes, orderId, freezeId, userId, symbolId, result, accountSlot);
+        return bytes;
+    }
+
+    /** 把 FREEZE_ACK 编码进调用方复用缓冲，返回写入长度（固定 {@link #FREEZE_ACK_LENGTH}）。 */
+    public static int encodeFreezeAckInto(
+            long orderId, long freezeId, long userId, int symbolId, byte result,
+            int accountSlot, byte[] target) {
+        requireTarget(target, FREEZE_ACK_LENGTH);
+        writeFreezeAck(target, orderId, freezeId, userId, symbolId, result, accountSlot);
+        return FREEZE_ACK_LENGTH;
+    }
+
+    private static void requireTarget(byte[] target, int required) {
+        if (target == null || target.length < required) {
+            throw new IllegalArgumentException(
+                    "order ingress encode target too small: required=" + required
+                            + (target == null ? "" : ", capacity=" + target.length));
+        }
+    }
+
+    private static void writeNewOrder(byte[] target, long correlationId, OrderRequest request) {
+        int p = 0;
+        target[p++] = TYPE_NEW_ORDER;
+        p = putLong(target, p, correlationId);
+        p = putLong(target, p, request.orderId());
+        p = putLong(target, p, request.userId());
+        p = putInt(target, p, request.symbolId());
+        target[p++] = request.side();
+        target[p++] = request.orderType();
+        p = putLong(target, p, request.price());
+        p = putLong(target, p, request.quantity());
+        p = putUtf(target, p, request.clientOrderId() == null ? "" : request.clientOrderId());
+        p = putLong(target, p, request.timestamp());
+        if (request.amount() != 0L) {
+            putLong(target, p, request.amount());
+        }
+    }
+
+    private static void writeCancel(
+            byte[] target, long correlationId, long orderId, long userId, int symbolId) {
+        int p = 0;
+        target[p++] = TYPE_CANCEL;
+        p = putLong(target, p, correlationId);
+        p = putLong(target, p, orderId);
+        p = putLong(target, p, userId);
+        putInt(target, p, symbolId);
+    }
+
+    private static void writeFreezeAck(
+            byte[] target, long orderId, long freezeId, long userId, int symbolId,
+            byte result, int accountSlot) {
+        int p = 0;
+        target[p++] = TYPE_FREEZE_ACK;
+        p = putLong(target, p, orderId);
+        p = putLong(target, p, freezeId);
+        p = putLong(target, p, userId);
+        p = putInt(target, p, symbolId);
+        target[p++] = result;
+        putInt(target, p, accountSlot);
+    }
+
+    private static int putLong(byte[] target, int p, long value) {
+        target[p++] = (byte) (value >>> 56);
+        target[p++] = (byte) (value >>> 48);
+        target[p++] = (byte) (value >>> 40);
+        target[p++] = (byte) (value >>> 32);
+        target[p++] = (byte) (value >>> 24);
+        target[p++] = (byte) (value >>> 16);
+        target[p++] = (byte) (value >>> 8);
+        target[p++] = (byte) value;
+        return p;
+    }
+
+    private static int putInt(byte[] target, int p, int value) {
+        target[p++] = (byte) (value >>> 24);
+        target[p++] = (byte) (value >>> 16);
+        target[p++] = (byte) (value >>> 8);
+        target[p++] = (byte) value;
+        return p;
+    }
+
+    /** 二进制布局与 {@code DataOutputStream.writeUTF} 一致：2 字节长度 + modified UTF-8。 */
+    private static int putUtf(byte[] target, int p, String value) {
+        int utfLength = modifiedUtf8Length(value);
+        if (utfLength > 65535) {
+            throw new UncheckedIOException(
+                    new UTFDataFormatException("encoded string too long: " + utfLength + " bytes"));
+        }
+        target[p++] = (byte) (utfLength >>> 8);
+        target[p++] = (byte) utfLength;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= 0x0001 && c <= 0x007F) {
+                target[p++] = (byte) c;
+            } else if (c > 0x07FF) {
+                target[p++] = (byte) (0xE0 | ((c >> 12) & 0x0F));
+                target[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                target[p++] = (byte) (0x80 | (c & 0x3F));
+            } else {
+                target[p++] = (byte) (0xC0 | ((c >> 6) & 0x1F));
+                target[p++] = (byte) (0x80 | (c & 0x3F));
+            }
+        }
+        return p;
+    }
+
+    private static int modifiedUtf8Length(String value) {
+        int utfLength = 0;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c >= 0x0001 && c <= 0x007F) {
+                utfLength += 1;
+            } else if (c > 0x07FF) {
+                utfLength += 3;
+            } else {
+                utfLength += 2;
+            }
+        }
+        return utfLength;
     }
 
     public static Message decode(byte[] payload) {
@@ -208,9 +335,9 @@ public final class OrderIngressCodec {
     private static final int NEW_ORDER_MIN_LENGTH =
             NEW_ORDER_FIXED_PREFIX_LENGTH + Short.BYTES + Long.BYTES;
     /** CANCEL 固定长度：type + correlationId + orderId + userId + symbolId。 */
-    private static final int CANCEL_LENGTH = 1 + Long.BYTES * 3 + Integer.BYTES;
+    public static final int CANCEL_LENGTH = 1 + Long.BYTES * 3 + Integer.BYTES;
     /** FREEZE_ACK 固定长度：type + orderId + freezeId + userId + symbolId + result + accountSlot。 */
-    private static final int FREEZE_ACK_LENGTH =
+    public static final int FREEZE_ACK_LENGTH =
             1 + Long.BYTES * 3 + Integer.BYTES + 1 + Integer.BYTES;
 
     private static Message decodeNewOrder(byte[] payload, int offset, int length) {
@@ -371,21 +498,5 @@ public final class OrderIngressCodec {
 
     private static IllegalArgumentException malformedUtf8() {
         return new IllegalArgumentException("malformed order ingress clientOrderId UTF");
-    }
-
-    private interface Writer {
-        void write(DataOutputStream out) throws IOException;
-    }
-
-    private static byte[] encode(Writer writer) {
-        try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream(128);
-            try (DataOutputStream out = new DataOutputStream(bytes)) {
-                writer.write(out);
-            }
-            return bytes.toByteArray();
-        } catch (IOException e) {
-            throw new UncheckedIOException("failed to encode order ingress message", e);
-        }
     }
 }

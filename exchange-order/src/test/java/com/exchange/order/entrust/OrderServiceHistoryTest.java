@@ -76,7 +76,12 @@ class OrderServiceHistoryTest {
     private final OrderService service = new OrderServiceImpl(
             new NoopAccountPort(), (correlationId, result) -> { },
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)), sink,
-            OrderHistorySink.NOOP, trades::add);
+            OrderHistorySink.NOOP,
+            (tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,
+                    takerSide, executedAtMicros) ->
+                    trades.add(new TradeHistoryRecord(
+                            tradeId, symbolId, price, quantity, amount,
+                            takerOrderId, makerOrderId, takerSide, executedAtMicros)));
 
     private static OrderRequest request(
             long orderId, long userId, byte side, long price, long quantity) {

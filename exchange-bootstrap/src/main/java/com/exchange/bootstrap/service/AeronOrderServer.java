@@ -10,7 +10,9 @@ import com.exchange.common.routing.SlotRouter;
 import com.exchange.common.history.HistoryBatchBuffer;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.history.OrderHistoryRecord;
+import com.exchange.common.history.OrderHistoryRecordPool;
 import com.exchange.common.history.TradeHistoryRecord;
+import com.exchange.common.history.TradeHistoryRecordPool;
 import com.exchange.common.market.MarketDataTick;
 import com.exchange.common.market.OrderBookSnapshot;
 import com.exchange.common.market.OrderStatus;
@@ -836,6 +838,42 @@ public final class AeronOrderServer implements AutoCloseable {
         private static final int OUTBOUND_BATCH_RECORDS =
                 com.exchange.common.rpc.BatchLimits.BATCH_MAX_RECORDS;
 
+        /**
+         * SettleFill 对象池预建容量：入站批 ≤1000 条 freezeAck，每笔成交 2 条 settleFill
+         * （买方腿/卖方腿），实测约 2,000 条/批；单笔 taker 可扫多档，池满自动扩容。
+         */
+        private static final int SETTLE_FILL_POOL_CAPACITY = 4 * OrderSlotBatchCodec.MAX_RECORDS;
+
+        /** SettleFill 复用池（非线程安全；每条 lane 的 {@link LaneBuffers} 独占一个）。 */
+        private static final class SettleFillPool {
+            private AccountCommandCodec.SettleFill[] records;
+            private int used;
+
+            SettleFillPool(int capacity) {
+                records = new AccountCommandCodec.SettleFill[capacity];
+                for (int i = 0; i < capacity; i++) {
+                    records[i] = new AccountCommandCodec.SettleFill();
+                }
+            }
+
+            AccountCommandCodec.SettleFill acquire() {
+                if (used == records.length) {
+                    records = java.util.Arrays.copyOf(records, records.length * 2);
+                }
+                AccountCommandCodec.SettleFill fill = records[used];
+                if (fill == null) {
+                    fill = new AccountCommandCodec.SettleFill();
+                    records[used] = fill;
+                }
+                used++;
+                return fill;
+            }
+
+            void reset() {
+                used = 0;
+            }
+        }
+
         /** 单 lane 通知批次：原始 long 键开放寻址索引 + 插入序紧凑数组 + 池化记录实例。 */
         private static final class NotificationBatch {
             private static final int INITIAL_TABLE_CAPACITY = 2048;
@@ -950,13 +988,27 @@ public final class AeronOrderServer implements AutoCloseable {
              */
             final List<AccountCommandCodec.Command> accountCommands =
                     new ArrayList<>(OUTBOUND_BATCH_RECORDS);
+            /** SettleFill 复用池（本批 encode/offer 完成、accountCommands 清空后整批归还）。 */
+            final SettleFillPool settleFillPool =
+                    new SettleFillPool(SETTLE_FILL_POOL_CAPACITY);
             /** 本线程当前批次收集的 Gateway 结果记录；批次结束由 offer 阶段整批编码。 */
             final List<OrderRpcCodec.CorrelatedResult> results =
                     new ArrayList<>(OUTBOUND_BATCH_RECORDS);
+            /**
+             * 历史记录对象池预建容量：入站批 ≤1000 命令，实测每批约 1,500 条成交 / 930 条终态
+             * （单笔 taker 可扫多档 maker，最坏可超过 2×）；池满时自动扩容。
+             */
+            static final int HISTORY_RECORD_POOL_CAPACITY = 2 * OrderHistoryBatchCodec.MAX_RECORDS;
             /** 本线程当前批次完结的委托终态历史，批次结束后发 order-slot-N-history-aeron。 */
-            final List<OrderHistoryRecord> orderHistory = new ArrayList<>();
+            final List<OrderHistoryRecord> orderHistory =
+                    new ArrayList<>(HISTORY_RECORD_POOL_CAPACITY);
             /** 本线程当前批次产生的撮合成交记录，批次结束后发 order-slot-N-trade-aeron。 */
-            final List<TradeHistoryRecord> tradeHistory = new ArrayList<>();
+            final List<TradeHistoryRecord> tradeHistory =
+                    new ArrayList<>(HISTORY_RECORD_POOL_CAPACITY);
+            final OrderHistoryRecordPool orderHistoryPool =
+                    new OrderHistoryRecordPool(HISTORY_RECORD_POOL_CAPACITY);
+            final TradeHistoryRecordPool tradeHistoryPool =
+                    new TradeHistoryRecordPool(HISTORY_RECORD_POOL_CAPACITY);
             /**
              * 本线程当前批次的委托通知结果集：按 orderId 原值索引的紧凑数组 + 池化复用记录，
              * 无 LinkedHashMap 节点/Long 装箱/逐单对象分配；freezeAck 成功/失败写入一条可变
@@ -1445,6 +1497,8 @@ public final class AeronOrderServer implements AutoCloseable {
                 }
             } finally {
                 lane.accountCommands.clear();
+                // SettleFill 字段已同步编码进批次信封并完成 offer（Aeron 同步拷贝/回放 clone），整批归还池。
+                lane.settleFillPool.reset();
             }
         }
 
@@ -1463,7 +1517,9 @@ public final class AeronOrderServer implements AutoCloseable {
                     offer(orderHistoryPublication, envelope, lane);
                 }
             } finally {
+                // encode 已把字段拷入 byte[] / 回放输出只保留 envelope 字节，记录可整批归还池。
                 lane.orderHistory.clear();
+                lane.orderHistoryPool.reset();
             }
         }
 
@@ -1554,7 +1610,9 @@ public final class AeronOrderServer implements AutoCloseable {
                     offer(tradeHistoryPublication, envelope, lane);
                 }
             } finally {
+                // 必须在 offerMarketDataTicks（读 tradeHistory 字段）与 encode 都完成后才归还池。
                 lane.tradeHistory.clear();
+                lane.tradeHistoryPool.reset();
             }
         }
 
@@ -1755,9 +1813,11 @@ public final class AeronOrderServer implements AutoCloseable {
         public void settleFill(
                 long userId, long tradeId, long orderId,
                 int debitAccountId, long debitAmount, int creditAccountId, long creditAmount) {
-            currentLane().accountCommands.add(new AccountCommandCodec.SettleFill(
-                    userId, tradeId, orderId,
-                    debitAccountId, debitAmount, creditAccountId, creditAmount));
+            LaneBuffers lane = currentLane();
+            AccountCommandCodec.SettleFill fill = lane.settleFillPool.acquire();
+            fill.set(userId, tradeId, orderId,
+                    debitAccountId, debitAmount, creditAccountId, creditAmount);
+            lane.accountCommands.add(fill);
         }
 
         @Override
@@ -1810,13 +1870,43 @@ public final class AeronOrderServer implements AutoCloseable {
         }
 
         @Override
-        public void onOrderHistory(OrderHistoryRecord record) {
-            currentLane().orderHistory.add(record);
+        public void onOrderHistory(
+                long orderId,
+                long userId,
+                int symbolId,
+                byte side,
+                byte status,
+                long price,
+                long quantity,
+                long filledQuantity,
+                long remainingQuantity,
+                long createdAtMicros,
+                long updatedAtMicros) {
+            LaneBuffers lane = currentLane();
+            OrderHistoryRecord record = lane.orderHistoryPool.acquire();
+            record.set(
+                    orderId, userId, symbolId, side, status, price, quantity,
+                    filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros);
+            lane.orderHistory.add(record);
         }
 
         @Override
-        public void onTradeHistory(TradeHistoryRecord record) {
-            currentLane().tradeHistory.add(record);
+        public void onTradeHistory(
+                long tradeId,
+                int symbolId,
+                long price,
+                long quantity,
+                long amount,
+                long takerOrderId,
+                long makerOrderId,
+                byte takerSide,
+                long executedAtMicros) {
+            LaneBuffers lane = currentLane();
+            TradeHistoryRecord record = lane.tradeHistoryPool.acquire();
+            record.set(
+                    tradeId, symbolId, price, quantity, amount,
+                    takerOrderId, makerOrderId, takerSide, executedAtMicros);
+            lane.tradeHistory.add(record);
         }
 
         /**

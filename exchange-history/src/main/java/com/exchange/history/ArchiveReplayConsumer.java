@@ -1,8 +1,11 @@
 package com.exchange.history;
 
 import com.exchange.common.history.FundsFlowRecord;
+import com.exchange.common.history.FundsFlowRecordPool;
 import com.exchange.common.history.OrderHistoryRecord;
+import com.exchange.common.history.OrderHistoryRecordPool;
 import com.exchange.common.history.TradeHistoryRecord;
+import com.exchange.common.history.TradeHistoryRecordPool;
 import com.exchange.common.rpc.FundsFlowBatchCodec;
 import com.exchange.common.rpc.OrderHistoryBatchCodec;
 import com.exchange.common.rpc.TradeHistoryBatchCodec;
@@ -135,6 +138,19 @@ public final class ArchiveReplayConsumer implements AutoCloseable {
     private final OrderHistoryWriter orderWriter;
     private final TradeHistoryWriter tradeWriter;
     private final FundsFlowWriter fundsFlowWriter;
+    /** 单线程回放（history-archive-replay）：资金流水记录池与复用批次列表。 */
+    private final FundsFlowRecordPool fundsFlowRecordPool =
+            new FundsFlowRecordPool(FundsFlowBatchCodec.MAX_RECORDS);
+    private final List<FundsFlowRecord> fundsFlowScratch =
+            new ArrayList<>(FundsFlowBatchCodec.MAX_RECORDS);
+    private final OrderHistoryRecordPool orderHistoryRecordPool =
+            new OrderHistoryRecordPool(OrderHistoryBatchCodec.MAX_RECORDS);
+    private final List<OrderHistoryRecord> orderHistoryScratch =
+            new ArrayList<>(OrderHistoryBatchCodec.MAX_RECORDS);
+    private final TradeHistoryRecordPool tradeHistoryRecordPool =
+            new TradeHistoryRecordPool(TradeHistoryBatchCodec.MAX_RECORDS);
+    private final List<TradeHistoryRecord> tradeHistoryScratch =
+            new ArrayList<>(TradeHistoryBatchCodec.MAX_RECORDS);
     private final AeronCheckpointStore checkpointStore;
     private final long retryBackoffNanos;
     private final StreamState[] states;
@@ -588,75 +604,96 @@ public final class ArchiveReplayConsumer implements AutoCloseable {
     }
 
     private int writeOrderHistoryBatch(StreamState state, byte[] payload) {
-        OrderHistoryBatchCodec.Batch batch;
+        int slot;
         try {
-            batch = OrderHistoryBatchCodec.decode(payload);
+            slot = OrderHistoryBatchCodec.decodeInto(
+                    payload, orderHistoryScratch, orderHistoryRecordPool);
         } catch (RuntimeException e) {
+            orderHistoryScratch.clear();
+            orderHistoryRecordPool.reset();
             LOG.log(Level.ERROR,
                     "archive replay: invalid order_history batch on stream {0}",
                     state.sourceStreamId, e);
             return -1;
         }
-        if (batch.slot() != state.slot) {
-            LOG.log(Level.WARNING,
-                    "archive replay: order_history batch slot mismatch expected={0} actual={1}",
-                    state.slot, batch.slot());
-            return -1;
+        try {
+            if (slot != state.slot) {
+                LOG.log(Level.WARNING,
+                        "archive replay: order_history batch slot mismatch expected={0} actual={1}",
+                        state.slot, slot);
+                return -1;
+            }
+            if (orderHistoryScratch.isEmpty()) {
+                return 0;
+            }
+            if (!orderWriter.tryWrite(orderHistoryScratch)) {
+                throw new QuestDbException("order_history write failed");
+            }
+            return orderHistoryScratch.size();
+        } finally {
+            // tryWrite 返回（含失败重试前）后不再持有记录引用，整批归还池；失败重试按 payload 重新解码。
+            orderHistoryScratch.clear();
+            orderHistoryRecordPool.reset();
         }
-        List<OrderHistoryRecord> records = batch.records();
-        if (records.isEmpty()) {
-            return 0;
-        }
-        if (!orderWriter.tryWrite(records)) {
-            throw new QuestDbException("order_history write failed");
-        }
-        return records.size();
     }
 
     private int writeTradeBatch(StreamState state, byte[] payload) {
-        TradeHistoryBatchCodec.Batch batch;
+        int slot;
         try {
-            batch = TradeHistoryBatchCodec.decode(payload);
+            slot = TradeHistoryBatchCodec.decodeInto(
+                    payload, tradeHistoryScratch, tradeHistoryRecordPool);
         } catch (RuntimeException e) {
+            tradeHistoryScratch.clear();
+            tradeHistoryRecordPool.reset();
             LOG.log(Level.ERROR,
                     "archive replay: invalid mf_trade batch on stream {0}",
                     state.sourceStreamId, e);
             return -1;
         }
-        if (batch.slot() != state.slot) {
-            LOG.log(Level.WARNING,
-                    "archive replay: mf_trade batch slot mismatch expected={0} actual={1}",
-                    state.slot, batch.slot());
-            return -1;
+        try {
+            if (slot != state.slot) {
+                LOG.log(Level.WARNING,
+                        "archive replay: mf_trade batch slot mismatch expected={0} actual={1}",
+                        state.slot, slot);
+                return -1;
+            }
+            if (tradeHistoryScratch.isEmpty()) {
+                return 0;
+            }
+            if (!tradeWriter.tryWrite(tradeHistoryScratch)) {
+                throw new QuestDbException("mf_trade write failed");
+            }
+            return tradeHistoryScratch.size();
+        } finally {
+            tradeHistoryScratch.clear();
+            tradeHistoryRecordPool.reset();
         }
-        List<TradeHistoryRecord> records = batch.records();
-        if (records.isEmpty()) {
-            return 0;
-        }
-        if (!tradeWriter.tryWrite(records)) {
-            throw new QuestDbException("mf_trade write failed");
-        }
-        return records.size();
     }
 
     private int writeFundsFlowBatch(StreamState state, byte[] payload) {
-        FundsFlowBatchCodec.Batch batch;
         try {
-            batch = FundsFlowBatchCodec.decode(payload);
+            FundsFlowBatchCodec.decodeInto(payload, fundsFlowScratch, fundsFlowRecordPool);
         } catch (RuntimeException e) {
+            fundsFlowScratch.clear();
+            fundsFlowRecordPool.reset();
             LOG.log(Level.ERROR,
                     "archive replay: invalid mf_funds_flow batch on stream {0}",
                     state.sourceStreamId, e);
             return -1;
         }
-        List<FundsFlowRecord> records = batch.records();
-        if (records.isEmpty()) {
-            return 0;
+        try {
+            if (fundsFlowScratch.isEmpty()) {
+                return 0;
+            }
+            if (!fundsFlowWriter.tryWrite(fundsFlowScratch)) {
+                throw new QuestDbException("mf_funds_flow write failed");
+            }
+            return fundsFlowScratch.size();
+        } finally {
+            // tryWrite 返回（含失败重试前）后不再持有记录引用，整批归还池；失败重试会按 payload 重新解码。
+            fundsFlowScratch.clear();
+            fundsFlowRecordPool.reset();
         }
-        if (!fundsFlowWriter.tryWrite(records)) {
-            throw new QuestDbException("mf_funds_flow write failed");
-        }
-        return records.size();
     }
 
     private boolean retryPending() {

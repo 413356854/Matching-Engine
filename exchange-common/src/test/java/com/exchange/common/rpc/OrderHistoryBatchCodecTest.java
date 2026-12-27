@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.exchange.common.history.OrderHistoryRecord;
+import com.exchange.common.history.OrderHistoryRecordPool;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +29,36 @@ class OrderHistoryBatchCodecTest {
         OrderHistoryBatchCodec.Batch batch = OrderHistoryBatchCodec.decode(payload);
         assertThat(batch.slot()).isEqualTo(3);
         assertThat(batch.records()).containsExactly(first, second);
+    }
+
+    @Test
+    void decodeIntoReusesPooledRecordsAcrossBatches() {
+        OrderHistoryRecordPool pool = new OrderHistoryRecordPool(4);
+        List<OrderHistoryRecord> out = new ArrayList<>();
+        OrderHistoryRecord first = record(11L, 10L, 0L, (byte) 2);
+        OrderHistoryRecord second = record(12L, 4L, 6L, (byte) 3);
+        byte[] payload = OrderHistoryBatchCodec.encode(1, List.of(first, second));
+
+        int slot = OrderHistoryBatchCodec.decodeInto(payload, out, pool);
+        assertThat(slot).isEqualTo(1);
+        assertThat(out).containsExactly(first, second);
+        assertThat(pool.used()).isEqualTo(2);
+        OrderHistoryRecord pooledFirst = out.get(0);
+
+        pool.reset();
+        out.clear();
+        OrderHistoryRecord third = record(13L, 2L, 8L, (byte) 3);
+        byte[] next = OrderHistoryBatchCodec.encode(0, List.of(third));
+        assertThat(OrderHistoryBatchCodec.decodeInto(next, out, pool)).isZero();
+        assertThat(out).hasSize(1);
+        assertThat(out.get(0)).isSameAs(pooledFirst);
+        assertThat(out.get(0)).isEqualTo(third);
+
+        out.add(new OrderHistoryRecord());
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.decodeInto(
+                new byte[] {1, 2, 3}, out, pool))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(out).isEmpty();
     }
 
     @Test

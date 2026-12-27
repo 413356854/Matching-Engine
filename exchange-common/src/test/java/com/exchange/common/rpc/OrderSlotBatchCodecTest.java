@@ -12,6 +12,31 @@ import org.junit.jupiter.api.Test;
 class OrderSlotBatchCodecTest {
 
     @Test
+    void encodePayloadsIntoMatchesEncodeAndHonorsTargetCapacity() {
+        byte[] first = "new-order-0".getBytes(StandardCharsets.UTF_8);
+        byte[] second = "new-order-1".getBytes(StandardCharsets.UTF_8);
+        List<byte[]> payloads = List.of(first, second);
+        byte[] expected = OrderSlotBatchCodec.encodePayloads(
+                2, OrderSlotBatchCodec.Lane.INSERT, 10L, payloads);
+        assertThat(OrderSlotBatchCodec.encodedPayloadsLength(
+                2, OrderSlotBatchCodec.Lane.INSERT, 10L, payloads))
+                .isEqualTo(expected.length);
+
+        byte[] target = new byte[expected.length + 5];
+        java.util.Arrays.fill(target, (byte) 0x7F);
+        int length = OrderSlotBatchCodec.encodePayloadsInto(
+                2, OrderSlotBatchCodec.Lane.INSERT, 10L, payloads, target);
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(java.util.Arrays.copyOf(target, length)).isEqualTo(expected);
+        assertThat(target[length]).isEqualTo((byte) 0x7F);
+
+        assertThatThrownBy(() -> OrderSlotBatchCodec.encodePayloadsInto(
+                2, OrderSlotBatchCodec.Lane.INSERT, 10L, payloads, new byte[4]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+    }
+
+    @Test
     void roundTripKeepsLaneBatchSequenceAndOrderedRecords() {
         byte[] first = "new-order-0".getBytes(StandardCharsets.UTF_8);
         byte[] second = "new-order-1".getBytes(StandardCharsets.UTF_8);

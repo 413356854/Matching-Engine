@@ -269,6 +269,15 @@ public final class OrderSlotBatchCodec {
      */
     public static byte[] encodePayloads(
             int slot, Lane lane, long sequence, List<byte[]> payloads) {
+        int length = encodedPayloadsLength(slot, lane, sequence, payloads);
+        byte[] bytes = new byte[length];
+        writePayloads(bytes, length, slot, lane, sequence, payloads);
+        return bytes;
+    }
+
+    /** 编码所需精确字节数（含头与各记录长度前缀），供复用缓冲按需扩容。 */
+    public static int encodedPayloadsLength(
+            int slot, Lane lane, long sequence, List<byte[]> payloads) {
         if (slot < 0) {
             throw new IllegalArgumentException("slot must be >= 0: " + slot);
         }
@@ -297,8 +306,27 @@ public final class OrderSlotBatchCodec {
         if (encodedBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("order slot batch too large: " + encodedBytes);
         }
-        byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        return (int) encodedBytes;
+    }
+
+    /** 把单列表批次编码进调用方复用缓冲，返回写入长度（不分配信封数组）。 */
+    public static int encodePayloadsInto(
+            int slot, Lane lane, long sequence, List<byte[]> payloads, byte[] target) {
+        int length = encodedPayloadsLength(slot, lane, sequence, payloads);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "order slot batch encode target too small: required=" + length
+                            + (target == null ? "" : ", capacity=" + target.length));
+        }
+        writePayloads(target, length, slot, lane, sequence, payloads);
+        return length;
+    }
+
+    private static void writePayloads(
+            byte[] target, int length, int slot, Lane lane, long sequence,
+            List<byte[]> payloads) {
+        int count = payloads.size();
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
         out.putInt(MAGIC);
         out.putShort(VERSION);
         out.putInt(slot);
@@ -310,7 +338,6 @@ public final class OrderSlotBatchCodec {
             out.putInt(payload.length);
             out.put(payload);
         }
-        return bytes;
     }
 
     /** 是否为当前版本的 Order Slot 批次信封；仅检查固定魔数。 */

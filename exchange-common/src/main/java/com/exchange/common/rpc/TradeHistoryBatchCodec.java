@@ -1,6 +1,7 @@
 package com.exchange.common.rpc;
 
 import com.exchange.common.history.TradeHistoryRecord;
+import com.exchange.common.history.TradeHistoryRecordPool;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -81,6 +82,32 @@ public final class TradeHistoryBatchCodec {
     }
 
     public static Batch decode(byte[] payload) {
+        List<TradeHistoryRecord> records = new ArrayList<>();
+        int slot = decodeRecords(payload, records, null);
+        return new Batch(slot, records);
+    }
+
+    /**
+     * 池化解码：解码批次到调用方提供的可变列表，记录实例从 {@code pool} 复用，避免逐条分配
+     * （供 history 消费端、归档回放与 marketdata 成交消费端的单线程消费循环使用）。
+     *
+     * <p>本方法会先清空 {@code out}；返回批次 slot。调用方在消费完 {@code out} 后必须调用
+     * {@link TradeHistoryRecordPool#reset()} 归还本批记录（即使解码抛异常也应 reset，out 已清空）。</p>
+     */
+    public static int decodeInto(
+            byte[] payload, List<TradeHistoryRecord> out, TradeHistoryRecordPool pool) {
+        if (out == null) {
+            throw new IllegalArgumentException("out must not be null");
+        }
+        if (pool == null) {
+            throw new IllegalArgumentException("pool must not be null");
+        }
+        out.clear();
+        return decodeRecords(payload, out, pool);
+    }
+
+    private static int decodeRecords(
+            byte[] payload, List<TradeHistoryRecord> out, TradeHistoryRecordPool pool) {
         if (payload == null || payload.length < HEADER_LENGTH) {
             throw new IllegalArgumentException(
                     "trade history batch too short: " + (payload == null ? 0 : payload.length));
@@ -107,9 +134,9 @@ public final class TradeHistoryBatchCodec {
                 throw new IllegalArgumentException(
                         "invalid trade history batch record count: " + count);
             }
-            List<TradeHistoryRecord> records = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
-                records.add(new TradeHistoryRecord(
+                TradeHistoryRecord record = pool == null ? new TradeHistoryRecord() : pool.acquire();
+                record.set(
                         in.getLong(),
                         in.getInt(),
                         in.getLong(),
@@ -118,13 +145,14 @@ public final class TradeHistoryBatchCodec {
                         in.getLong(),
                         in.getLong(),
                         in.get(),
-                        in.getLong()));
+                        in.getLong());
+                out.add(record);
             }
             if (in.hasRemaining()) {
                 throw new IllegalArgumentException(
                         "trade history batch has trailing bytes: " + in.remaining());
             }
-            return new Batch(slot, records);
+            return slot;
         } catch (BufferUnderflowException e) {
             throw new IllegalArgumentException("trade history batch truncated", e);
         }

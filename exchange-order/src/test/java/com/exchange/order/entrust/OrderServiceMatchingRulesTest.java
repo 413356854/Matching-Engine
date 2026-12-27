@@ -78,8 +78,16 @@ class OrderServiceMatchingRulesTest {
                     1_024, 1_024, 0, 1,
                     PRICE_SCALE, BASE_RAW_SCALE, QUOTE_RAW_SCALE)),
             HistorySink.NOOP,
-            orderHistory::add,
-            tradeHistory::add);
+            (orderId, userId, symbolId, side, status, price, quantity,
+                    filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros) ->
+                    orderHistory.add(new OrderHistoryRecord(
+                            orderId, userId, symbolId, side, status, price, quantity,
+                            filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros)),
+            (tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,
+                    takerSide, executedAtMicros) ->
+                    tradeHistory.add(new TradeHistoryRecord(
+                            tradeId, symbolId, price, quantity, amount,
+                            takerOrderId, makerOrderId, takerSide, executedAtMicros)));
     private long nextCorrelation = 1_000L;
 
     private static OrderRequest request(

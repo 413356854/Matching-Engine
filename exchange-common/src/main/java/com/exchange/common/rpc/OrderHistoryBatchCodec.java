@@ -1,6 +1,7 @@
 package com.exchange.common.rpc;
 
 import com.exchange.common.history.OrderHistoryRecord;
+import com.exchange.common.history.OrderHistoryRecordPool;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -84,6 +85,32 @@ public final class OrderHistoryBatchCodec {
     }
 
     public static Batch decode(byte[] payload) {
+        List<OrderHistoryRecord> records = new ArrayList<>();
+        int slot = decodeRecords(payload, records, null);
+        return new Batch(slot, records);
+    }
+
+    /**
+     * 池化解码：解码批次到调用方提供的可变列表，记录实例从 {@code pool} 复用，避免逐条分配
+     * （供 history 消费端与归档回放的单线程消费循环使用）。
+     *
+     * <p>本方法会先清空 {@code out}；返回批次 slot。调用方在消费完 {@code out} 后必须调用
+     * {@link OrderHistoryRecordPool#reset()} 归还本批记录（即使解码抛异常也应 reset，out 已清空）。</p>
+     */
+    public static int decodeInto(
+            byte[] payload, List<OrderHistoryRecord> out, OrderHistoryRecordPool pool) {
+        if (out == null) {
+            throw new IllegalArgumentException("out must not be null");
+        }
+        if (pool == null) {
+            throw new IllegalArgumentException("pool must not be null");
+        }
+        out.clear();
+        return decodeRecords(payload, out, pool);
+    }
+
+    private static int decodeRecords(
+            byte[] payload, List<OrderHistoryRecord> out, OrderHistoryRecordPool pool) {
         if (payload == null || payload.length < HEADER_LENGTH) {
             throw new IllegalArgumentException(
                     "order history batch too short: " + (payload == null ? 0 : payload.length));
@@ -110,9 +137,9 @@ public final class OrderHistoryBatchCodec {
                 throw new IllegalArgumentException(
                         "invalid order history batch record count: " + count);
             }
-            List<OrderHistoryRecord> records = new ArrayList<>(count);
             for (int i = 0; i < count; i++) {
-                records.add(new OrderHistoryRecord(
+                OrderHistoryRecord record = pool == null ? new OrderHistoryRecord() : pool.acquire();
+                record.set(
                         in.getLong(),
                         in.getLong(),
                         in.getInt(),
@@ -123,13 +150,14 @@ public final class OrderHistoryBatchCodec {
                         in.getLong(),
                         in.getLong(),
                         in.getLong(),
-                        in.getLong()));
+                        in.getLong());
+                out.add(record);
             }
             if (in.hasRemaining()) {
                 throw new IllegalArgumentException(
                         "order history batch has trailing bytes: " + in.remaining());
             }
-            return new Batch(slot, records);
+            return slot;
         } catch (BufferUnderflowException e) {
             throw new IllegalArgumentException("order history batch truncated", e);
         }

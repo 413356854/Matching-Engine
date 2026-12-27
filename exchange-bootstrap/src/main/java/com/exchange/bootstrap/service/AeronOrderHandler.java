@@ -54,6 +54,7 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
 
     private static final Logger LOG = System.getLogger(AeronOrderHandler.class.getName());
     private static final int RESULT_DRAIN_FRAGMENTS = 256;
+    private static final int INITIAL_ENCODE_BUFFER_BYTES = 256;
 
     private final Publication orderSubmitWalPublication;
     private final Subscription[] resultSubscriptions;
@@ -61,6 +62,9 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
             new AtomicLong(ThreadLocalRandom.current().nextLong(1L << 32, 1L << 62));
     /** 系统内部订单号序列：请求端传入的 orderId 一律忽略，由 Gateway 按序分配。 */
     private final AtomicLong orderIdSequence = new AtomicLong();
+    /** 每请求线程复用的编码缓冲（submit/cancel 编码后立即 offer；Aeron offer 同步拷贝后可覆盖）。 */
+    private final ThreadLocal<byte[]> encodeBuffers =
+            ThreadLocal.withInitial(() -> new byte[INITIAL_ENCODE_BUFFER_BYTES]);
     private final int slotCount;
     private final long timeoutNanos;
     private final Thread dispatcher;
@@ -161,13 +165,31 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
         try (TraceScope ignored = Trace.rootSampled("order.gateway.submit")) {
             OrderRequest assigned = assignOrderId(request);
             int slot = SlotRouter.orderSlot(assigned.symbolId(), slotCount);
-            return sendRequest(
-                    slot,
-                    correlationId -> OrderIngressCodec.encodeNewOrder(correlationId, assigned),
-                    accepted(assigned),
-                    () -> rejected(assigned.orderId(), assigned.userId(), assigned.symbolId()),
-                    "submit");
+            long correlationId = correlation.incrementAndGet();
+            byte[] buffer = encodeBuffer(OrderIngressCodec.newOrderLength(assigned));
+            int length;
+            try (TraceScope ignoredEncode = Trace.open("order.gateway.encode")) {
+                length = OrderIngressCodec.encodeNewOrderInto(correlationId, assigned, buffer);
+            }
+            boolean sent;
+            try (TraceScope ignoredOffer = Trace.open("order.gateway.offer")) {
+                sent = offer(orderSubmitWalPublication, buffer, length);
+            }
+            if (!sent) {
+                LOG.log(Level.WARNING, "order {0} send failed: slot={1}", "submit", slot);
+                return rejected(assigned.orderId(), assigned.userId(), assigned.symbolId());
+            }
+            return accepted(assigned);
         }
+    }
+
+    private byte[] encodeBuffer(int required) {
+        byte[] buffer = encodeBuffers.get();
+        if (buffer.length < required) {
+            buffer = new byte[required];
+            encodeBuffers.set(buffer);
+        }
+        return buffer;
     }
 
     /** 请求端的 orderId 不生效，系统按单调递增序列号直接作为 orderId。 */
@@ -189,44 +211,28 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
     public OrderResult cancel(long orderId, long userId, int symbolId) {
         try (TraceScope ignored = Trace.rootSampled("order.gateway.cancel")) {
             int slot = SlotRouter.orderSlot(symbolId, slotCount);
-            return sendRequest(
-                    slot,
-                    correlationId -> OrderIngressCodec.encodeCancel(
-                            correlationId, orderId, userId, symbolId),
-                    acceptedCancel(orderId, userId, symbolId),
-                    () -> rejected(orderId, userId, symbolId),
-                    "cancel");
+            long correlationId = correlation.incrementAndGet();
+            byte[] buffer = encodeBuffer(OrderIngressCodec.CANCEL_LENGTH);
+            int length;
+            try (TraceScope ignoredEncode = Trace.open("order.gateway.encode")) {
+                length = OrderIngressCodec.encodeCancelInto(
+                        correlationId, orderId, userId, symbolId, buffer);
+            }
+            boolean sent;
+            try (TraceScope ignoredOffer = Trace.open("order.gateway.offer")) {
+                sent = offer(orderSubmitWalPublication, buffer, length);
+            }
+            if (!sent) {
+                LOG.log(Level.WARNING, "order {0} send failed: slot={1}", "cancel", slot);
+                return rejected(orderId, userId, symbolId);
+            }
+            return acceptedCancel(orderId, userId, symbolId);
         }
     }
 
     @Override
     public OrderQueryResult query(OrderQueryRequest request) {
         return queryClient.queryUser(request);
-    }
-
-    /**
-     * 只负责入队：编码并 offer 到 Order Submit WAL 队列；成功后直接返回受理结果，不注册等待结果。
-     */
-    private OrderResult sendRequest(
-            int slot,
-            java.util.function.LongFunction<byte[]> encoder,
-            OrderResult acceptedResult,
-            java.util.function.Supplier<OrderResult> rejectedResult,
-            String operation) {
-        long correlationId = correlation.incrementAndGet();
-        byte[] payload;
-        try (TraceScope ignored = Trace.open("order.gateway.encode")) {
-            payload = encoder.apply(correlationId);
-        }
-        boolean sent;
-        try (TraceScope ignored = Trace.open("order.gateway.offer")) {
-            sent = offer(orderSubmitWalPublication, payload);
-        }
-        if (!sent) {
-            LOG.log(Level.WARNING, "order {0} send failed: slot={1}", operation, slot);
-            return rejectedResult.get();
-        }
-        return acceptedResult;
     }
 
     private static OrderResult accepted(OrderRequest request) {
@@ -276,13 +282,13 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
         }
     }
 
-    private boolean offer(Publication publication, byte[] payload) {
+    private boolean offer(Publication publication, byte[] payload, int length) {
         UnsafeBuffer buffer = new UnsafeBuffer(payload);
         long deadline = System.nanoTime() + timeoutNanos;
         while (running) {
             long result;
             try (TraceScope ignored = Trace.open("order.gateway.offer.attempt")) {
-                result = publication.offer(buffer, 0, payload.length);
+                result = publication.offer(buffer, 0, length);
             }
             if (result >= 0L) {
                 return true;
