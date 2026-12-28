@@ -123,7 +123,7 @@ public final class TradeHistoryBatchCodec {
 
     public static Batch decode(byte[] payload) {
         List<TradeHistoryRecord> records = new ArrayList<>();
-        int slot = decodeRecords(payload, records, null);
+        int slot = decodeRecords(payload, payload == null ? 0 : payload.length, records, null);
         return new Batch(slot, records);
     }
 
@@ -136,6 +136,17 @@ public final class TradeHistoryBatchCodec {
      */
     public static int decodeInto(
             byte[] payload, List<TradeHistoryRecord> out, TradeHistoryRecordPool pool) {
+        return decodeInto(payload, payload == null ? 0 : payload.length, out, pool);
+    }
+
+    /**
+     * 同 {@link #decodeInto(byte[], List, TradeHistoryRecordPool)}，但只解码
+     * {@code payload[0, length)}：供消费端把 payload 拷入长度固定的复用缓冲后按实际长度解码
+     * （缓冲尾部残留内容被忽略）。
+     */
+    public static int decodeInto(
+            byte[] payload, int length, List<TradeHistoryRecord> out,
+            TradeHistoryRecordPool pool) {
         if (out == null) {
             throw new IllegalArgumentException("out must not be null");
         }
@@ -143,17 +154,18 @@ public final class TradeHistoryBatchCodec {
             throw new IllegalArgumentException("pool must not be null");
         }
         out.clear();
-        return decodeRecords(payload, out, pool);
+        return decodeRecords(payload, length, out, pool);
     }
 
     private static int decodeRecords(
-            byte[] payload, List<TradeHistoryRecord> out, TradeHistoryRecordPool pool) {
-        if (payload == null || payload.length < HEADER_LENGTH) {
+            byte[] payload, int length, List<TradeHistoryRecord> out,
+            TradeHistoryRecordPool pool) {
+        if (payload == null || length < HEADER_LENGTH || length > payload.length) {
             throw new IllegalArgumentException(
-                    "trade history batch too short: " + (payload == null ? 0 : payload.length));
+                    "trade history batch too short: " + (payload == null ? 0 : length));
         }
         try {
-            ByteBuffer in = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer in = ByteBuffer.wrap(payload, 0, length).order(ByteOrder.BIG_ENDIAN);
             int magic = in.getInt();
             short version = in.getShort();
             if (magic != MAGIC) {

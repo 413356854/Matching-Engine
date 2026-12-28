@@ -47,13 +47,10 @@ public final class MessageWalBatchCodec {
         if (batch == null) {
             throw new IllegalArgumentException("batch must not be null");
         }
-        List<byte[]> records = batch.records();
+        int recordCount = batch.recordCount();
         long encodedBytes = HEADER_LENGTH;
-        for (byte[] record : records) {
-            if (record == null) {
-                throw new IllegalArgumentException("batch record payload must not be null");
-            }
-            encodedBytes += RECORD_HEADER_LENGTH + record.length;
+        for (int i = 0; i < recordCount; i++) {
+            encodedBytes += RECORD_HEADER_LENGTH + (long) batch.recordLength(i);
         }
         if (encodedBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("WAL batch too large: " + encodedBytes);
@@ -77,7 +74,7 @@ public final class MessageWalBatchCodec {
     }
 
     private static void writeBatch(WalBatchRecord batch, byte[] target, int length) {
-        List<byte[]> records = batch.records();
+        int recordCount = batch.recordCount();
         ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
         out.putInt(MAGIC);
         out.putShort(VERSION);
@@ -85,10 +82,13 @@ public final class MessageWalBatchCodec {
         out.put((byte) 0);
         out.putInt(batch.slotSource());
         out.putLong(batch.sequence());
-        out.putInt(records.size());
-        for (byte[] record : records) {
-            out.putInt(record.length);
-            out.put(record);
+        out.putInt(recordCount);
+        for (int i = 0; i < recordCount; i++) {
+            byte[] buffer = batch.recordBuffer(i);
+            int offset = batch.recordOffset(i);
+            int recordLength = batch.recordLength(i);
+            out.putInt(recordLength);
+            out.put(buffer, offset, recordLength);
         }
     }
 

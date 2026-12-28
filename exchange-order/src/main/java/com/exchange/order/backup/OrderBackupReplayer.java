@@ -7,7 +7,6 @@ import com.exchange.common.routing.SlotRouter;
 import com.exchange.common.rpc.OrderIngressCodec;
 import com.exchange.order.entrust.AsyncAccountPort;
 import com.exchange.order.entrust.OrderHistorySink;
-import com.exchange.order.entrust.OrderResultSink;
 import com.exchange.order.entrust.OrderService;
 import com.exchange.order.entrust.TradeHistorySink;
 import com.exchange.order.entrust.impl.OrderServiceImpl;
@@ -43,7 +42,7 @@ import java.util.concurrent.locks.LockSupport;
  * <ul>
  *   <li>{@link AsyncAccountPort}：丢弃冻结/解冻/结算命令（冻结结果已记录在 Order WAL 的
  *       FREEZE_ACK 中，Account 状态由 Account 备份回放器独立重建）；</li>
- *   <li>{@link OrderResultSink}/{@link OrderHistorySink}/{@link TradeHistorySink}/
+ *   <li>{@link OrderHistorySink}/{@link TradeHistorySink}/
  *       {@link HistorySink}：全部丢弃，不写任何 Aeron 队列、Kafka 或历史存储。</li>
  * </ul>
  */
@@ -70,9 +69,6 @@ public final class OrderBackupReplayer implements AutoCloseable {
                 long userId, long tradeId, long orderId,
                 int debitAccountId, long debitAmount, int creditAccountId, long creditAmount) {
         }
-    };
-
-    private static final OrderResultSink NOOP_RESULT_SINK = (correlationId, result) -> {
     };
 
     private final Slot[] slots;
@@ -315,7 +311,6 @@ public final class OrderBackupReplayer implements AutoCloseable {
             this.slotCount = slotCount;
             this.service = new OrderServiceImpl(
                     NOOP_ACCOUNT_PORT,
-                    NOOP_RESULT_SINK,
                     engineSpecs,
                     HistorySink.NOOP,
                     OrderHistorySink.NOOP,

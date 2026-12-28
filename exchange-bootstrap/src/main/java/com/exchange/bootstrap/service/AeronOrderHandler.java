@@ -8,27 +8,20 @@ import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.RejectReason;
 import com.exchange.common.rpc.OrderIngressCodec;
 import com.exchange.common.rpc.OrderQueryCodec;
-import com.exchange.common.rpc.OrderResultBatchCodec;
-import com.exchange.common.rpc.OrderRpcCodec;
 import com.exchange.common.routing.SlotRouter;
 import com.exchange.common.trace.Trace;
 import com.exchange.common.trace.TraceScope;
 import com.exchange.gateway.order.GatewayOrderHandler;
-import com.exchange.transport.aeron.AeronIdleStrategies;
 import com.exchange.transport.aeron.AeronSupport;
 import com.exchange.transport.aeron.OrderQueryClient;
 import io.aeron.Aeron;
-import io.aeron.FragmentAssembler;
 import io.aeron.Publication;
-import io.aeron.Subscription;
-import io.aeron.logbuffer.FragmentHandler;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
-import org.agrona.concurrent.IdleStrategy;
 import org.agrona.concurrent.UnsafeBuffer;
 
 /**
@@ -38,11 +31,9 @@ import org.agrona.concurrent.UnsafeBuffer;
  * 编码后 offer 到 Order Submit WAL 队列 {@code 3000}；offer 成功后立即返回“已受理”的
  * {@link OrderResult}，不会等待 Order Slot 的结果，也不持有 future/pending 等待表。</p>
  *
- * <p>Order Slot 的结果流 {@code 1100+slot} 仍由 {@code gateway-order-results} 线程持续消费，
- * 防止结果发布端因无人订阅而回压。结果流使用 {@link OrderResultBatchCodec} 批次信封承载
- * 冻结回执后的“下单成功/失败”受理结果（一个批次内按序含多个
- * {@code OrderRpcCodec.encodeResultFrame} 帧），当前线程负责重组并解码校验，不携带撮合后的
- * 成交明细；后续订单状态回推将在这里接入。</p>
+ * <p>Gateway 的同步响应只表示“委托请求已入队受理”（委托成功），不代表订单已撮合/成交；
+ * 订单生效、成交、撤单、拒绝等状态变更统一由 Order 的委托通知队列（{@code order-notify-aeron}，
+ * Stream 1950）经 WebSocket 推送给用户，不再产出/消费 Gateway 结果流。</p>
  *
  * <p>受理结果的 {@code accepted=true} 只表示请求成功进入 Aeron 队列，不代表订单已撮合/成交；
  * Gateway 对此只回 OrderAccepted/OrderRejected，不再立即发送 Trade/OrderUpdate。</p>
@@ -53,11 +44,9 @@ import org.agrona.concurrent.UnsafeBuffer;
 public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseable {
 
     private static final Logger LOG = System.getLogger(AeronOrderHandler.class.getName());
-    private static final int RESULT_DRAIN_FRAGMENTS = 256;
     private static final int INITIAL_ENCODE_BUFFER_BYTES = 256;
 
     private final Publication orderSubmitWalPublication;
-    private final Subscription[] resultSubscriptions;
     private final AtomicLong correlation =
             new AtomicLong(ThreadLocalRandom.current().nextLong(1L << 32, 1L << 62));
     /** 系统内部订单号序列：请求端传入的 orderId 一律忽略，由 Gateway 按序分配。 */
@@ -67,29 +56,24 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
             ThreadLocal.withInitial(() -> new byte[INITIAL_ENCODE_BUFFER_BYTES]);
     private final int slotCount;
     private final long timeoutNanos;
-    private final Thread dispatcher;
     private volatile boolean running = true;
     private final Aeron ownedAeron;
     private final OrderQueryClient queryClient;
 
     private AeronOrderHandler(
             Publication orderSubmitWalPublication,
-            Subscription[] resultSubscriptions,
             int slotCount,
             long timeoutMillis,
             Aeron ownedAeron,
             OrderQueryClient queryClient) {
         this.orderSubmitWalPublication = orderSubmitWalPublication;
-        this.resultSubscriptions = resultSubscriptions;
         this.slotCount = slotCount;
         this.timeoutNanos = Math.max(1L, timeoutMillis) * 1_000_000L;
-        this.dispatcher = new Thread(this::pollLoop, "gateway-order-results");
-        this.dispatcher.setDaemon(true);
         this.ownedAeron = ownedAeron;
         this.queryClient = queryClient;
     }
 
-    /** 在共享 {@link Aeron} 上建立 Order Submit WAL 发布与每个 Order Slot 的结果订阅。 */
+    /** 在共享 {@link Aeron} 上建立 Order Submit WAL 发布与委托查询客户端。 */
     public static AeronOrderHandler open(Aeron aeron, AeronSettings settings, long timeoutMillis) {
         return open(aeron, settings, timeoutMillis,
                 OrderQueryCodec.DEFAULT_QUERY_STREAM, OrderQueryCodec.DEFAULT_REPLY_STREAM);
@@ -117,30 +101,21 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
         }
         int slotCount = settings.orderSlotCount();
         Publication orderSubmitWalPublication = null;
-        Subscription[] resultSubscriptions = new Subscription[slotCount];
         OrderQueryClient queryClient = null;
         try {
             orderSubmitWalPublication = aeron.addPublication(
                     settings.channel(), settings.orderSubmitWalStream());
-            for (int slot = 0; slot < slotCount; slot++) {
-                resultSubscriptions[slot] = aeron.addSubscription(
-                        settings.channel(), settings.orderReplyStream(slot));
-            }
             queryClient = OrderQueryClient.open(
                     aeron, settings.channel(), queryStream, replyStream, timeoutMillis);
         } catch (RuntimeException e) {
             if (queryClient != null) {
                 queryClient.close();
             }
-            closeAll(new Object[] {orderSubmitWalPublication});
-            closeAll(resultSubscriptions);
+            closeQuietly(orderSubmitWalPublication);
             throw e;
         }
-        AeronOrderHandler handler = new AeronOrderHandler(
-                orderSubmitWalPublication, resultSubscriptions, slotCount, timeoutMillis,
-                ownedAeron, queryClient);
-        handler.dispatcher.start();
-        return handler;
+        return new AeronOrderHandler(
+                orderSubmitWalPublication, slotCount, timeoutMillis, ownedAeron, queryClient);
     }
 
     /** 自建 Aeron 的便捷版本（Gateway 进程独立部署时使用）。 */
@@ -249,39 +224,6 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
                 0L, 0L, 0L, 0L, OrderStatus.NEW.code(), List.of());
     }
 
-    private void pollLoop() {
-        IdleStrategy idle = AeronIdleStrategies.create();
-        FragmentHandler drain = (buffer, offset, length, header) -> {
-            if (length <= 0) {
-                return;
-            }
-            byte[] payload = new byte[length];
-            buffer.getBytes(offset, payload);
-            if (!OrderResultBatchCodec.isBatch(payload)) {
-                // 滚动升级期间旧 Order Slot 仍可能发单条结果帧；无消费者阶段只排空。
-                return;
-            }
-            // 当前只消费结果流，避免 Order Slot 的结果发布端回压；按批次解出逐条结果帧，
-            // 后续订单状态回推在此用 correlationId/OrderResult 路由给客户端。
-            for (byte[] frame : OrderResultBatchCodec.decode(payload)) {
-                OrderRpcCodec.decodeResultFrame(frame);
-            }
-        };
-        // FragmentAssembler 内部保存每个订阅的分片重组状态，不能在多个 Slot 的流之间复用。
-        FragmentAssembler[] assemblers = new FragmentAssembler[resultSubscriptions.length];
-        for (int slot = 0; slot < assemblers.length; slot++) {
-            assemblers[slot] = new FragmentAssembler(drain);
-        }
-        while (running) {
-            int fragments = 0;
-            for (int slot = 0; slot < resultSubscriptions.length; slot++) {
-                fragments += resultSubscriptions[slot].poll(
-                        assemblers[slot], RESULT_DRAIN_FRAGMENTS);
-            }
-            idle.idle(fragments);
-        }
-    }
-
     private boolean offer(Publication publication, byte[] payload, int length) {
         UnsafeBuffer buffer = new UnsafeBuffer(payload);
         long deadline = System.nanoTime() + timeoutNanos;
@@ -316,36 +258,24 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
         return slotCount;
     }
 
-    private static void closeAll(Object[] resources) {
-        for (Object resource : resources) {
-            if (resource == null) {
-                continue;
-            }
-            try {
-                if (resource instanceof Subscription subscription) {
-                    subscription.close();
-                } else if (resource instanceof Publication publication) {
-                    publication.close();
-                }
-            } catch (RuntimeException ignored) {
-                // best effort
-            }
+    private static void closeQuietly(Publication publication) {
+        if (publication == null) {
+            return;
+        }
+        try {
+            publication.close();
+        } catch (RuntimeException ignored) {
+            // best effort
         }
     }
 
     @Override
     public void close() {
         running = false;
-        try {
-            dispatcher.join(2_000L);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
         if (queryClient != null) {
             queryClient.close();
         }
-        closeAll(resultSubscriptions);
-        closeAll(new Object[] {orderSubmitWalPublication});
+        closeQuietly(orderSubmitWalPublication);
         if (ownedAeron != null) {
             ownedAeron.close();
         }

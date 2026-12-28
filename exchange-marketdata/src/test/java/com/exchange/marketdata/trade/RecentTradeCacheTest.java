@@ -70,4 +70,29 @@ class RecentTradeCacheTest {
         assertThat(cache.recent(1, 10)).extracting(TradeRecord::tradeId)
                 .containsExactly(10L, 9L, 8L);
     }
+
+    @Test
+    void ringWrapsManyTimesKeepingNewestAndDeduplicatingWithinCache() {
+        RecentTradeCache cache = new RecentTradeCache();
+        List<TradeHistoryRecord> batch = new ArrayList<>();
+        for (long id = 1; id <= RecentTradeCache.CAPACITY * 3 + 7; id++) {
+            batch.add(record(id, 1, 100 + id, 1, Side.BUY, id));
+        }
+        cache.add(batch);
+
+        List<TradeRecord> newest = cache.recent(1, 1_000);
+        assertThat(newest).hasSize(RecentTradeCache.CAPACITY);
+        assertThat(newest.get(0).tradeId()).isEqualTo(RecentTradeCache.CAPACITY * 3 + 7);
+        assertThat(newest.get(RecentTradeCache.CAPACITY - 1).tradeId())
+                .isEqualTo(RecentTradeCache.CAPACITY * 2 + 8L);
+        // 仍在缓存内的重复 tradeId 忽略；已被淘汰的 tradeId 可以重新进入队头。
+        long newestId = RecentTradeCache.CAPACITY * 3 + 7L;
+        cache.add(List.of(record(newestId, 1, 999, 9, Side.SELL, 999L)));
+        assertThat(cache.latest(1).tradeId()).isEqualTo(newestId);
+        assertThat(cache.latest(1).price()).isEqualTo(100 + newestId);
+        cache.add(List.of(record(1L, 1, 123, 1, Side.SELL, 1L)));
+        assertThat(cache.latest(1).tradeId()).isEqualTo(1L);
+        assertThat(cache.latest(1).price()).isEqualTo(123);
+        assertThat(cache.size(1)).isEqualTo(RecentTradeCache.CAPACITY);
+    }
 }

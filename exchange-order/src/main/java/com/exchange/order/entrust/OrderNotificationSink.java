@@ -61,7 +61,7 @@ public interface OrderNotificationSink {
             OrderRecord record, long fillQuantity, long fillAmount, long updatedAtMicros);
 
     /**
-     * 无法形成 {@link OrderRecord} 的请求级拒单（下单校验失败等）：直接传原始字段，
+     * 无法形成 {@link OrderRecord} 的请求级拒单（下单校验失败、撤单拒绝等）：直接传原始字段，
      * 由实现方写出 REJECTED 通知消息。
      */
     void onRequestRejected(

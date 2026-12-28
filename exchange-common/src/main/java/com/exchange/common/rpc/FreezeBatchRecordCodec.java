@@ -66,12 +66,17 @@ public final class FreezeBatchRecordCodec {
     }
 
     public static Record decode(byte[] payload) {
-        if (payload == null || payload.length < LENGTH) {
+        return decode(payload, payload == null ? 0 : payload.length);
+    }
+
+    /** 长度感知版本：只读取 {@code payload[0, length)}（复用缓冲尾部内容忽略）。 */
+    public static Record decode(byte[] payload, int length) {
+        if (payload == null || length < LENGTH || length > payload.length) {
             throw new IllegalArgumentException(
-                    "freeze batch record too short: " + (payload == null ? 0 : payload.length));
+                    "freeze batch record too short: " + (payload == null ? 0 : length));
         }
         try {
-            ByteBuffer in = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer in = ByteBuffer.wrap(payload, 0, length).order(ByteOrder.BIG_ENDIAN);
             int magic = in.getInt();
             short version = in.getShort();
             if (magic != MAGIC) {
@@ -97,8 +102,14 @@ public final class FreezeBatchRecordCodec {
 
     /** 是否为 freeze 批次记录；只检查魔数（前 4 字节），不校验版本与长度。 */
     public static boolean isRecord(byte[] payload) {
+        return isRecord(payload, payload == null ? 0 : payload.length);
+    }
+
+    /** 长度感知版本：只检查 {@code payload[0, length)} 的固定魔数。 */
+    public static boolean isRecord(byte[] payload, int length) {
         return payload != null
-                && payload.length >= Integer.BYTES
+                && length >= Integer.BYTES
+                && length <= payload.length
                 && ((payload[0] & 0xFF) << 24
                         | (payload[1] & 0xFF) << 16
                         | (payload[2] & 0xFF) << 8

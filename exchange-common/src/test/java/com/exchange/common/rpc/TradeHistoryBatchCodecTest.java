@@ -137,4 +137,26 @@ class TradeHistoryBatchCodecTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("magic");
     }
+
+    @Test
+    void lengthAwareDecodeIntoIgnoresReusedBufferTail() {
+        TradeHistoryRecord first = record(11L, 100L, 4L);
+        TradeHistoryRecord second = record(12L, 99L, 6L);
+        byte[] encoded = TradeHistoryBatchCodec.encode(3, List.of(first, second));
+        byte[] buffer = new byte[TradeHistoryBatchCodec.MAX_ENVELOPE_LENGTH];
+        System.arraycopy(encoded, 0, buffer, 0, encoded.length);
+        java.util.Arrays.fill(buffer, encoded.length, encoded.length + 16, (byte) 0x5A);
+        TradeHistoryRecordPool pool = new TradeHistoryRecordPool(4);
+        List<TradeHistoryRecord> out = new ArrayList<>();
+
+        int slot = TradeHistoryBatchCodec.decodeInto(buffer, encoded.length, out, pool);
+
+        assertThat(slot).isEqualTo(3);
+        assertThat(out).containsExactly(first, second);
+        pool.reset();
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.decodeInto(
+                buffer, encoded.length - 1, out, pool))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(out).isEmpty();
+    }
 }

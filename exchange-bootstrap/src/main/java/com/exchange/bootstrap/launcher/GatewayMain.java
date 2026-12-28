@@ -7,14 +7,11 @@ import com.exchange.bootstrap.service.AeronSettings;
 import com.exchange.gateway.batch.BatchTestHttpServer;
 import com.exchange.gateway.net.GatewayServer;
 import com.exchange.transport.aeron.AeronSupport;
-import com.exchange.wal.metrics.AeronStreamQueueMetrics;
 import com.exchange.wal.metrics.QueueMetrics;
 import com.exchange.wal.metrics.QueueMetricsRegistry;
 import io.aeron.Aeron;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -44,13 +41,6 @@ public final class GatewayMain {
                 config.getInt("gateway.max-requests-per-second", 1000),
                 config.getInt("gateway.worker-threads", 2));
         int port = server.start();
-        List<AeronStreamQueueMetrics.StreamQueue> aeronStreams = new ArrayList<>();
-        for (int slot = 0; slot < handler.slotCount(); slot++) {
-            aeronStreams.add(new AeronStreamQueueMetrics.StreamQueue(
-                    "order-result-" + slot + "-aeron", settings.orderReplyStream(slot)));
-        }
-        AeronStreamQueueMetrics aeronQueues =
-                new AeronStreamQueueMetrics(aeron, aeronStreams);
         MetricsHttpServer metrics = MetricsHttpServer.start(config.getInt("metrics.port", 9101));
         BatchTestHttpServer batchTest = null;
         if (config.getBoolean("gateway.batch-test.enabled", false)) {
@@ -69,26 +59,22 @@ public final class GatewayMain {
                     "gateway-batch-http-queue", batchTest::queuedRequests, () -> -1));
         }
         BatchTestHttpServer finalBatchTest = batchTest;
-        AeronStreamQueueMetrics finalAeronQueues = aeronQueues;
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (finalBatchTest != null) {
                 finalBatchTest.close();
             }
             metrics.close();
-            finalAeronQueues.close();
             server.close();
             handler.close();
             aeron.close();
         }));
         LOG.log(Level.INFO, "gateway listening on port {0}, metrics on {1}, order RPC dir={2} channel={3} "
-                        + "orderSlots={4} orderSubmitWalStream={5} resultStreams={6}~{7} workerThreads={8}, "
-                        + "maxRequestsPerSecond={9}",
+                        + "orderSlots={4} orderSubmitWalStream={5} workerThreads={6}, "
+                        + "maxRequestsPerSecond={7}",
                 Integer.toString(port), Integer.toString(metrics.port()),
                 settings.aeronDir(), settings.channel(),
                 Integer.toString(handler.slotCount()),
                 Integer.toString(settings.orderSubmitWalStream()),
-                Integer.toString(settings.orderReplyStream(0)),
-                Integer.toString(settings.orderReplyStream(handler.slotCount() - 1)),
                 Integer.toString(config.getInt("gateway.worker-threads", 2)),
                 Integer.toString(config.getInt("gateway.max-requests-per-second", 1000)));
         new CountDownLatch(1).await();

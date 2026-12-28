@@ -14,8 +14,6 @@ import com.exchange.common.rpc.AccountCommandCodec;
 import com.exchange.common.rpc.FreezeBatchRecordCodec;
 import com.exchange.common.rpc.OrderHistoryBatchCodec;
 import com.exchange.common.rpc.OrderIngressCodec;
-import com.exchange.common.rpc.OrderRpcCodec;
-import com.exchange.common.rpc.OrderResultBatchCodec;
 import com.exchange.common.rpc.MarketDataTickCodec;
 import com.exchange.common.rpc.OrderSlotBatchCodec;
 import com.exchange.common.rpc.SettleAckBatchRecordCodec;
@@ -42,10 +40,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Order Slot 分 lane 入站批次与结果/历史/Account 账单批量出口的 Aeron 集成验证：
+ * Order Slot 分 lane 入站批次与历史/Account 账单批量出口的 Aeron 集成验证：
  * insert/update 两个固定线程各自执行 WAL 下发的单列表批次，互不等待；
  * 一个入站批次产出的冻结/解冻账单与成交结算账单
- * 分别封装为批次，投递到 Account Freeze WAL / Account Settle WAL；结果帧与历史事件也分别
+ * 分别封装为批次，投递到 Account Freeze WAL / Account Settle WAL；历史事件分别
  * 按消息集批量发送/提交。
  */
 class OrderSlotBatchTransportTest {
@@ -73,8 +71,6 @@ class OrderSlotBatchTransportTest {
         List<List<byte[]>> settleBatches = new ArrayList<>();
         List<SettleBatchRecordCodec.Record> settleRecords = new ArrayList<>();
         List<SettleAckBatchRecordCodec.Record> settleAckRecords = new ArrayList<>();
-        List<List<byte[]>> resultBatches = new ArrayList<>();
-        List<byte[]> resultFrames = new ArrayList<>();
         List<OrderHistoryBatchCodec.Batch> orderHistoryBatches = new ArrayList<>();
         List<TradeHistoryBatchCodec.Batch> tradeHistoryBatches = new ArrayList<>();
         List<MarketDataTickCodec.Decoded> marketDataTicks = new ArrayList<>();
@@ -83,7 +79,6 @@ class OrderSlotBatchTransportTest {
         Subscription freezeSubscription = null;
         Subscription settleSubscription = null;
         Subscription settleAckSubscription = null;
-        Subscription resultSubscription = null;
         Subscription orderHistorySubscription = null;
         Subscription tradeHistorySubscription = null;
         Subscription marketDataSubscription = null;
@@ -96,8 +91,6 @@ class OrderSlotBatchTransportTest {
                     CHANNEL, settings.accountSettleWalStream());
             settleAckSubscription = aeron.addSubscription(
                     CHANNEL, settings.orderSettleAckStream());
-            resultSubscription = aeron.addSubscription(
-                    CHANNEL, settings.orderReplyStream(SLOT));
             orderHistorySubscription = aeron.addSubscription(
                     CHANNEL, settings.orderHistoryStream(SLOT));
             tradeHistorySubscription = aeron.addSubscription(
@@ -126,13 +119,6 @@ class OrderSlotBatchTransportTest {
                     (buffer, offset, length, header) -> settleAckRecords.add(
                             SettleAckBatchRecordCodec.decode(
                                     copyBytes(buffer, offset, length))));
-            FragmentAssembler resultAssembler = new FragmentAssembler(
-                    (buffer, offset, length, header) -> {
-                        List<byte[]> frames = decodeResultBatch(
-                                copyBytes(buffer, offset, length));
-                        resultBatches.add(frames);
-                        resultFrames.addAll(frames);
-                    });
             FragmentAssembler orderHistoryAssembler = new FragmentAssembler(
                     (buffer, offset, length, header) -> orderHistoryBatches.add(
                             OrderHistoryBatchCodec.decode(copyBytes(buffer, offset, length))));
@@ -145,7 +131,6 @@ class OrderSlotBatchTransportTest {
             Subscription freezeSub = freezeSubscription;
             Subscription settleSub = settleSubscription;
             Subscription settleAckSub = settleAckSubscription;
-            Subscription resultSub = resultSubscription;
             Subscription orderHistorySub = orderHistorySubscription;
             Subscription tradeHistorySub = tradeHistorySubscription;
             Subscription marketDataSub = marketDataSubscription;
@@ -153,7 +138,6 @@ class OrderSlotBatchTransportTest {
                 freezeSub.poll(freezeAssembler, 16);
                 settleSub.poll(settleAssembler, 16);
                 settleAckSub.poll(settleAckAssembler, 16);
-                resultSub.poll(resultAssembler, 64);
                 orderHistorySub.poll(orderHistoryAssembler, 64);
                 tradeHistorySub.poll(tradeHistoryAssembler, 64);
                 marketDataSub.poll(marketDataAssembler, 64);
@@ -209,7 +193,10 @@ class OrderSlotBatchTransportTest {
                     .containsExactly(5_000L);
 
             sendUpdate.accept(List.of(freezeAck(5_000L, 50_000L)));
-            awaitResultCount(resultFrames, 1, pollAll, 5_000L, "sell freeze ACK result");
+            TestAwait.until(() -> {
+                pollAll.run();
+                return settleRecords.size() >= 1;
+            }, 5_000L, "sell freeze ACK processed");
 
             sendInsert.accept(
                     List.of(newOrder(6_000L, 60_000L, Side.BUY, 100L, 10L)));
@@ -221,8 +208,8 @@ class OrderSlotBatchTransportTest {
             sendUpdate.accept(List.of(freezeAck(6_000L, 60_000L)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return settleBatches.size() >= 1 && resultFrames.size() >= 2;
-            }, 5_000L, "settle and ACK result from update lane");
+                return settleBatches.size() >= 1 && settleRecords.size() >= 2;
+            }, 5_000L, "settle and ACK processed from update lane");
 
             List<AccountCommandCodec.Command> settles = decode(settleBatches.get(0));
             assertThat(settles).hasSize(2).allSatisfy(command ->
@@ -252,7 +239,7 @@ class OrderSlotBatchTransportTest {
                             1_000_007L, 7_000L, 70_000L, SYMBOL)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return settleBatches.size() >= 2 && resultFrames.size() >= 4
+                return settleBatches.size() >= 2 && settleRecords.size() >= 3
                         && orderHistoryBatches.stream()
                                 .flatMap(batch -> batch.records().stream()).count() >= 3
                         && tradeHistoryBatches.stream()
@@ -262,9 +249,6 @@ class OrderSlotBatchTransportTest {
             assertThat(decode(settleBatches.get(1))).containsExactly(
                     new AccountCommandCodec.Release(70_000L, 7_000L, 1, 100L));
             assertThat(freezeBatches).hasSize(5);
-            assertThat(resultBatches).hasSize(3);
-            assertThat(resultBatches.get(2)).hasSize(2);
-            assertThat(resultFrames).hasSize(4);
             // 成交走专用成交历史出口，不再经过通用 HistorySink（本场景没有拒绝事件）。
             assertThat(history.batches).isEmpty();
             assertThat(tradeHistoryBatches).hasSize(1);
@@ -353,7 +337,6 @@ class OrderSlotBatchTransportTest {
             if (server != null) {
                 server.close();
             }
-            closeQuietly(resultSubscription);
             closeQuietly(orderHistorySubscription);
             closeQuietly(tradeHistorySubscription);
             closeQuietly(marketDataSubscription);
@@ -379,8 +362,6 @@ class OrderSlotBatchTransportTest {
         List<FreezeBatchRecordCodec.Record> freezeRecords = new ArrayList<>();
         List<List<byte[]>> settleBatches = new ArrayList<>();
         List<SettleBatchRecordCodec.Record> settleRecords = new ArrayList<>();
-        List<List<byte[]>> resultBatches = new ArrayList<>();
-        List<byte[]> resultFrames = new ArrayList<>();
         List<OrderHistoryBatchCodec.Batch> orderHistoryBatches = new ArrayList<>();
         List<TradeHistoryBatchCodec.Batch> tradeHistoryBatches = new ArrayList<>();
         List<MarketDataTickCodec.Decoded> marketDataTicks = new ArrayList<>();
@@ -388,7 +369,6 @@ class OrderSlotBatchTransportTest {
         AeronOrderServer server = null;
         Subscription freezeSubscription = null;
         Subscription settleSubscription = null;
-        Subscription resultSubscription = null;
         Subscription orderHistorySubscription = null;
         Subscription tradeHistorySubscription = null;
         Subscription marketDataSubscription = null;
@@ -399,8 +379,6 @@ class OrderSlotBatchTransportTest {
                     CHANNEL, settings.accountFreezeWalStream());
             settleSubscription = aeron.addSubscription(
                     CHANNEL, settings.accountSettleWalStream());
-            resultSubscription = aeron.addSubscription(
-                    CHANNEL, settings.orderReplyStream(SLOT));
             orderHistorySubscription = aeron.addSubscription(
                     CHANNEL, settings.orderHistoryStream(SLOT));
             tradeHistorySubscription = aeron.addSubscription(
@@ -425,13 +403,6 @@ class OrderSlotBatchTransportTest {
                             settleBatches.add(decodeAccountBatch(payload));
                         }
                     });
-            FragmentAssembler resultAssembler = new FragmentAssembler(
-                    (buffer, offset, length, header) -> {
-                        List<byte[]> frames = decodeResultBatch(
-                                copyBytes(buffer, offset, length));
-                        resultBatches.add(frames);
-                        resultFrames.addAll(frames);
-                    });
             FragmentAssembler orderHistoryAssembler = new FragmentAssembler(
                     (buffer, offset, length, header) -> orderHistoryBatches.add(
                             OrderHistoryBatchCodec.decode(copyBytes(buffer, offset, length))));
@@ -443,14 +414,12 @@ class OrderSlotBatchTransportTest {
                             MarketDataTickCodec.decode(copyBytes(buffer, offset, length))));
             Subscription freezeSub = freezeSubscription;
             Subscription settleSub = settleSubscription;
-            Subscription resultSub = resultSubscription;
             Subscription orderHistorySub = orderHistorySubscription;
             Subscription tradeHistorySub = tradeHistorySubscription;
             Subscription marketDataSub = marketDataSubscription;
             Runnable pollAll = () -> {
                 freezeSub.poll(freezeAssembler, 16);
                 settleSub.poll(settleAssembler, 16);
-                resultSub.poll(resultAssembler, 64);
                 orderHistorySub.poll(orderHistoryAssembler, 64);
                 tradeHistorySub.poll(tradeHistoryAssembler, 64);
                 marketDataSub.poll(marketDataAssembler, 64);
@@ -477,7 +446,10 @@ class OrderSlotBatchTransportTest {
                     List.of(newOrder(100L, 1_000L, Side.SELL, 100L, 10L)));
             awaitBatchCount(freezeBatches, 1, pollAll, 5_000L, "resting sell freeze");
             sendUpdate.accept(List.of(freezeAck(100L, 1_000L)));
-            awaitResultFor(resultFrames, 1_000_100L, pollAll, 5_000L, "resting sell ACK");
+            TestAwait.until(() -> {
+                pollAll.run();
+                return settleRecords.size() >= 1;
+            }, 5_000L, "resting sell ACK processed");
 
             // update 入口内先处理未知订单的 cancel，再插入订单；之后在同一份 update 批次
             // 内按序执行“pending 状态 cancel → freezeAck”。两次 cancel 都必须被忽略，且不能
@@ -492,7 +464,10 @@ class OrderSlotBatchTransportTest {
             sendUpdate.accept(List.of(
                     OrderIngressCodec.encodeCancel(9_000_202L, 200L, 2_000L, SYMBOL),
                     freezeAck(200L, 2_000L)));
-            awaitResultFor(resultFrames, 1_000_200L, pollAll, 5_000L, "ACK after ignored cancel");
+            TestAwait.until(() -> {
+                pollAll.run();
+                return settleRecords.size() >= 3;
+            }, 5_000L, "ACK after ignored cancel processed");
 
             sendInsert.accept(List.of(newOrder(400L, 4_000L, Side.BUY, 100L, 4L)));
             awaitBatchCount(freezeBatches, 3, pollAll, 5_000L, "taker freeze");
@@ -503,41 +478,21 @@ class OrderSlotBatchTransportTest {
             sendInsert.accept(List.of(newOrder(500L, 5_000L, Side.BUY, 100L, 0L)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultFrames.stream().anyMatch(frame ->
-                                OrderRpcCodec.decodeResultFrame(frame).correlationId()
-                                        == 1_000_400L)
-                        && resultFrames.stream().anyMatch(frame ->
-                                OrderRpcCodec.decodeResultFrame(frame).correlationId()
-                                        == 1_000_500L)
+                return settleRecords.size() >= 4
                         && history.batches.size() >= 1
                         && tradeHistoryBatches.stream()
                                 .flatMap(batch -> batch.records().stream()).count() >= 1;
-            }, 7_000L, "insert/update lane results and separate history");
-            assertThat(resultBatches).isNotEmpty();
+            }, 7_000L, "insert/update lane outputs and separate history");
 
             // 已经处理过 FREEZE_ACK 的订单才可以撤销：释放冻结并返回撤单终态；
             // Release 与 SettleFill 合并走 settle 流（3101）。
             sendUpdate.accept(List.of(OrderIngressCodec.encodeCancel(
                     9_000_201L, 200L, 2_000L, SYMBOL)));
-            awaitResultFor(resultFrames, 9_000_201L, pollAll, 5_000L, "valid cancel after ACK");
+            TestAwait.until(() -> {
+                pollAll.run();
+                return settleRecords.size() >= 5;
+            }, 5_000L, "valid cancel after ACK processed");
             awaitBatchCount(settleBatches, 2, pollAll, 5_000L, "valid cancel release batch");
-
-            Map<Long, com.exchange.common.api.OrderResult> results = new java.util.HashMap<>();
-            for (byte[] frame : resultFrames) {
-                OrderRpcCodec.CorrelatedResult decoded = OrderRpcCodec.decodeResultFrame(frame);
-                results.put(decoded.correlationId(), decoded.result());
-            }
-            assertThat(results).containsOnlyKeys(
-                    1_000_100L, 1_000_200L, 1_000_400L, 1_000_500L, 9_000_201L);
-            assertThat(results.get(1_000_100L).accepted()).isTrue();
-            assertThat(results.get(1_000_200L).accepted()).isTrue();
-            assertThat(results.get(1_000_200L).status())
-                    .isEqualTo(com.exchange.common.market.OrderStatus.NEW.code());
-            assertThat(results.get(1_000_400L).accepted()).isTrue();
-            assertThat(results.get(1_000_500L).accepted()).isFalse();
-            assertThat(results.get(9_000_201L).status())
-                    .isEqualTo(com.exchange.common.market.OrderStatus.CANCELED.code());
-            assertThat(results).doesNotContainKeys(9_000_200L, 9_000_202L);
 
             assertThat(freezeBatches).hasSize(3);
             assertThat(settleBatches).hasSize(2);
@@ -651,7 +606,6 @@ class OrderSlotBatchTransportTest {
             if (server != null) {
                 server.close();
             }
-            closeQuietly(resultSubscription);
             closeQuietly(orderHistorySubscription);
             closeQuietly(tradeHistorySubscription);
             closeQuietly(marketDataSubscription);
@@ -697,13 +651,6 @@ class OrderSlotBatchTransportTest {
         return AccountCommandBatchCodec.decode(payload);
     }
 
-    private static List<byte[]> decodeResultBatch(byte[] payload) {
-        assertThat(OrderResultBatchCodec.isBatch(payload))
-                .as("Order Slot 结果流必须使用 OrderResultBatch 信封")
-                .isTrue();
-        return OrderResultBatchCodec.decode(payload);
-    }
-
     private static List<AccountCommandCodec.Command> decode(List<byte[]> commands) {
         return commands.stream().map(AccountCommandCodec::decode).toList();
     }
@@ -730,25 +677,6 @@ class OrderSlotBatchTransportTest {
         TestAwait.until(() -> {
             pollAll.run();
             return batches.size() >= target;
-        }, timeoutMillis, description);
-    }
-
-    private static void awaitResultCount(
-            List<byte[]> resultFrames, int target, Runnable pollAll,
-            long timeoutMillis, String description) {
-        TestAwait.until(() -> {
-            pollAll.run();
-            return resultFrames.size() >= target;
-        }, timeoutMillis, description);
-    }
-
-    private static void awaitResultFor(
-            List<byte[]> resultFrames, long correlationId, Runnable pollAll,
-            long timeoutMillis, String description) {
-        TestAwait.until(() -> {
-            pollAll.run();
-            return resultFrames.stream().anyMatch(frame ->
-                    OrderRpcCodec.decodeResultFrame(frame).correlationId() == correlationId);
         }, timeoutMillis, description);
     }
 

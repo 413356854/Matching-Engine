@@ -20,6 +20,8 @@ import com.exchange.transport.aeron.AeronIdleStrategies;
 import com.exchange.wal.MessageWalFiles;
 import com.exchange.wal.MessageWalKind;
 import com.exchange.wal.MessageWalWriter;
+import com.exchange.wal.WalBatchPayload;
+import com.exchange.wal.WalBatchPayloadPool;
 import com.exchange.wal.WalBatchRecord;
 import com.exchange.wal.WalFormat;
 import com.exchange.wal.WalSlotRing;
@@ -1470,11 +1472,19 @@ public final class WalService implements AutoCloseable {
          * 仅 Order consumer 线程读写。
          */
         private long orderBatchWaitNanos;
-        private final PendingBatch[] pendingBatches;
+        /** Account consumer：按目标 Slot 暂存的连续缓冲待提交批次。 */
+        private final AccountPendingBatch[] pendingBatches;
         /** Order consumer：按目标 Slot 暂存的待满 1000 条或超时投送的 newOrder 列表。 */
         private final PendingBatch[] orderInsertPending;
         /** Order consumer：按目标 Slot 暂存的待满 1000 条或超时投送的 freezeAck/cancelOrder 列表。 */
         private final PendingBatch[] orderUpdatePending;
+        /** Account 批级连续缓冲池：批次提交后由 writer/分发双引用释放复用。 */
+        private final WalBatchPayloadPool accountPayloadPool = new WalBatchPayloadPool();
+        /** Account 入站批次信封复用解码视图（单线程消费）。 */
+        private final AccountCommandBatchCodec.DecodedView accountBatchView =
+                new AccountCommandBatchCodec.DecodedView();
+        /** Account 入站消息 payload 复用缓冲（按需扩到单帧最大信封长度）。 */
+        private byte[] accountPayloadBuffer = new byte[0];
         private final AtomicLong consumed = new AtomicLong();
         private final AtomicLong distributed = new AtomicLong();
         private final AtomicLong errors = new AtomicLong();
@@ -1564,11 +1574,11 @@ public final class WalService implements AutoCloseable {
             this.batchRecords = batchRecords;
             this.batchMaxWaitNanos = batchMaxWaitNanos;
             this.orderBatchMaxWaitNanos = orderBatchMaxWaitNanos;
-            this.pendingBatches = new PendingBatch[rings.length];
+            this.pendingBatches = new AccountPendingBatch[rings.length];
             this.orderInsertPending = new PendingBatch[rings.length];
             this.orderUpdatePending = new PendingBatch[rings.length];
             for (int i = 0; i < rings.length; i++) {
-                this.pendingBatches[i] = new PendingBatch();
+                this.pendingBatches[i] = new AccountPendingBatch();
                 this.orderInsertPending[i] = new PendingBatch();
                 this.orderUpdatePending[i] = new PendingBatch();
             }
@@ -1883,11 +1893,11 @@ public final class WalService implements AutoCloseable {
                     return ControlledFragmentHandler.Action.CONTINUE;
                 }
                 long copyStart = System.nanoTime();
-                byte[] payload = new byte[length];
-                buffer.getBytes(offset, payload);
+                byte[] payload = accountPayloadBuffer(length);
+                buffer.getBytes(offset, payload, 0, length);
                 long dispatchStart = System.nanoTime();
                 accountStats.recordMessageCopy(dispatchStart - copyStart);
-                handleAccountPayload(payload, false);
+                handleAccountPayload(payload, length, false);
                 accountStats.recordMessageDispatch(System.nanoTime() - dispatchStart);
                 pollSettleMessages++;
                 return pollSettleMessages >= POLL_MAX_BATCHES
@@ -1899,11 +1909,11 @@ public final class WalService implements AutoCloseable {
                     return ControlledFragmentHandler.Action.CONTINUE;
                 }
                 long copyStart = System.nanoTime();
-                byte[] payload = new byte[length];
-                buffer.getBytes(offset, payload);
+                byte[] payload = accountPayloadBuffer(length);
+                buffer.getBytes(offset, payload, 0, length);
                 long dispatchStart = System.nanoTime();
                 accountStats.recordMessageCopy(dispatchStart - copyStart);
-                handleAccountPayload(payload, true);
+                handleAccountPayload(payload, length, true);
                 accountStats.recordMessageDispatch(System.nanoTime() - dispatchStart);
                 pollFreezeMessages++;
                 return pollFreezeMessages >= POLL_MAX_BATCHES
@@ -2013,27 +2023,44 @@ public final class WalService implements AutoCloseable {
             }
         }
 
+        /** 取长度足够的入站 payload 复用缓冲；异常超长帧按需扩容。 */
+        private byte[] accountPayloadBuffer(int length) {
+            byte[] buffer = accountPayloadBuffer;
+            if (length > buffer.length) {
+                buffer = new byte[Math.max(length, AccountCommandBatchCodec.MAX_ENVELOPE_LENGTH)];
+                accountPayloadBuffer = buffer;
+            }
+            return buffer;
+        }
+
         /**
          * 处理一条完整的 Account 入口消息（批次信封、settle/freeze 批次记录或旧单条命令）。
+         * 只读取 {@code payload[0, length)}，复用入站缓冲与批次视图，不按命令或批次分配对象。
          *
          * @param freezeWal 是否来自 account-freeze-wal；仅用于识别该流上的 freeze 批次记录并区分路由
          */
-        private void handleAccountPayload(byte[] payload, boolean freezeWal) {
-            if (!freezeWal && SettleBatchRecordCodec.isRecord(payload)) {
-                handleSettleBatchRecord(payload);
+        private void handleAccountPayload(byte[] payload, int length, boolean freezeWal) {
+            if (!freezeWal && SettleBatchRecordCodec.isRecord(payload, length)) {
+                handleSettleBatchRecord(payload, length);
                 return;
             }
-            if (freezeWal && FreezeBatchRecordCodec.isRecord(payload)) {
-                handleFreezeBatchRecord(payload);
+            if (freezeWal && FreezeBatchRecordCodec.isRecord(payload, length)) {
+                handleFreezeBatchRecord(payload, length);
                 return;
             }
-            if (AccountCommandBatchCodec.isBatch(payload)) {
+            if (AccountCommandBatchCodec.isBatch(payload, length)) {
                 long decodeStart = System.nanoTime();
-                AccountCommandBatchCodec.DecodedBatch decoded =
-                        AccountCommandBatchCodec.decodeBatch(payload);
+                AccountCommandBatchCodec.DecodedView view =
+                        accountBatchView.decode(payload, length);
                 accountStats.recordBatchDecode(System.nanoTime() - decodeStart);
-                for (byte[] command : decoded.commands()) {
-                    handleCommand(command, freezeWal, decoded.source());
+                int count = view.count();
+                int sourceOrderSlot = view.sourceOrderSlot();
+                OrderSlotBatchCodec.Lane sourceLane = view.sourceLane();
+                long sourceSequence = view.sourceSequence();
+                for (int i = 0; i < count; i++) {
+                    handleCommand(
+                            payload, view.offset(i), view.length(i), freezeWal,
+                            sourceOrderSlot, sourceLane, sourceSequence);
                     if (freezeWal) {
                         pollFreezeCommandRecords++;
                     } else {
@@ -2043,7 +2070,7 @@ public final class WalService implements AutoCloseable {
                 return;
             }
             // 兼容旧版本生产者/Admin 直接发送的单条 Account 命令。
-            handleCommand(payload, freezeWal, null);
+            handleCommand(payload, 0, length, freezeWal, 0, null, 0L);
             if (freezeWal) {
                 pollFreezeCommandRecords++;
             } else {
@@ -2056,9 +2083,9 @@ public final class WalService implements AutoCloseable {
          * Account Slot、不写 Account WAL；仅按记录中的消费消息数原子回补 settle 水位
          * （本批没有结算命令时同样回补）。
          */
-        private void handleSettleBatchRecord(byte[] payload) {
+        private void handleSettleBatchRecord(byte[] payload, int length) {
             long startedNanos = accountStats != null ? System.nanoTime() : 0L;
-            SettleBatchRecordCodec.Record record = SettleBatchRecordCodec.decode(payload);
+            SettleBatchRecordCodec.Record record = SettleBatchRecordCodec.decode(payload, length);
             // consumedCount=0 是重启回放产出的水位中性标记：不增加 settle 水位。
             if (record.consumedCount() > 0) {
                 settleWatermark.addAndGet(record.consumedCount());
@@ -2074,9 +2101,9 @@ public final class WalService implements AutoCloseable {
          * Account Slot、不写 Account WAL；仅按记录中的消费消息数原子回补 freeze 水位
          * （本批没有冻结命令时同样回补）。
          */
-        private void handleFreezeBatchRecord(byte[] payload) {
+        private void handleFreezeBatchRecord(byte[] payload, int length) {
             long startedNanos = accountStats != null ? System.nanoTime() : 0L;
-            FreezeBatchRecordCodec.Record record = FreezeBatchRecordCodec.decode(payload);
+            FreezeBatchRecordCodec.Record record = FreezeBatchRecordCodec.decode(payload, length);
             // consumedCount=0 是重启回放产出的水位中性标记：不增加 freeze 水位。
             if (record.consumedCount() > 0) {
                 freezeWatermark.addAndGet(record.consumedCount());
@@ -2092,17 +2119,18 @@ public final class WalService implements AutoCloseable {
          * 本轮消费数，供 poll 结束后返还 freeze-ack 水位超占位。
          */
         private void handleCommand(
-                byte[] payload, boolean freezeWal, AccountCommandBatchCodec.Source source) {
+                byte[] sourceBytes, int sourceOffset, int sourceLength, boolean freezeWal,
+                int sourceOrderSlot, OrderSlotBatchCodec.Lane sourceLane, long sourceSequence) {
             boolean sampled = accountStats != null && accountStats.sampleIngress();
             long startedNanos = accountStats != null ? System.nanoTime() : 0L;
             int slot;
             long headerEndNanos = 0L;
             try (TraceScope route = Trace.open(routeStage)) {
-                // WAL 只需要类型与 userId 做路由/水位维护：直接读轻量路由头，不做全量
-                // AccountCommandCodec.decode（避免逐条构造 DataInputStream/Command 对象）；
-                // 完整解码与校验由 Account Slot 消费时执行。
-                byte type = AccountCommandCodec.type(payload);
-                long userId = AccountCommandCodec.userId(payload);
+                // WAL 只需要类型与 userId 做路由/水位维护：直接读轻量路由头切片，不做全量
+                // AccountCommandCodec.decode（避免逐条构造 Command 对象）；完整解码与校验
+                // 由 Account Slot 消费时执行。
+                byte type = AccountCommandCodec.type(sourceBytes, sourceOffset, sourceLength);
+                long userId = AccountCommandCodec.userId(sourceBytes, sourceOffset, sourceLength);
                 if (sampled) {
                     headerEndNanos = System.nanoTime();
                 }
@@ -2111,9 +2139,11 @@ public final class WalService implements AutoCloseable {
                     accountStats.recordCommand(type);
                 }
             }
-            PendingBatch batch = pendingBatches[slot];
+            AccountPendingBatch batch = pendingBatches[slot];
             long queuedAtNanos = System.nanoTime();
-            batch.add(payload, queuedAtNanos, source);
+            batch.add(
+                    sourceBytes, sourceOffset, sourceLength, queuedAtNanos,
+                    sourceOrderSlot, sourceLane, sourceSequence);
             long routeEndNanos = System.nanoTime();
             if (accountStats != null) {
                 accountStats.recordIngress(routeEndNanos - startedNanos);
@@ -2160,9 +2190,19 @@ public final class WalService implements AutoCloseable {
             List<AccountDispatch> dispatches = List.copyOf(pendingAccountDispatches);
             pendingAccountDispatches.clear();
             pendingAccountProgress.clear();
-            for (AccountDispatch dispatch : dispatches) {
-                distribute(dispatch.slot(), dispatch.batchSequence(),
-                        dispatch.payloads(), dispatch.sources());
+            for (int i = 0; i < dispatches.size(); i++) {
+                AccountDispatch dispatch = dispatches.get(i);
+                try {
+                    distribute(dispatch.slot(), dispatch.batchSequence(),
+                            dispatch.batch(), dispatch.sources());
+                } catch (RuntimeException | Error e) {
+                    // 当前分发已在 distribute 的 finally 释放分发引用；未执行到的分发也要
+                    // 释放分发引用，writer 释放自己的引用后缓冲即可回池。
+                    for (int j = i + 1; j < dispatches.size(); j++) {
+                        dispatches.get(j).batch().release();
+                    }
+                    throw e;
+                }
             }
         }
 
@@ -2295,27 +2335,29 @@ public final class WalService implements AutoCloseable {
         private void flush(int slot) {
             TraceScope scope = openFlushScope();
             try (scope) {
-                List<SlotWalEnvelope.SourceProgress> sources =
-                        pendingBatches[slot].sources();
-                List<byte[]> payloads = pendingBatches[slot].take();
-                if (payloads == null || payloads.isEmpty()) {
+                AccountPendingBatch pending = pendingBatches[slot];
+                if (pending.isEmpty()) {
                     return;
                 }
+                List<SlotWalEnvelope.SourceProgress> sources = pending.sources();
+                WalBatchPayload payload = pending.handOff();
                 long flushStartNanos = accountStats != null ? System.nanoTime() : 0L;
+                boolean published = false;
+                boolean dispatchQueued = false;
                 try {
-                    int recordCount = payloads.size();
+                    int recordCount = payload.count();
                     long assignStartNanos = accountStats != null ? System.nanoTime() : 0L;
                     long batchSequence = sequences[slot].incrementAndGet();
                     if (accountStats != null) {
                         accountStats.recordFlushAssign(System.nanoTime() - assignStartNanos);
                     }
-                    WalBatchRecord batch = WalBatchRecord.of(
+                    WalBatchRecord batch = WalBatchRecord.ofPayload(
                             batchSequence,
                             slot,
                             WalBatchRecord.TypeSource.ACCOUNT,
-                            payloads);
+                            payload);
                     long ringStartNanos = accountStats != null ? System.nanoTime() : 0L;
-                    boolean published = publishToRing(slot, batch, null, null);
+                    published = publishToRing(slot, batch, null, null);
                     if (accountStats != null) {
                         accountStats.recordRingPublishTotal(
                                 System.nanoTime() - ringStartNanos);
@@ -2329,11 +2371,22 @@ public final class WalService implements AutoCloseable {
                     // commitAndDispatchAccountOutputs 用一条全局 commit 一次提交多个 Slot。
                     pendingAccountProgress.merge(slot, batchSequence, Math::max);
                     pendingAccountDispatches.add(new AccountDispatch(
-                            slot, batchSequence, payloads, sources));
+                            slot, batchSequence, batch, sources));
+                    dispatchQueued = true;
                     consumed.addAndGet(recordCount);
                     if (accountStats != null) {
                         accountStats.recordFlushBatch(recordCount);
                     }
+                } catch (RuntimeException | Error e) {
+                    if (!published) {
+                        // 尚未进入 Ring：writer 与分发两个引用都未消费，直接归还池。
+                        payload.release();
+                        payload.release();
+                    } else if (!dispatchQueued) {
+                        // 已进入 Ring（writer 会释放自己的引用），仅释放未入队的分发引用。
+                        payload.release();
+                    }
+                    throw e;
                 } finally {
                     if (accountStats != null) {
                         accountStats.recordFlushTotal(System.nanoTime() - flushStartNanos);
@@ -2407,36 +2460,48 @@ public final class WalService implements AutoCloseable {
         }
 
         private void distribute(
-                int slot, long batchSequence, List<byte[]> payloads,
+                int slot, long batchSequence, WalBatchRecord batch,
                 List<SlotWalEnvelope.SourceProgress> sources) {
-            byte[] envelope;
-            int envelopeLength;
-            long encodeStartNanos = accountStats != null ? System.nanoTime() : 0L;
-            try (TraceScope ignoredEnvelope = Trace.open(envelopeStages[slot])) {
-                int required = SlotWalEnvelope.encodedBatchLength(
-                        slot, batchSequence, payloads, sources);
-                envelope = envelopeBuffer(required);
-                envelopeLength = SlotWalEnvelope.encodeBatchInto(
-                        slot, batchSequence, payloads, sources, envelope);
-            }
-            if (accountStats != null) {
-                accountStats.recordEnvelopeEncode(System.nanoTime() - encodeStartNanos);
-            }
-            boolean offered;
-            try (TraceScope ignoredOffer = Trace.open(dispatchOfferStages[slot])) {
-                offered = offer(
-                        accountPublications[slot], envelope, envelopeLength, slot, null, null);
-            }
-            if (!offered) {
-                if (running || forceOperations) {
-                    throw new IllegalStateException("WAL " + kind.directoryName()
-                            + " slot " + slot + " failed to distribute batch, records="
-                            + payloads.size());
+            try {
+                WalBatchPayload payload = batch.payload();
+                if (payload == null) {
+                    throw new IllegalArgumentException(
+                            "account dispatch batch must carry sliced payload");
                 }
-                return;
+                byte[] envelope;
+                int envelopeLength;
+                long encodeStartNanos = accountStats != null ? System.nanoTime() : 0L;
+                try (TraceScope ignoredEnvelope = Trace.open(envelopeStages[slot])) {
+                    int required = SlotWalEnvelope.encodedBatchLength(
+                            slot, batchSequence, payload.data(), payload.offsets(),
+                            payload.count(), sources);
+                    envelope = envelopeBuffer(required);
+                    envelopeLength = SlotWalEnvelope.encodeBatchInto(
+                            slot, batchSequence, payload.data(), payload.offsets(),
+                            payload.count(), sources, envelope);
+                }
+                if (accountStats != null) {
+                    accountStats.recordEnvelopeEncode(System.nanoTime() - encodeStartNanos);
+                }
+                boolean offered;
+                try (TraceScope ignoredOffer = Trace.open(dispatchOfferStages[slot])) {
+                    offered = offer(
+                            accountPublications[slot], envelope, envelopeLength, slot, null, null);
+                }
+                if (!offered) {
+                    if (running || forceOperations) {
+                        throw new IllegalStateException("WAL " + kind.directoryName()
+                                + " slot " + slot + " failed to distribute batch, records="
+                                + payload.count());
+                    }
+                    return;
+                }
+                consumedTracker.recordAccountDistributed(slot, batchSequence);
+                distributed.addAndGet(payload.count());
+            } finally {
+                // 分发侧读取引用：无论 offer 成功与否都在读取完成后释放。
+                batch.release();
             }
-            consumedTracker.recordAccountDistributed(slot, batchSequence);
-            distributed.addAndGet(payloads.size());
         }
 
         private boolean offer(
@@ -2510,12 +2575,98 @@ public final class WalService implements AutoCloseable {
             }
         }
 
-        /** 等待全局 commit 成功的 Account 输出分发项。 */
+        /** 等待全局 commit 成功的 Account 输出分发项（持有切片批次读取引用）。 */
         private record AccountDispatch(
                 int slot,
                 long batchSequence,
-                List<byte[]> payloads,
+                WalBatchRecord batch,
                 List<SlotWalEnvelope.SourceProgress> sources) {
+        }
+
+        /**
+         * Account consumer 的待提交批次：命令字节追加到批级连续缓冲（{@link WalBatchPayload}），
+         * 不逐条分配 {@code byte[]}/列表；提交时整块交给 WAL 批次与下游分发共享，引用归零后
+         * 缓冲回池复用。
+         */
+        private final class AccountPendingBatch {
+            private WalBatchPayload payload;
+            private long firstQueuedNanos;
+            private long[] sourceInsert;
+            private long[] sourceUpdate;
+
+            private void add(
+                    byte[] sourceBytes, int sourceOffset, int sourceLength, long nowNanos,
+                    int sourceOrderSlot, OrderSlotBatchCodec.Lane sourceLane,
+                    long sourceSequence) {
+                WalBatchPayload target = payload;
+                if (target == null) {
+                    target = accountPayloadPool.acquireEmpty();
+                    payload = target;
+                    firstQueuedNanos = nowNanos;
+                } else if (target.count() == 0) {
+                    firstQueuedNanos = nowNanos;
+                }
+                target.append(sourceBytes, sourceOffset, sourceLength);
+                if (sourceLane != null) {
+                    int orderSlotCount = topology.orderSlotCount();
+                    if (sourceInsert == null) {
+                        sourceInsert = new long[orderSlotCount];
+                        sourceUpdate = new long[orderSlotCount];
+                    }
+                    if (sourceOrderSlot >= 0 && sourceOrderSlot < orderSlotCount) {
+                        long[] laneTarget = sourceLane == OrderSlotBatchCodec.Lane.INSERT
+                                ? sourceInsert : sourceUpdate;
+                        laneTarget[sourceOrderSlot] =
+                                Math.max(laneTarget[sourceOrderSlot], sourceSequence);
+                    }
+                }
+            }
+
+            private int size() {
+                return payload == null ? 0 : payload.count();
+            }
+
+            private boolean isEmpty() {
+                return payload == null || payload.count() == 0;
+            }
+
+            private long firstQueuedNanos() {
+                return firstQueuedNanos;
+            }
+
+            /** 取下当前已累积批次并准备下一次累积；空批次返回 null。 */
+            private WalBatchPayload handOff() {
+                WalBatchPayload taken = payload;
+                if (taken == null || taken.count() == 0) {
+                    return null;
+                }
+                taken.prepareHandoff();
+                payload = accountPayloadPool.acquireEmpty();
+                firstQueuedNanos = 0L;
+                sourceInsert = null;
+                sourceUpdate = null;
+                return taken;
+            }
+
+            private List<SlotWalEnvelope.SourceProgress> sources() {
+                if (sourceInsert == null) {
+                    return List.of();
+                }
+                List<SlotWalEnvelope.SourceProgress> result = new ArrayList<>();
+                for (int orderSlot = 0; orderSlot < sourceInsert.length; orderSlot++) {
+                    if (sourceInsert[orderSlot] > 0L) {
+                        result.add(new SlotWalEnvelope.SourceProgress(
+                                orderSlot, OrderSlotBatchCodec.Lane.INSERT,
+                                sourceInsert[orderSlot]));
+                    }
+                    if (sourceUpdate[orderSlot] > 0L) {
+                        result.add(new SlotWalEnvelope.SourceProgress(
+                                orderSlot, OrderSlotBatchCodec.Lane.UPDATE,
+                                sourceUpdate[orderSlot]));
+                    }
+                }
+                return result;
+            }
         }
 
         /** 单个 Slot 尚未提交的批次记录。 */

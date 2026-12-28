@@ -151,4 +151,43 @@ class MessageWalBatchCodecTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("truncated");
     }
+
+    @Test
+    void sliceBackedBatchEncodesIdenticallyToListBackedBatchAndReleasesPool() {
+        byte[] first = "first".getBytes(StandardCharsets.UTF_8);
+        byte[] second = "second-record".getBytes(StandardCharsets.UTF_8);
+        byte[] third = new byte[0];
+        WalBatchRecord listBatch = WalBatchRecord.of(
+                41L, 2, WalBatchRecord.TypeSource.ACCOUNT, List.of(first, second, third));
+        WalBatchPayloadPool pool = new WalBatchPayloadPool();
+        WalBatchPayload payload = pool.acquireEmpty();
+        payload.append(first, 0, first.length);
+        payload.append(second, 0, second.length);
+        payload.append(third, 0, 0);
+        payload.prepareHandoff();
+        WalBatchRecord sliceBatch = WalBatchRecord.ofPayload(
+                41L, 2, WalBatchRecord.TypeSource.ACCOUNT, payload);
+
+        assertThat(sliceBatch.recordCount()).isEqualTo(3);
+        assertThat(MessageWalBatchCodec.encodedLength(sliceBatch))
+                .isEqualTo(MessageWalBatchCodec.encodedLength(listBatch));
+        assertThat(MessageWalBatchCodec.encode(sliceBatch))
+                .isEqualTo(MessageWalBatchCodec.encode(listBatch));
+        assertThat(sliceBatch.records()).containsExactly(first, second, third);
+        assertThat(sliceBatch.sameContent(listBatch)).isTrue();
+        assertThat(listBatch.sameContent(sliceBatch)).isTrue();
+        assertThat(sliceBatch.flattenedRecords()).extracting(WalRecord::payload)
+                .containsExactly(first, second, third);
+
+        // 模拟 writer 与分发两个引用分别释放：归零后对象回池并可重置复用。
+        sliceBatch.release();
+        assertThat(pool.pooledCount()).isZero();
+        sliceBatch.release();
+        assertThat(pool.pooledCount()).isEqualTo(1);
+        WalBatchPayload reused = pool.acquireEmpty();
+        assertThat(reused.count()).isZero();
+        assertThat(pool.pooledCount()).isZero();
+        assertThatThrownBy(sliceBatch::release)
+                .isInstanceOf(IllegalStateException.class);
+    }
 }

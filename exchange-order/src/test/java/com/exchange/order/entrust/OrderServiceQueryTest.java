@@ -38,10 +38,8 @@ class OrderServiceQueryTest {
         }
     }
 
-    private final Map<Long, Object> results = new HashMap<>();
     private final OrderService service = new OrderServiceImpl(
             new NoopAsyncAccount(),
-            (correlationId, result) -> results.put(correlationId, result),
             Map.of(
                     SYMBOL_A, new OrderService.EngineSpec(1_024, 1_024, 0, 1),
                     SYMBOL_B, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),

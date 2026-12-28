@@ -74,7 +74,7 @@ class OrderServiceHistoryTest {
     }
 
     private final OrderService service = new OrderServiceImpl(
-            new NoopAccountPort(), (correlationId, result) -> { },
+            new NoopAccountPort(),
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)), sink,
             OrderHistorySink.NOOP,
             (tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,

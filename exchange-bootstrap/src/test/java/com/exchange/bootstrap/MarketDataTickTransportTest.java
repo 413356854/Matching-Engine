@@ -12,6 +12,7 @@ import com.exchange.common.market.Side;
 import com.exchange.common.rpc.MarketDataTickCodec;
 import com.exchange.common.rpc.OrderIngressCodec;
 import com.exchange.common.rpc.OrderSlotBatchCodec;
+import com.exchange.common.rpc.SettleBatchRecordCodec;
 import com.exchange.common.rpc.TradeHistoryBatchCodec;
 import com.exchange.marketdata.stream.MarketDataTickConsumer;
 import com.exchange.order.entrust.AsyncAccountPort;
@@ -64,12 +65,11 @@ class MarketDataTickTransportTest {
         List<TradeHistoryRecord> tradeRecords = new CopyOnWriteArrayList<>();
         List<MarketDataTickCodec.Decoded> ticks = new CopyOnWriteArrayList<>();
         AtomicLong freezeBatches = new AtomicLong();
-        AtomicLong resultBatches = new AtomicLong();
+        AtomicLong settleRecords = new AtomicLong();
         AeronOrderServer server = null;
         MarketDataTickConsumer consumer = null;
         Subscription freezeSubscription = null;
         Subscription settleSubscription = null;
-        Subscription resultSubscription = null;
         Subscription orderHistorySubscription = null;
         Subscription tradeHistorySubscription = null;
         Publication insertInbound = null;
@@ -79,8 +79,6 @@ class MarketDataTickTransportTest {
                     CHANNEL, settings.accountFreezeWalStream());
             settleSubscription = aeron.addSubscription(
                     CHANNEL, settings.accountSettleWalStream());
-            resultSubscription = aeron.addSubscription(
-                    CHANNEL, settings.orderReplyStream(SLOT));
             orderHistorySubscription = aeron.addSubscription(
                     CHANNEL, settings.orderHistoryStream(SLOT));
             tradeHistorySubscription = aeron.addSubscription(
@@ -88,8 +86,12 @@ class MarketDataTickTransportTest {
             FragmentHandler ignore = (buffer, offset, length, header) -> { };
             FragmentAssembler freezeAssembler = new FragmentAssembler(
                     (buffer, offset, length, header) -> freezeBatches.incrementAndGet());
-            FragmentAssembler resultAssembler = new FragmentAssembler(
-                    (buffer, offset, length, header) -> resultBatches.incrementAndGet());
+            FragmentAssembler settleAssembler = new FragmentAssembler(
+                    (buffer, offset, length, header) -> {
+                        if (SettleBatchRecordCodec.isRecord(copyBytes(buffer, offset, length))) {
+                            settleRecords.incrementAndGet();
+                        }
+                    });
             FragmentAssembler tradeHistoryAssembler = new FragmentAssembler(
                     (buffer, offset, length, header) -> {
                         TradeHistoryBatchCodec.Batch batch = TradeHistoryBatchCodec.decode(
@@ -99,13 +101,11 @@ class MarketDataTickTransportTest {
                     });
             Subscription freezeSub = freezeSubscription;
             Subscription settleSub = settleSubscription;
-            Subscription resultSub = resultSubscription;
             Subscription orderHistorySub = orderHistorySubscription;
             Subscription tradeHistorySub = tradeHistorySubscription;
             Runnable pollAll = () -> {
                 freezeSub.poll(freezeAssembler, 256);
-                settleSub.poll(ignore, 256);
-                resultSub.poll(resultAssembler, 64);
+                settleSub.poll(settleAssembler, 256);
                 orderHistorySub.poll(ignore, 64);
                 tradeHistorySub.poll(tradeHistoryAssembler, 64);
             };
@@ -143,7 +143,7 @@ class MarketDataTickTransportTest {
                     freezeAck(103L, 50_003L)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultBatches.get() >= 1L;
+                return settleRecords.get() >= 1L;
             }, 5_000L, "resting sells acknowledged");
             assertThat(tradeRecords).isEmpty();
             assertThat(ticks).isEmpty();
@@ -185,11 +185,11 @@ class MarketDataTickTransportTest {
             sendInsert.accept(List.of(newOrder(301L, 50_004L, Side.SELL, 105L, 1L)));
             awaitCounterAbove(
                     freezeBatches, freezeBeforeSecondSell, pollAll, "second resting sell frozen");
-            long resultsBeforeSellAck = resultBatches.get();
+            long settleBeforeSellAck = settleRecords.get();
             sendUpdate.accept(List.of(freezeAck(301L, 50_004L)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultBatches.get() > resultsBeforeSellAck;
+                return settleRecords.get() > settleBeforeSellAck;
             }, 5_000L, "second resting sell acknowledged");
 
             long freezeBeforeSecondBuy = freezeBatches.get();
@@ -226,7 +226,6 @@ class MarketDataTickTransportTest {
                 server.close();
             }
             closeQuietly(consumer);
-            closeQuietly(resultSubscription);
             closeQuietly(orderHistorySubscription);
             closeQuietly(tradeHistorySubscription);
             closeQuietly(settleSubscription);

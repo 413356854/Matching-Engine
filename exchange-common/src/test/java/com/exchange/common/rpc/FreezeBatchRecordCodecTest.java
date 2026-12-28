@@ -75,4 +75,21 @@ class FreezeBatchRecordCodecTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("trailing");
     }
+
+    @Test
+    void lengthAwareDecodeIgnoresReusedBufferTail() {
+        byte[] valid = FreezeBatchRecordCodec.encode(1, 2_005L, 4);
+        byte[] buffer = new byte[64];
+        System.arraycopy(valid, 0, buffer, 0, valid.length);
+        java.util.Arrays.fill(buffer, valid.length, buffer.length, (byte) 0x5A);
+        assertThat(FreezeBatchRecordCodec.isRecord(buffer, valid.length)).isTrue();
+        assertThat(FreezeBatchRecordCodec.isRecord(buffer, 3)).isFalse();
+        FreezeBatchRecordCodec.Record record =
+                FreezeBatchRecordCodec.decode(buffer, valid.length);
+        assertThat(record.slot()).isEqualTo(1);
+        assertThat(record.sequence()).isEqualTo(2_005L);
+        assertThat(record.consumedCount()).isEqualTo(4);
+        assertThatThrownBy(() -> FreezeBatchRecordCodec.decode(buffer, valid.length - 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

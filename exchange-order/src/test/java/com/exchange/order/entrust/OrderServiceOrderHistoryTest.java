@@ -3,7 +3,7 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
-import com.exchange.common.api.OrderResult;
+import com.exchange.common.notify.OrderNotificationRecord;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.history.OrderHistoryRecord;
 import com.exchange.common.history.TradeHistoryRecord;
@@ -45,13 +45,14 @@ class OrderServiceOrderHistoryTest {
                     history.add(new OrderHistoryRecord(
                             orderId, userId, symbolId, side, status, price, quantity,
                             filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros));
-    private final Map<Long, OrderResult> results = new HashMap<>();
+    private final RecordingNotificationSink notifications = new RecordingNotificationSink();
     private final OrderService service = new OrderServiceImpl(
             new NoopAsyncAccount(),
-            results::put,
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),
             HistorySink.NOOP,
-            historySink);
+            historySink,
+            TradeHistorySink.NOOP,
+            notifications);
     private long nextCorrelation = 1_000L;
 
     private static OrderRequest request(
@@ -65,14 +66,14 @@ class OrderServiceOrderHistoryTest {
         return history.stream().filter(r -> r.orderId() == orderId).findFirst().orElseThrow();
     }
 
-    /** 提交并立即回成功冻结回执，返回下单受理结果。 */
-    private OrderResult submitAndAck(OrderRequest request) {
+    /** 提交并立即回成功冻结回执，返回该委托的通知快照。 */
+    private OrderNotificationRecord submitAndAck(OrderRequest request) {
         long correlationId = ++nextCorrelation;
         service.submitAsync(request, correlationId);
         service.onFreezeAck(
                 request.orderId(), request.orderId(), request.userId(),
                 request.symbolId(), AsyncAccountPort.OK);
-        return results.get(correlationId);
+        return notifications.byOrder.get(request.orderId());
     }
 
     @Test
@@ -111,7 +112,7 @@ class OrderServiceOrderHistoryTest {
         submitAndAck(request(11L, 20L, Side.BUY, 100L, 4L));
         long correlationId = ++nextCorrelation;
         service.cancelAsync(10L, 10L, SYMBOL, correlationId);
-        OrderResult canceled = results.get(correlationId);
+        OrderNotificationRecord canceled = notifications.byOrder.get(10L);
 
         assertThat(canceled.status()).isEqualTo(OrderStatus.CANCELED.code());
         OrderHistoryRecord archived = only(10L);
@@ -131,9 +132,9 @@ class OrderServiceOrderHistoryTest {
         service.onFreezeAck(
                 rejected.orderId(), rejected.orderId(), rejected.userId(),
                 rejected.symbolId(), AsyncAccountPort.INSUFFICIENT_FUNDS);
-        OrderResult result = results.get(correlationId);
+        OrderNotificationRecord result = notifications.byOrder.get(20L);
 
-        assertThat(result.accepted()).isFalse();
+        assertThat(result.status()).isEqualTo(OrderStatus.REJECTED.code());
         assertThat(history).singleElement().satisfies(record -> {
             assertThat(record.orderId()).isEqualTo(20L);
             assertThat(record.status()).isEqualTo(OrderStatus.REJECTED.code());
@@ -152,8 +153,6 @@ class OrderServiceOrderHistoryTest {
         List<TradeHistoryRecord> loadTestTrades = new ArrayList<>();
         OrderService asyncService = new OrderServiceImpl(
                 new NoopAsyncAccount(),
-                (correlationId, result) -> {
-                },
                 Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),
                 HistorySink.NOOP,
                 (orderId, userId, symbolId, side, status, price, quantity,

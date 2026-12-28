@@ -17,7 +17,6 @@ import com.exchange.common.time.HighResClock;
 import com.exchange.order.entrust.AsyncAccountPort;
 import com.exchange.order.entrust.OrderHistorySink;
 import com.exchange.order.entrust.OrderNotificationSink;
-import com.exchange.order.entrust.OrderResultSink;
 import com.exchange.order.entrust.OrderService;
 import com.exchange.order.entrust.TradeHistorySink;
 import com.exchange.common.entity.OrderRecord;
@@ -45,9 +44,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p>下单链路完全异步：收到委托先以 {@code FREEZE_PENDING} 状态直接放入 {@link #orders}，
  * 把冻结请求投递到账户所属 Account Slot 队列后立即返回；Account 的 {@code FREEZE_ACK} 回到
- * 本 Order Slot 队列后（{@link #onFreezeAck}）才进入撮合、生成结算账单并回结果。冻结成功把
- * 订单状态改为 {@code NEW}；冻结失败的订单标记为 {@code REJECTED}、回拒绝结果并从
- * {@link #orders} 删除。</p>
+ * 本 Order Slot 队列后（{@link #onFreezeAck}）才进入撮合、生成结算账单并通过委托通知出口
+ * 推送状态变更。冻结成功把订单状态改为 {@code NEW}；冻结失败的订单标记为 {@code REJECTED}
+ * 并从 {@link #orders} 删除。</p>
  *
  * <p>线程约束：每条 Order Slot 使用固定的 insert/update 两条执行线程。
  * {@link #submitAsync} 只由 insert 线程调用：不做订单重复检查，每一笔 newOrder 都作为
@@ -62,7 +61,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     private static final Logger LOG = System.getLogger(OrderServiceImpl.class.getName());
 
     private final AsyncAccountPort asyncAccount;
-    private final OrderResultSink resultSink;
     private final HistorySink history;
     private final OrderHistorySink orderHistory;
     private final TradeHistorySink tradeHistory;
@@ -85,44 +83,39 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      *
      * @param asyncAccount 只投递命令的账户出口（冻结结果经 {@link #onFreezeAck} 返回；
      *                     结算/解冻不回执）
-     * @param resultSink   结果出口：按 correlationId 把结果写回 Gateway
      */
     public OrderServiceImpl(
             AsyncAccountPort asyncAccount,
-            OrderResultSink resultSink,
             Map<Integer, EngineSpec> engineSpecs,
             HistorySink history) {
-        this(asyncAccount, resultSink, engineSpecs, history,
+        this(asyncAccount, engineSpecs, history,
                 OrderHistorySink.NOOP, TradeHistorySink.NOOP);
     }
 
     /** 异步模式，并指定委托终态历史出口。 */
     public OrderServiceImpl(
             AsyncAccountPort asyncAccount,
-            OrderResultSink resultSink,
             Map<Integer, EngineSpec> engineSpecs,
             HistorySink history,
             OrderHistorySink orderHistory) {
-        this(asyncAccount, resultSink, engineSpecs, history,
+        this(asyncAccount, engineSpecs, history,
                 orderHistory, TradeHistorySink.NOOP);
     }
 
     /** 异步模式，并指定委托终态历史与成交历史出口。 */
     public OrderServiceImpl(
             AsyncAccountPort asyncAccount,
-            OrderResultSink resultSink,
             Map<Integer, EngineSpec> engineSpecs,
             HistorySink history,
             OrderHistorySink orderHistory,
             TradeHistorySink tradeHistory) {
-        this(asyncAccount, resultSink, engineSpecs, history,
+        this(asyncAccount, engineSpecs, history,
                 orderHistory, tradeHistory, OrderNotificationSink.NOOP);
     }
 
     /** 异步模式，并指定委托终态历史、成交历史与委托通知出口。 */
     public OrderServiceImpl(
             AsyncAccountPort asyncAccount,
-            OrderResultSink resultSink,
             Map<Integer, EngineSpec> engineSpecs,
             HistorySink history,
             OrderHistorySink orderHistory,
@@ -131,13 +124,9 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         if (asyncAccount == null) {
             throw new IllegalArgumentException("asyncAccount must not be null");
         }
-        if (resultSink == null) {
-            throw new IllegalArgumentException("resultSink is required");
-        }
         // 允许某个 Order Slot 没有交易对（空引擎表）：路由到该 Slot 的委托会被拒绝
         Map<Integer, EngineSpec> specs = engineSpecs == null ? Map.of() : engineSpecs;
         this.asyncAccount = asyncAccount;
-        this.resultSink = resultSink;
         this.history = history == null ? HistorySink.NOOP : history;
         this.orderHistory = orderHistory == null ? OrderHistorySink.NOOP : orderHistory;
         this.tradeHistory = tradeHistory == null ? TradeHistorySink.NOOP : tradeHistory;
@@ -162,7 +151,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     /**
      * 接收新委托：校验后以 {@code FREEZE_PENDING} 状态写入 {@link #orders}，把冻结请求投递到
      * 该账户所属 Account Slot 队列并立即返回。结果稍后通过 {@code FREEZE_ACK} 回到
-     * {@link #onFreezeAck}，再按 correlationId 回给 Gateway。
+     * {@link #onFreezeAck}，再由委托通知出口推送状态变更。
      *
      * <p>不另设 pending 订单表：{@code orders} 同时保存冻结中与已生效订单，靠订单状态区分。
      * insert 线程不检查订单是否重复，每一笔 newOrder 都按新订单处理（orderId 由 Gateway 系统
@@ -176,13 +165,13 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         EngineSpec spec = engineSpecs.get(request.symbolId());
         if (spec == null || !engines.containsKey(request.symbolId())) {
             byte reason = RejectReason.INVALID_ORDER.code();
-            publishResult(correlationId, reject(request, reason));
+            reject(request, reason);
             notifyRejectedRequest(request, reason, now);
             return;
         }
         byte reason = validate(request, spec);
         if (reason != RejectReason.NONE.code()) {
-            publishResult(correlationId, reject(request, reason));
+            reject(request, reason);
             notifyRejectedRequest(request, reason, now);
             return;
         }
@@ -207,13 +196,13 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     }
 
     /**
-     * 冻结回执：成功后先向 Gateway 返回“下单成功”结果，再进入撮合；失败直接拒绝。
+     * 冻结回执：成功进入撮合并通过委托通知出口推送 NEW 通知；失败直接拒绝并推送 REJECTED 通知。
      *
-     * <p>Gateway 只需要 orderId 级别的受理结果，不需要撮合后的成交明细；因此成功结果在
-     * 冻结回执到达时即发布，后续撮合/结算结果只留在 Order 内部，不再发回 Gateway。</p>
+     * <p>Gateway 的同步响应只表示委托请求已入队受理，不代表订单已生效；订单状态/成交结果
+     * 由委托通知队列推送。</p>
      *
      * <p>冻结成功只把订单从 {@code FREEZE_PENDING} 改为 {@code NEW} 并进入撮合；冻结失败
-     * 把订单标记为 {@code REJECTED} 并回拒绝结果，再从 {@link #orders} 删除。对不存在、不是
+     * 把订单标记为 {@code REJECTED}，再从 {@link #orders} 删除。对不存在、不是
      * {@code FREEZE_PENDING} 或 freezeId 不匹配的委托（例如重复/迟到的回执）直接忽略：
      * 资金释放只由 Order 的撤单、撮合拒绝或成交结束路径显式发起，不能根据一条迟到回执盲目解冻。</p>
      */
@@ -226,27 +215,20 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             return;
         }
         freezePendingGauge.decrementAndGet();
-        long correlationId = record.correlationId;
         record.updatedAtMicros = nowMicros();
-        OrderResult reply;
         if (result != AsyncAccountPort.OK) {
             byte reason = accountRejectReason(result);
             record.status = OrderStatus.REJECTED.code();
-            reply = reject(record, reason);
+            reject(record, reason);
             removeOrder(record);
-            publishResult(correlationId, reply);
             archiveIfTerminal(record);
-            // freezeAck 失败：下单失败通知（带失败原因）。
+            // freezeAck 失败：委托失败通知（带失败原因）。
             notifyCreated(record, reason);
             return;
         }
         // 冻结成功：订单从冻结中变为可撮合、可撤单的有效订单。
         record.status = OrderStatus.NEW.code();
-        // 冻结回执成功即视为“下单成功”：返回只含委托标识/数量的受理结果。
-        // 此时尚未撮合，结果只含受理信息；撮合结果不再回传 Gateway。
-        reply = buildResult(record);
-        publishResult(correlationId, reply);
-        // 先收集“下单成功”通知；随后的撮合更新会以最终成交状态覆盖同一委托。
+        // 先收集“委托成功（NEW）”通知；随后的撮合更新会以最终成交状态覆盖同一委托。
         notifyCreated(record, RejectReason.NONE.code());
         acceptAndMatch(record);
     }
@@ -263,24 +245,22 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             return;
         }
         if (record.userId != userId) {
-            publishResult(correlationId, rejectUnknown(orderId, userId, symbolId));
+            rejectUnknown(orderId, userId, symbolId);
             return;
         }
         MatchingEngine engine = engines.get(record.symbolId);
         if (engine == null) {
-            publishResult(correlationId, rejectUnknown(orderId, userId, symbolId));
+            rejectUnknown(orderId, userId, symbolId);
             return;
         }
         if (engine.cancel(orderId) != MatchingEngine.CANCEL_ACCEPTED) {
-            publishResult(correlationId, rejectUnknown(orderId, userId, symbolId));
+            rejectUnknown(orderId, userId, symbolId);
             return;
         }
         record.updatedAtMicros = nowMicros();
         release(record);
         record.status = OrderStatus.CANCELED.code();
-        OrderResult canceled = buildResult(record);
         archiveIfTerminal(record);
-        publishResult(correlationId, canceled);
         notifyStatus(record, RejectReason.NONE.code());
     }
 
@@ -510,30 +490,32 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         asyncAccount.release(record.userId, record.orderId, record.frozenAccountId, amount);
     }
 
-    /** 拒绝路径统一埋点：记录被拒委托（含原始尝试价格/数量），再返回拒绝结果。 */
-    private OrderResult reject(OrderRequest request, byte reason) {
+    /** 拒绝路径统一埋点：记录被拒委托（含原始尝试价格/数量）。 */
+    private void reject(OrderRequest request, byte reason) {
         history.onReject(
                 request.orderId(), request.userId(), request.symbolId(), request.side(),
                 reason, request.price(), request.quantity(), nowMicros());
-        return OrderResult.rejected(
-                request.orderId(), request.userId(), request.symbolId(), reason);
     }
 
     /** 已建订单记录后的拒绝路径；订单已从 orders 删除或从未进入撮合时，结果写入历史表。 */
-    private OrderResult reject(OrderRecord record, byte reason) {
+    private void reject(OrderRecord record, byte reason) {
         history.onReject(
                 record.orderId, record.userId, record.symbolId, record.side,
                 reason, record.price, record.quantity, record.updatedAtMicros);
-        return OrderResult.rejected(
-                record.orderId, record.userId, record.symbolId, reason);
     }
 
-    private OrderResult rejectUnknown(long orderId, long userId, int symbolId) {
+    /**
+     * 撤单请求级拒绝（非本人、交易对引擎缺失或订单已不在引擎中）：写入拒绝历史，并向请求方
+     * 推送一条 REJECTED 委托通知（原因 {@link RejectReason#UNKNOWN_ORDER}）。
+     */
+    private void rejectUnknown(long orderId, long userId, int symbolId) {
+        long now = nowMicros();
         history.onReject(
                 orderId, userId, symbolId, (byte) 0,
-                RejectReason.UNKNOWN_ORDER.code(), 0L, 0L, nowMicros());
-        return OrderResult.rejected(
-                orderId, userId, symbolId, RejectReason.UNKNOWN_ORDER.code());
+                RejectReason.UNKNOWN_ORDER.code(), 0L, 0L, now);
+        notificationSink.onRequestRejected(
+                orderId, userId, symbolId, RejectReason.UNKNOWN_ORDER.code(),
+                0L, now, 0L, now);
     }
 
     private static long nowMicros() {
@@ -841,33 +823,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         return new OrderQueryResult(page, total);
     }
 
-    private void publishResult(long correlationId, OrderResult result) {
-        resultSink.onOrderResult(correlationId, withoutTrades(result));
-    }
-
-    /**
-     * Gateway 结果出口只传委托标识与状态，不传成交明细。
-     * 成交明细只用于 Order 内部结算与历史，避免大订单结果帧超过发送缓冲。
-     */
-    private static OrderResult withoutTrades(OrderResult result) {
-        if (result.trades().isEmpty()) {
-            return result;
-        }
-        return new OrderResult(
-                result.accepted(),
-                result.reason(),
-                result.orderId(),
-                result.userId(),
-                result.symbolId(),
-                result.side(),
-                result.price(),
-                result.quantity(),
-                result.filledQuantity(),
-                result.remainingQuantity(),
-                result.status(),
-                List.of());
-    }
-
     private OrderRecord newRecord(OrderRequest request) {
         OrderRecord record = new OrderRecord();
         record.orderId = request.orderId();
@@ -919,21 +874,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         }
     }
 
-    private static OrderResult buildResult(OrderRecord record) {
-        return new OrderResult(
-                true,
-                RejectReason.NONE.code(),
-                record.orderId,
-                record.userId,
-                record.symbolId,
-                record.side,
-                record.price,
-                record.quantity,
-                record.filledQuantity,
-                record.quantity - record.filledQuantity,
-                record.status,
-                List.of());
-    }
 
     private static byte validate(OrderRequest request, EngineSpec spec) {
         if (request.orderId() <= 0L

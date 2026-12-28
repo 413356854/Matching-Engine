@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -201,5 +202,56 @@ class SlotWalEnvelopeTest {
         assertThatThrownBy(() -> SlotWalEnvelope.decode(new byte[SlotWalEnvelope.HEADER_LENGTH]))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(SlotWalEnvelope.tryDecode(new byte[SlotWalEnvelope.HEADER_LENGTH])).isNull();
+    }
+
+    @Test
+    void sliceEncodeMatchesListEncodeByteForByteAndValidatesSlices() {
+        byte[] first = "first-payload".getBytes(StandardCharsets.UTF_8);
+        byte[] second = new byte[0];
+        byte[] third = "third".getBytes(StandardCharsets.UTF_8);
+        List<SlotWalEnvelope.SourceProgress> sources = List.of(
+                new SlotWalEnvelope.SourceProgress(0, OrderSlotBatchCodec.Lane.INSERT, 3L),
+                new SlotWalEnvelope.SourceProgress(1, OrderSlotBatchCodec.Lane.UPDATE, 7L));
+        List<byte[]> payloads = List.of(first, second, third);
+        byte[] expected = SlotWalEnvelope.encodeBatch(2, 42L, payloads, sources);
+
+        byte[] data = new byte[first.length + second.length + third.length + 8];
+        int pos = 0;
+        int[] offsets = new int[4];
+        offsets[0] = 0;
+        System.arraycopy(first, 0, data, pos, first.length);
+        pos += first.length;
+        offsets[1] = pos;
+        pos += second.length;
+        offsets[2] = pos;
+        System.arraycopy(third, 0, data, pos, third.length);
+        pos += third.length;
+        offsets[3] = pos;
+
+        assertThat(SlotWalEnvelope.encodedBatchLength(
+                2, 42L, data, offsets, 3, sources)).isEqualTo(expected.length);
+        byte[] target = new byte[expected.length + 5];
+        Arrays.fill(target, (byte) 0x7F);
+        int length = SlotWalEnvelope.encodeBatchInto(
+                2, 42L, data, offsets, 3, sources, target);
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(Arrays.copyOf(target, length)).isEqualTo(expected);
+        assertThat(target[length]).isEqualTo((byte) 0x7F);
+
+        assertThatThrownBy(() -> SlotWalEnvelope.encodeBatchInto(
+                2, 42L, data, offsets, 3, sources, new byte[length - 1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        int[] badOffsets = offsets.clone();
+        badOffsets[2] = data.length + 1;
+        assertThatThrownBy(() -> SlotWalEnvelope.encodedBatchLength(
+                2, 42L, data, badOffsets, 3, sources))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SlotWalEnvelope.encodedBatchLength(
+                2, 42L, data, offsets, 0, sources))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SlotWalEnvelope.encodedBatchLength(
+                2, 42L, data, new int[2], 3, sources))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

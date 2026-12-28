@@ -3,7 +3,7 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
-import com.exchange.common.api.OrderResult;
+import com.exchange.common.notify.OrderNotificationRecord;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.RejectReason;
@@ -17,8 +17,8 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * 异步下单状态机（设计文档 §4）：支付中 → 冻结回执 → 回下单成功 → 撮合 → 结算腿。
- * Gateway 结果不携带成交明细。
+ * 异步下单状态机（设计文档 §4）：支付中 → 冻结回执 → 通知委托成功（NEW）→ 撮合 → 结算腿。
+ * 网关同步响应只表示请求入队受理，订单状态由委托通知出口推送。
  */
 class AsyncOrderServiceTest {
 
@@ -62,21 +62,15 @@ class AsyncOrderServiceTest {
         }
     }
 
-    private static final class RecordingResultSink implements OrderResultSink {
-        final Map<Long, OrderResult> byCorrelation = new HashMap<>();
-
-        @Override
-        public void onOrderResult(long correlationId, OrderResult result) {
-            byCorrelation.put(correlationId, result);
-        }
-    }
-
     private final RecordingAccountPort account = new RecordingAccountPort();
-    private final RecordingResultSink sink = new RecordingResultSink();
+    private final RecordingNotificationSink sink = new RecordingNotificationSink();
     private final OrderService service = new OrderServiceImpl(
-            account, sink,
+            account,
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),
-            HistorySink.NOOP);
+            HistorySink.NOOP,
+            OrderHistorySink.NOOP,
+            TradeHistorySink.NOOP,
+            sink);
 
     private static OrderRequest request(long orderId, long userId, Side side, long price, long qty) {
         return new OrderRequest(orderId, userId, SYMBOL, side.code(), (byte) 0, price, qty,
@@ -90,13 +84,12 @@ class AsyncOrderServiceTest {
         assertThat(account.freezes.get(0).accountId()).isZero();
         assertThat(account.freezes.get(0).amount()).isEqualTo(10L);
         assertThat(service.pendingFreezeCount()).isEqualTo(1);
-        assertThat(sink.byCorrelation).isEmpty();
+        assertThat(sink.byOrder).isEmpty();
 
         service.onFreezeAck(1L, 1L, 10L, SYMBOL, AsyncAccountPort.OK);
         assertThat(service.pendingFreezeCount()).isZero();
-        OrderResult accepted = sink.byCorrelation.get(101L);
+        OrderNotificationRecord accepted = sink.byOrder.get(1L);
         assertThat(accepted).isNotNull();
-        assertThat(accepted.accepted()).isTrue();
         assertThat(accepted.status()).isEqualTo(OrderStatus.NEW.code());
 
         // 买方吃单：撮合后异步投递买卖两条结算腿
@@ -104,13 +97,11 @@ class AsyncOrderServiceTest {
         assertThat(account.freezes.get(1).accountId()).isEqualTo(1);
         assertThat(account.freezes.get(1).amount()).isEqualTo(400L);
         service.onFreezeAck(2L, 2L, 20L, SYMBOL, AsyncAccountPort.OK);
-        OrderResult buy = sink.byCorrelation.get(102L);
-        // Gateway 只收到冻结回执后的下单成功结果，不携带撮合后的成交明细
-        assertThat(buy.accepted()).isTrue();
-        assertThat(buy.status()).isEqualTo(OrderStatus.NEW.code());
-        assertThat(buy.filledQuantity()).isZero();
-        assertThat(buy.remainingQuantity()).isEqualTo(4L);
-        assertThat(buy.trades()).isEmpty();
+        // 同批次内的成交通知会覆盖冻结成功时的 NEW 通知，最终为 FILLED 状态。
+        OrderNotificationRecord buy = sink.byOrder.get(2L);
+        assertThat(buy).isNotNull();
+        assertThat(buy.status()).isEqualTo(OrderStatus.FILLED.code());
+        assertThat(buy.filledQuantity()).isEqualTo(4L);
         // 撮合仍正常执行，并向 Account 投递买卖两条结算腿
         assertThat(account.settlements).hasSize(2);
         long tradeId = account.settlements.get(0).tradeId();
@@ -125,9 +116,9 @@ class AsyncOrderServiceTest {
         service.submitAsync(request(3L, 30L, Side.BUY, 100L, 1L), 103L);
         assertThat(service.pendingFreezeCount()).isEqualTo(1);
         service.onFreezeAck(3L, 3L, 30L, SYMBOL, AsyncAccountPort.INSUFFICIENT_FUNDS);
-        OrderResult result = sink.byCorrelation.get(103L);
-        assertThat(result.accepted()).isFalse();
-        assertThat(result.reason()).isEqualTo(RejectReason.INSUFFICIENT_FUNDS.code());
+        OrderNotificationRecord result = sink.byOrder.get(3L);
+        assertThat(result.status()).isEqualTo(OrderStatus.REJECTED.code());
+        assertThat(result.rejectReason()).isEqualTo(RejectReason.INSUFFICIENT_FUNDS.code());
         assertThat(service.pendingFreezeCount()).isZero();
         assertThat(account.settlements).isEmpty();
 
@@ -135,13 +126,13 @@ class AsyncOrderServiceTest {
         service.onFreezeAck(3L, 3L, 30L, SYMBOL, AsyncAccountPort.OK);
         assertThat(service.pendingFreezeCount()).isZero();
         assertThat(account.settlements).isEmpty();
-        assertThat(sink.byCorrelation.get(103L)).isSameAs(result);
+        assertThat(sink.byOrder.get(3L)).isSameAs(result);
 
         // Order 不做重复检查：同 orderId 再次提交一律按新订单处理，重新发起冻结。
         service.submitAsync(request(3L, 30L, Side.BUY, 100L, 1L), 203L);
         assertThat(account.freezes).hasSize(2);
         assertThat(service.pendingFreezeCount()).isEqualTo(1);
-        assertThat(sink.byCorrelation.get(203L)).isNull();
+        assertThat(sink.byOrder).hasSize(1);
     }
 
     @Test
@@ -169,13 +160,12 @@ class AsyncOrderServiceTest {
         service.onFreezeAck(40L, 999L, 400L, SYMBOL, AsyncAccountPort.OK);
 
         assertThat(service.pendingFreezeCount()).isEqualTo(1);
-        assertThat(sink.byCorrelation).isEmpty();
+        assertThat(sink.byOrder).isEmpty();
 
         service.onFreezeAck(40L, 40L, 400L, SYMBOL, AsyncAccountPort.OK);
 
         assertThat(service.pendingFreezeCount()).isZero();
-        OrderResult accepted = sink.byCorrelation.get(140L);
-        assertThat(accepted.accepted()).isTrue();
+        OrderNotificationRecord accepted = sink.byOrder.get(40L);
         assertThat(accepted.status()).isEqualTo(OrderStatus.NEW.code());
     }
 
@@ -210,20 +200,19 @@ class AsyncOrderServiceTest {
     void cancelBeforeFreezeAckIsIgnoredAndDoesNotChangeLaterAck() {
         service.submitAsync(request(4L, 40L, Side.BUY, 100L, 1L), 104L);
         service.cancelAsync(4L, 40L, SYMBOL, 105L);
-        assertThat(sink.byCorrelation).isEmpty();
+        assertThat(sink.byOrder).isEmpty();
         assertThat(service.pendingFreezeCount()).isEqualTo(1);
 
         service.onFreezeAck(4L, 4L, 40L, SYMBOL, AsyncAccountPort.OK);
-        OrderResult accepted = sink.byCorrelation.get(104L);
-        assertThat(accepted.accepted()).isTrue();
+        OrderNotificationRecord accepted = sink.byOrder.get(4L);
         assertThat(accepted.status()).isEqualTo(OrderStatus.NEW.code());
-        assertThat(sink.byCorrelation).doesNotContainKey(105L);
+        assertThat(sink.byOrder).hasSize(1);
         assertThat(account.releases).isEmpty();
         assertThat(service.pendingFreezeCount()).isZero();
 
         // 已经处理完 FREEZE_ACK 的委托才可以撤销。
         service.cancelAsync(4L, 40L, SYMBOL, 106L);
-        OrderResult canceled = sink.byCorrelation.get(106L);
+        OrderNotificationRecord canceled = sink.byOrder.get(4L);
         assertThat(canceled.status()).isEqualTo(OrderStatus.CANCELED.code());
         assertThat(account.releases).containsExactly(new ReleaseCmd(40L, 4L, 1, 100L));
     }
@@ -231,14 +220,14 @@ class AsyncOrderServiceTest {
     @Test
     void cancelUnknownOrFreezeRejectedOrderIsIgnored() {
         service.cancelAsync(999L, 999L, SYMBOL, 199L);
-        assertThat(sink.byCorrelation).isEmpty();
+        assertThat(sink.byOrder).isEmpty();
 
         service.submitAsync(request(31L, 310L, Side.BUY, 100L, 1L), 131L);
         service.onFreezeAck(31L, 31L, 310L, SYMBOL, AsyncAccountPort.INSUFFICIENT_FUNDS);
-        assertThat(sink.byCorrelation).containsOnlyKeys(131L);
+        assertThat(sink.byOrder).containsOnlyKeys(31L);
 
         service.cancelAsync(31L, 310L, SYMBOL, 132L);
-        assertThat(sink.byCorrelation).containsOnlyKeys(131L);
+        assertThat(sink.byOrder).containsOnlyKeys(31L);
         assertThat(account.releases).isEmpty();
         assertThat(account.settlements).isEmpty();
     }
@@ -250,7 +239,7 @@ class AsyncOrderServiceTest {
         // insert 线程不做重复判断：每次 newOrder 都按新委托发起冻结。
         assertThat(account.freezes).hasSize(2);
         assertThat(service.pendingFreezeCount()).isEqualTo(2);
-        assertThat(sink.byCorrelation).isEmpty();
+        assertThat(sink.byOrder).isEmpty();
     }
 
     @Test
@@ -258,7 +247,7 @@ class AsyncOrderServiceTest {
         service.submitAsync(request(7L, 70L, Side.SELL, 101L, 5L), 109L);
         service.onFreezeAck(7L, 7L, 70L, SYMBOL, AsyncAccountPort.OK);
         service.cancelAsync(7L, 70L, SYMBOL, 110L);
-        OrderResult canceled = sink.byCorrelation.get(110L);
+        OrderNotificationRecord canceled = sink.byOrder.get(7L);
         assertThat(canceled.status()).isEqualTo(OrderStatus.CANCELED.code());
         assertThat(account.releases).containsExactly(new ReleaseCmd(70L, 7L, 0, 5L));
     }
@@ -267,9 +256,9 @@ class AsyncOrderServiceTest {
     void duplicateFreezeAckIsIgnored() {
         service.submitAsync(request(10L, 100L, Side.SELL, 100L, 1L), 113L);
         service.onFreezeAck(10L, 10L, 100L, SYMBOL, AsyncAccountPort.OK);
-        OrderResult first = sink.byCorrelation.get(113L);
+        OrderNotificationRecord first = sink.byOrder.get(10L);
         service.onFreezeAck(10L, 10L, 100L, SYMBOL, AsyncAccountPort.OK);
-        assertThat(sink.byCorrelation.get(113L)).isSameAs(first);
+        assertThat(sink.byOrder.get(10L)).isSameAs(first);
         assertThat(account.freezes).hasSize(1);
     }
 

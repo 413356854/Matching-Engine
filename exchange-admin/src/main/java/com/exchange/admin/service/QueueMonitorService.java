@@ -71,7 +71,6 @@ public class QueueMonitorService {
             Pattern.compile("^wal-freeze-watermark-records$"),
             Pattern.compile("^wal-settle-watermark-records$"),
             Pattern.compile("^account-funds-flow-aeron$"),
-            Pattern.compile("^order-result-\\d+-aeron$"),
             Pattern.compile("^order-slot-\\d+-history-aeron$"),
             Pattern.compile("^order-slot-\\d+-trade-aeron$"),
             Pattern.compile("^marketdata-tick-aeron$"),

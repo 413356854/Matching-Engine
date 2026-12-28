@@ -3,7 +3,7 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
-import com.exchange.common.api.OrderResult;
+import com.exchange.common.notify.OrderNotificationRecord;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.history.OrderHistoryRecord;
 import com.exchange.common.history.TradeHistoryRecord;
@@ -68,12 +68,11 @@ class OrderServiceMatchingRulesTest {
     }
 
     private final RecordingAccountPort account = new RecordingAccountPort();
-    private final Map<Long, OrderResult> results = new HashMap<>();
+    private final RecordingNotificationSink notifications = new RecordingNotificationSink();
     private final List<OrderHistoryRecord> orderHistory = new ArrayList<>();
     private final List<TradeHistoryRecord> tradeHistory = new ArrayList<>();
     private final OrderService service = new OrderServiceImpl(
             account,
-            results::put,
             Map.of(SYMBOL, new OrderService.EngineSpec(
                     1_024, 1_024, 0, 1,
                     PRICE_SCALE, BASE_RAW_SCALE, QUOTE_RAW_SCALE)),
@@ -87,7 +86,8 @@ class OrderServiceMatchingRulesTest {
                     takerSide, executedAtMicros) ->
                     tradeHistory.add(new TradeHistoryRecord(
                             tradeId, symbolId, price, quantity, amount,
-                            takerOrderId, makerOrderId, takerSide, executedAtMicros)));
+                            takerOrderId, makerOrderId, takerSide, executedAtMicros)),
+            notifications);
     private long nextCorrelation = 1_000L;
 
     private static OrderRequest request(
@@ -103,13 +103,13 @@ class OrderServiceMatchingRulesTest {
         return request(orderId, userId, side, OrderType.LIMIT, price, quantity, 0L);
     }
 
-    private OrderResult submitAndAck(OrderRequest request) {
+    private OrderNotificationRecord submitAndAck(OrderRequest request) {
         long correlationId = ++nextCorrelation;
         service.submitAsync(request, correlationId);
         service.onFreezeAck(
                 request.orderId(), request.orderId(), request.userId(), SYMBOL,
                 AsyncAccountPort.OK);
-        return results.get(correlationId);
+        return notifications.byOrder.get(request.orderId());
     }
 
     private OrderHistoryRecord historyOf(long orderId) {
@@ -122,13 +122,13 @@ class OrderServiceMatchingRulesTest {
     @Test
     void limitBuyFreezesCeilAndTradeSettlesFloorWithDustRefund() {
         // 卖方 10_001 个最小单位 @ 1（priceScale=2, base=8, quote=6）。
-        OrderResult sell = submitAndAck(limit(1L, 10L, Side.SELL, 1L, 10_001L));
-        assertThat(sell.accepted()).isTrue();
+        OrderNotificationRecord sell = submitAndAck(limit(1L, 10L, Side.SELL, 1L, 10_001L));
+        assertThat(sell.rejectReason()).isEqualTo(RejectReason.NONE.code());
         assertThat(account.freezes.get(0)).isEqualTo(new FreezeCmd(10L, 1L, 0, 10_001L));
 
         // 买方按 ceil(1 × 10_001 / 10^4) = 2 冻结计价币。
-        OrderResult buy = submitAndAck(limit(2L, 20L, Side.BUY, 1L, 10_001L));
-        assertThat(buy.accepted()).isTrue();
+        OrderNotificationRecord buy = submitAndAck(limit(2L, 20L, Side.BUY, 1L, 10_001L));
+        assertThat(buy.rejectReason()).isEqualTo(RejectReason.NONE.code());
         assertThat(account.freezes.get(1)).isEqualTo(new FreezeCmd(20L, 2L, 1, 2L));
 
         // 成交金额按数量基准 floor(1 × 10_001 / 10^4) = 1；多冻结的 1 退回。
@@ -189,9 +189,9 @@ class OrderServiceMatchingRulesTest {
     @Test
     void marketBuyMatchesByQuantityWithinBudgetAndRefundsUnusedBudget() {
         submitAndAck(limit(31L, 10L, Side.SELL, 1_000_000L, ONE_BTC));
-        OrderResult buy = submitAndAck(request(
+        OrderNotificationRecord buy = submitAndAck(request(
                 32L, 20L, Side.BUY, OrderType.MARKET, 0L, 2 * ONE_BTC, 15_000_000_000L));
-        assertThat(buy.accepted()).isTrue();
+        assertThat(buy.rejectReason()).isEqualTo(RejectReason.NONE.code());
         assertThat(account.freezes.get(1)).isEqualTo(new FreezeCmd(20L, 32L, 1, 15_000_000_000L));
 
         // 成交 1 BTC @ 1_000_000：金额 = floor(10^6 × 10^8 / 10^4) = 10^10；预算剩 5×10^9 退回。
@@ -258,9 +258,10 @@ class OrderServiceMatchingRulesTest {
         for (OrderRequest request : invalid) {
             long correlationId = ++nextCorrelation;
             service.submitAsync(request, correlationId);
-            OrderResult result = results.get(correlationId);
-            assertThat(result.accepted()).as("order %s", request.orderId()).isFalse();
-            assertThat(result.reason()).isEqualTo(RejectReason.INVALID_ORDER.code());
+            OrderNotificationRecord result = notifications.byOrder.get(request.orderId());
+            assertThat(result.status()).as("order %s", request.orderId())
+                    .isEqualTo(OrderStatus.REJECTED.code());
+            assertThat(result.rejectReason()).isEqualTo(RejectReason.INVALID_ORDER.code());
         }
         assertThat(account.freezes).isEmpty();
     }
@@ -271,7 +272,7 @@ class OrderServiceMatchingRulesTest {
         long correlationId = ++nextCorrelation;
         service.cancelAsync(71L, 10L, SYMBOL, correlationId);
         // 市价单在冻结回执内已完成 IOC 收尾并从活动委托移除，撤单被忽略。
-        assertThat(results).doesNotContainKey(correlationId);
+        assertThat(notifications.byOrder).containsOnlyKeys(71L);
         assertThat(account.releases).containsExactly(new ReleaseCmd(10L, 71L, 1, 1_000L));
     }
 }

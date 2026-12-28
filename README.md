@@ -2,7 +2,7 @@
 
 Matching Flash 是一个基于 **Java 21** 构建的高自主、高性能现货（Spot）交易撮合系统：以 **Aeron** 承载模块间低延迟消息流、**Disruptor** 驱动无锁队列与并行流水线、**SBE** 完成二进制编解码，核心撮合引擎、批次 WAL（`MWBR` v2 / `WCCM` v2）与 2 Order Slot + 2 Account Slot 并行架构均为自研实现，**支持 WAL 备份模式回放与生产模式重启回放恢复**，覆盖下单、冻结、撮合、结算、历史归档、行情 K 线到监控运维全链路；配套 QuestDB 历史库、MySQL、WebSocket 行情推送、Admin 管理后台与 React 币币交易页，支持模块化单体与 13 模块多进程集群两种形态。
 
-在单机 8 逻辑核、`-Xmx3072m` 环境下，主链压测以 **300k/s × 5min（9000 万单）** 全部受理、**0 拒绝、0 失败批次**完成，实测 **299,313 TPS**，batch HTTP P50 371.67ms / P99 1,744.24ms，WAL 落盘速率 80.95 MB/s，JFR 每单分配 3.49 KB，全链路 `wal-errors=0`。
+在单机 8 逻辑核、`-Xmx3072m` 环境下，主链压测以 **400k/s × 5min（1.2 亿单）** 全部受理、**0 拒绝、0 失败批次**完成，实测 **399,156 TPS**，batch HTTP P50 488.33ms / P99 1,749.80ms，WAL 落盘速率 107.97 MB/s，JFR 每单分配 1.40 KB，全链路 `wal-errors=0`。
 
 压测报告：<a href="test-reports/TEST-REPORT.md" style="color:#0969da;text-decoration:underline;"><u>test-reports/TEST-REPORT.md</u></a>（环境前提、压测口径、六流程耗时埋点、WAL / 队列 / GC 数据与瓶颈结论）。
 
@@ -10,21 +10,21 @@ Matching Flash 是一个基于 **Java 21** 构建的高自主、高性能现货�
 >
 > 系统形态：**开发默认单体（modular monolith）+ 13 模块多进程集群（可拆分）** —— 当前根 `pom.xml` 把全部模块源码与资源打进同一个可执行 JAR（入口 `com.exchange.SingleApplication`，内嵌 WAL / Aeron MediaDriver / History / Account / Order / MarketData / WebSocket / Gateway / Shadow / Monitor / Admin）；原 13 模块父 POM 保留为 `pom.xml.bak`，用于模块单测与多 JVM 集群。
 
-## 性能结果（300k/s × 5min）
+## 性能结果（400k/s × 5min）
 
 | 指标 | 结果（[TEST-REPORT.md](test-reports/TEST-REPORT.md)） |
 | --- | --- |
-| 压测目标 / 结果 | 300k/s × 5min = 9000 万单；**PASS**（`LOADTEST_BATCH_DONE status=OK`，`success_ratio=1.0000`） |
-| 受理 / 拒绝 / 失败批次 | **90,000,000 / 0 / 0**（受理率 100.00%）；批次数 **7,200 / 7,200** |
-| achieved_rate | **299,313/s**（driver elapsed 300.688s） |
-| batch HTTP 延迟 | P50 **371.67ms** / P90 **525.47ms** / P99 **1,744.24ms** / P99.9 4,708.72ms；mean 391.32ms |
-| 六流程驱动窗口 busy | `order.update` **57.40%**、`wal.account` 37.83%、`wal.order` 30.91%、`order.insert` 28.75%、`account.settle` 8.28%、`account.freeze` 6.01% |
-| CPU（8 逻辑核） | 单体平均 **372.42% core**（46.55%，3.72 核）；整机平均 **404.61% core**（50.58%）；整机 ≥90% 累计 4s（1.3%）、≥99% 累计 0s（0.0%） |
-| WAL 落盘 | 514 文件 / **24.360 GB** / **80.95 MB/s**；450,000,036 条记录（1,495,325 记录/s）；270.67 B/单 |
-| 队列 | 仅入口 `order-submit-wal-aeron` 满 67/149 次；4 条 Slot ring 与下游队列全程 0 次满；writer pending 峰值 2.57×（驱动直采 7.35×，无 ≥10×） |
-| GC / 内存 | GC 暂停 766 次 / 3,576.5ms（1.19%）；Young 均 7.20ms / 最大 14.07ms；Full GC **0**；无 OOM；0 WARN/ERROR；JFR 每单分配 3.49 KB / 每单回收 3.26 KB |
-| 正确性 | `wal-errors=0`；order WAL 180,000,008 条、account WAL 270,000,028 条 `decoded=consumed=distributed=persisted` 全链路闭环 |
-| 瓶颈结论 | 全程稳定约 300k/s 节拍；最热单线程为 `order-slot-1-update`（驱动窗口 busy **57.61%**，`order-slot-0-update` 57.20%）；`account-slot-1` busy 35.97% 已非瓶颈；分配最大热点 `AccountCommandBatchCodec.decodeBatch:375` 7.25%、`AccountCommandCodec$Freeze` 2.75% |
+| 压测目标 / 结果 | 400k/s × 5min = 1.2 亿单；**PASS**（`LOADTEST_BATCH_DONE status=OK`，`success_ratio=1.0000`） |
+| 受理 / 拒绝 / 失败批次 | **120,000,000 / 0 / 0**（受理率 100.00%）；批次数 **9,600 / 9,600** |
+| achieved_rate | **399,156/s**（driver elapsed 300.634s） |
+| batch HTTP 延迟 | P50 **488.33ms** / P90 **634.71ms** / P99 **1,749.80ms** / P99.9 3,362.33ms；mean 497.32ms |
+| 六流程驱动窗口 busy | `order.update` **64.65%**、`wal.account` 43.04%、`wal.order` 41.20%、`order.insert` 40.37%、`account.settle` 11.95%、`account.freeze` 8.49% |
+| CPU（8 逻辑核） | 单体平均 **421.24% core**（52.65%，4.21 核）；整机平均 **477.15% core**（59.64%）；整机 ≥90% 累计 18.0s（6.0%）、≥99% 累计 0s（0.0%） |
+| WAL 落盘 | 681 文件 / **32.504 GB** / **107.97 MB/s**；600,000,044 条记录（1,993,117 记录/s）；270.87 B/单 |
+| 队列 | 仅入口 `order-submit-wal-aeron` 满 83/151 次；4 条 Slot ring 与下游队列全程 0 次满；writer pending 峰值 2.86×（驱动直采 3.80×，无 ≥10×） |
+| GC / 内存 | GC 暂停 553 次 / 2,745.13ms（0.912%）；Young 均 7.61ms / 最大 21.03ms；Full GC **0**；Evacuation Failure 1 次（OrderIndex 扩容）；无 OOM；0 WARN/ERROR；JFR 每单分配 1.40 KB / 每单回收 1.40 KB |
+| 正确性 | `wal-errors=0`；order WAL 240,000,008 条、account WAL 360,000,036 条 `decoded=consumed=distributed=persisted` 全链路闭环 |
+| 瓶颈结论 | 全程稳定约 400k/s 节拍；最热单线程为 `order-slot-1-update`（驱动窗口 busy **65.05%**，`order-slot-0-update` 64.25%）；`account-slot-1` 驱动窗口 busy 46.74% 已非瓶颈；分配最大热点 `orderFragmentHandler:1777` 10.57%、`OrderRecord` 9.06% |
 
 > 完整报告：[`test-reports/TEST-REPORT.md`](test-reports/TEST-REPORT.md)。
 > 口径说明：压测入口为 Gateway 本地批量接口 `POST /batchTest`（即 `GatewayOrderHandler.submit` 正式路径，绕过 TCP/SBE 编解码与 Gateway 限流，写入 Order Submit WAL 后即受理；下游余额 / 撮合拒绝不在该接口响应中统计，报告中为 0 拒绝）。
@@ -369,7 +369,7 @@ curl.exe -X POST "http://127.0.0.1:9105/batchTest?orders=10000&userId=51&symbol=
 
 ```powershell
 . .\scripts\env.ps1
-.\scripts\loadtest-batchtest.ps1 -TargetRate 300000 -DurationSeconds 300 -QueueGuard -GcLog
+.\scripts\loadtest-batchtest.ps1 -TargetRate 400000 -DurationSeconds 300 -QueueGuard -GcLog
 .\scripts\loadtest-mainchain.ps1      # 默认 10,000 orders/s × 100s，64 连接
 ```
 
@@ -379,18 +379,18 @@ curl.exe -X POST "http://127.0.0.1:9105/batchTest?orders=10000&userId=51&symbol=
 
 ### 压测报告
 
-完整报告：[test-reports/TEST-REPORT.md](test-reports/TEST-REPORT.md)，结论摘要见上文「性能结果（300k/s × 5min）」：300k/s × 5min = 9000 万单 **PASS**，受理/拒绝/失败批次 90,000,000 / 0 / 0，`achieved_rate=299,313/s`，batch HTTP P50/P90/P99 = 371.67 / 525.47 / 1,744.24ms，WAL 514 文件 / 24.360 GB / 80.95 MB/s。
+完整报告：[test-reports/TEST-REPORT.md](test-reports/TEST-REPORT.md)，结论摘要见上文「性能结果（400k/s × 5min）」：400k/s × 5min = 1.2 亿单 **PASS**，受理/拒绝/失败批次 120,000,000 / 0 / 0，`achieved_rate=399,156/s`，batch HTTP P50/P90/P99 = 488.33 / 634.71 / 1,749.80ms，WAL 681 文件 / 32.504 GB / 107.97 MB/s。
 
 ### 备份与生产恢复验证
 
-- 备份模式（`--mode=backup`）对上述压测数据回放生成 494 个备份 JSON / 1.527 GB，登记 `exchange_backup_record` 494 行；按设计备份只覆盖完整 WAL 文件（不包含当前最新文件尾部）。
+- 备份模式（`--mode=backup`）对 300k/s 基线压测数据回放生成 494 个备份 JSON / 1.527 GB，登记 `exchange_backup_record` 494 行；按设计备份只覆盖完整 WAL 文件（不包含当前最新文件尾部）。
 - 生产模式启动：WAL 加载 `consumed.commit` 并校验 24.4 GB WAL 前缀（约 60s），Order/Account 4 个 Slot 均从备份表最新记录恢复再回放到 `distributed`（ORDER/0 例：备份 seq 90000，回放 438 批到 90438；ACCOUNT/1：备份 112000，回放 704 批到 112704），`bufferedOutputs=flushedOutputs=0`，Account 余额抽查与备份/回放一致。
 
 ## 测试与验证基线
 
 - 模块单测（还原多模块父 POM 后执行 `mvn clean verify`）：13 个模块中除 `exchange-monitor` 外共 12 个模块、621 个 JUnit 用例——common 112 / transport 18 / wal 134 / order 77 / account 25 / shadow 6 / gateway 12 / marketdata 28 / websocket 11 / history 81 / admin 92 / bootstrap 25；含父 POM 的 JDK/Maven 版本校验与构建期依赖规则检查。
 - 覆盖范围：SBE v1 codec round-trip 与批次编解码（`OrderSlotBatchCodec`/`SlotWalEnvelope`/各历史与行情 codec）；撮合引擎随机对拍（10 种子 × 10,000 操作与参考实现 0 差异）；账户纯账务守恒与并发；WAL 批次记录/全局 consumed.commit/损坏截断/重启恢复/备份回放；Shadow 重放与差异检测；Gateway 协议、Admin JWT/充值/查询/机器人、QuestDB ILP/查询、K 线聚合；端到端异步队列链路与并行 Slot 管线测试。
-- 真实联调验证：MySQL/Admin 联调、QuestDB 历史落库与查询、端到端下单冒烟（`e2e-order-flow.ps1`）、300k/s × 5min 主链压测、备份模式与生产模式恢复演练（见上文）。
+- 真实联调验证：MySQL/Admin 联调、QuestDB 历史落库与查询、端到端下单冒烟（`e2e-order-flow.ps1`）、400k/s × 5min 主链压测、备份模式与生产模式恢复演练（见上文）。
 
 ## MySQL
 

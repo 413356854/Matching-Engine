@@ -155,7 +155,12 @@ public final class WalSlotRing implements QueueMetrics, AutoCloseable {
         if (sequence > previous) {
             for (long s = previous + 1L; s <= sequence; s++) {
                 SlotEvent event = ring.get(s);
+                WalBatchRecord batch = event.batch;
                 event.batch = null;
+                if (batch != null) {
+                    // 切片形态批次：writer 已落盘，释放 writer 侧读取引用（分发侧引用稍后释放）。
+                    batch.release();
+                }
             }
         }
         consumerSequence.set(sequence);

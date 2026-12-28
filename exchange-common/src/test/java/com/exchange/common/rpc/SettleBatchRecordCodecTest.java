@@ -71,4 +71,21 @@ class SettleBatchRecordCodecTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("trailing");
     }
+
+    @Test
+    void lengthAwareDecodeIgnoresReusedBufferTail() {
+        byte[] valid = SettleBatchRecordCodec.encode(1, 1_005L, 3);
+        byte[] buffer = new byte[64];
+        System.arraycopy(valid, 0, buffer, 0, valid.length);
+        java.util.Arrays.fill(buffer, valid.length, buffer.length, (byte) 0x5A);
+        assertThat(SettleBatchRecordCodec.isRecord(buffer, valid.length)).isTrue();
+        assertThat(SettleBatchRecordCodec.isRecord(buffer, 3)).isFalse();
+        SettleBatchRecordCodec.Record record =
+                SettleBatchRecordCodec.decode(buffer, valid.length);
+        assertThat(record.slot()).isEqualTo(1);
+        assertThat(record.sequence()).isEqualTo(1_005L);
+        assertThat(record.consumedCount()).isEqualTo(3);
+        assertThatThrownBy(() -> SettleBatchRecordCodec.decode(buffer, valid.length - 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

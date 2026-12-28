@@ -355,6 +355,95 @@ public final class SlotWalEnvelope {
         return length;
     }
 
+    /**
+     * 切片版编码长度计算：payload 为一段连续缓冲 {@code payloadData} 中由
+     * {@code payloadOffsets[i] .. payloadOffsets[i + 1]} 划定的 {@code payloadCount} 条记录
+     * （不复制、不构造 {@code List<byte[]>}）。编码结果与
+     * {@link #encodedBatchLength(int, long, List, List)} 完全一致。
+     */
+    public static int encodedBatchLength(
+            int slot, long sequence, byte[] payloadData, int[] payloadOffsets, int payloadCount,
+            List<SourceProgress> sources) {
+        if (sequence < 0L) {
+            throw new IllegalArgumentException("sequence must be >= 0: " + sequence);
+        }
+        if (slot < 0) {
+            throw new IllegalArgumentException("slot must be >= 0: " + slot);
+        }
+        if (payloadData == null || payloadOffsets == null || payloadCount <= 0) {
+            throw new IllegalArgumentException("payloads must not be empty");
+        }
+        if (sources == null) {
+            throw new IllegalArgumentException("sources must not be null");
+        }
+        if (payloadOffsets.length < payloadCount + 1) {
+            throw new IllegalArgumentException(
+                    "payload offsets too short: count=" + payloadCount
+                            + " available=" + payloadOffsets.length);
+        }
+        long encodedBytes = SOURCE_HEADER_LENGTH
+                + (long) sources.size() * SOURCE_ENTRY_LENGTH;
+        for (SourceProgress source : sources) {
+            if (source == null) {
+                throw new IllegalArgumentException("source must not be null");
+            }
+        }
+        for (int i = 0; i < payloadCount; i++) {
+            int start = payloadOffsets[i];
+            int end = payloadOffsets[i + 1];
+            if (start < 0 || end < start || end > payloadData.length) {
+                throw new IllegalArgumentException(
+                        "invalid payload slice: index=" + i + " start=" + start
+                                + " end=" + end + " length=" + payloadData.length);
+            }
+            encodedBytes += RECORD_HEADER_LENGTH + (long) (end - start);
+        }
+        if (encodedBytes > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("batch too large: " + encodedBytes);
+        }
+        return (int) encodedBytes;
+    }
+
+    /** 把切片批量信封编码进调用方复用缓冲，返回写入长度（不分配信封数组/不复制 payload）。 */
+    public static int encodeBatchInto(
+            int slot, long sequence, byte[] payloadData, int[] payloadOffsets, int payloadCount,
+            List<SourceProgress> sources, byte[] target) {
+        int length = encodedBatchLength(
+                slot, sequence, payloadData, payloadOffsets, payloadCount, sources);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "slot WAL batch encode target too small: required=" + length
+                            + (target == null ? "" : ", capacity=" + target.length));
+        }
+        writeBatch(
+                target, length, slot, sequence, payloadData, payloadOffsets, payloadCount, sources);
+        return length;
+    }
+
+    private static void writeBatch(
+            byte[] target, int length, int slot, long sequence,
+            byte[] payloadData, int[] payloadOffsets, int payloadCount,
+            List<SourceProgress> sources) {
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
+        out.putInt(MAGIC);
+        out.putShort(VERSION);
+        out.putInt(slot);
+        out.putLong(sequence);
+        out.putInt(sources.size());
+        for (SourceProgress source : sources) {
+            out.putInt(source.orderSlot());
+            out.put(source.lane().code());
+            out.putLong(source.sequence());
+        }
+        out.putInt(payloadCount);
+        for (int i = 0; i < payloadCount; i++) {
+            int start = payloadOffsets[i];
+            int end = payloadOffsets[i + 1];
+            out.putInt(end - start);
+            out.put(payloadData, start, end - start);
+        }
+    }
+
     private static void writeBatch(
             byte[] target, int length, int slot, long sequence,
             List<byte[]> payloads, List<SourceProgress> sources) {

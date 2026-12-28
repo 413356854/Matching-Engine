@@ -41,6 +41,8 @@ public final class TradeStreamConsumer implements AutoCloseable {
             new TradeHistoryRecordPool(TradeHistoryBatchCodec.MAX_RECORDS);
     private final List<TradeHistoryRecord> batchRecords =
             new ArrayList<>(TradeHistoryBatchCodec.MAX_RECORDS);
+    /** payload 复用缓冲（单帧最大 61,014 B）；超长异常帧时按需扩容。 */
+    private byte[] payloadBuffer = new byte[TradeHistoryBatchCodec.MAX_ENVELOPE_LENGTH];
     private final Thread thread;
     private final AtomicLong batches = new AtomicLong();
     private final AtomicLong records = new AtomicLong();
@@ -108,11 +110,14 @@ public final class TradeStreamConsumer implements AutoCloseable {
         if (length <= 0) {
             return;
         }
-        byte[] payload = new byte[length];
-        buffer.getBytes(offset, payload);
+        if (length > payloadBuffer.length) {
+            payloadBuffer = new byte[length];
+        }
+        buffer.getBytes(offset, payloadBuffer, 0, length);
         int slot;
         try {
-            slot = TradeHistoryBatchCodec.decodeInto(payload, batchRecords, recordPool);
+            slot = TradeHistoryBatchCodec.decodeInto(
+                    payloadBuffer, length, batchRecords, recordPool);
         } catch (RuntimeException e) {
             batchRecords.clear();
             recordPool.reset();
@@ -137,7 +142,7 @@ public final class TradeStreamConsumer implements AutoCloseable {
             LOG.log(Level.ERROR,
                     "recent trade consumer: cache add failed on slot {0}", expectedSlot, e);
         } finally {
-            // cache.add 只把字段拷入新的 TradeRecord，不保留 TradeHistoryRecord 引用，整批归还池。
+            // cache.add 只把字段写入原始类型环形缓冲，不保留 TradeHistoryRecord 引用，整批归还池。
             batchRecords.clear();
             recordPool.reset();
         }

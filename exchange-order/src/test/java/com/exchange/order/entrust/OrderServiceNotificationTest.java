@@ -3,7 +3,6 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
-import com.exchange.common.api.OrderResult;
 import com.exchange.common.entity.OrderRecord;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.market.OrderStatus;
@@ -42,12 +41,10 @@ class OrderServiceNotificationTest {
         }
     }
 
-    private final Map<Long, OrderResult> results = new HashMap<>();
     /** 模拟 SlotAgent 的通知结果集：按 orderId 覆盖，只保留最新状态。 */
     private final Map<Long, OrderNotificationRecord> notifications = new LinkedHashMap<>();
     private final OrderService service = new OrderServiceImpl(
             new NoopAsyncAccount(),
-            results::put,
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)),
             HistorySink.NOOP,
             OrderHistorySink.NOOP,
@@ -61,13 +58,12 @@ class OrderServiceNotificationTest {
                 price, qty, "c-" + orderId, 1L);
     }
 
-    private OrderResult submitAndAck(OrderRequest request, byte result) {
+    private void submitAndAck(OrderRequest request, byte result) {
         long correlationId = ++nextCorrelation;
         service.submitAsync(request, correlationId);
         service.onFreezeAck(
                 request.orderId(), request.orderId(), request.userId(),
                 request.symbolId(), result);
-        return results.get(correlationId);
     }
 
     @Test
@@ -89,9 +85,8 @@ class OrderServiceNotificationTest {
         assertThat(accepted.updatedAtMicros())
                 .isGreaterThan(HighResClock.epochMicros() - 5_000_000L);
 
-        assertThat(submitAndAck(
-                limit(2L, 20L, Side.BUY, 100L, 7L), AsyncAccountPort.INSUFFICIENT_FUNDS)
-                .accepted()).isFalse();
+        submitAndAck(
+                limit(2L, 20L, Side.BUY, 100L, 7L), AsyncAccountPort.INSUFFICIENT_FUNDS);
         OrderNotificationRecord rejected = notifications.get(2L);
         assertThat(rejected).isNotNull();
         assertThat(rejected.status()).isEqualTo(OrderStatus.REJECTED.code());
@@ -175,8 +170,6 @@ class OrderServiceNotificationTest {
 
         long correlationId = ++nextCorrelation;
         service.cancelAsync(30L, 30L, SYMBOL, correlationId);
-        assertThat(results.get(correlationId).status())
-                .isEqualTo(OrderStatus.CANCELED.code());
         OrderNotificationRecord canceled = notifications.get(30L);
         assertThat(canceled).isNotNull();
         assertThat(canceled.status()).isEqualTo(OrderStatus.CANCELED.code());
@@ -187,15 +180,41 @@ class OrderServiceNotificationTest {
     }
 
     @Test
+    void rejectedCancelEmitsRejectedNotificationWithoutRemovingOrder() {
+        submitAndAck(limit(60L, 60L, Side.SELL, 100L, 5L), AsyncAccountPort.OK);
+        notifications.clear();
+
+        // 非本人撤单：与成功撤单平级的拒绝分支同样推送委托通知（REJECTED/UNKNOWN_ORDER）。
+        service.cancelAsync(60L, 99L, SYMBOL, ++nextCorrelation);
+
+        OrderNotificationRecord rejected = notifications.get(60L);
+        assertThat(rejected).isNotNull();
+        assertThat(rejected.orderId()).isEqualTo(60L);
+        assertThat(rejected.userId()).isEqualTo(99L);
+        assertThat(rejected.symbolId()).isEqualTo(SYMBOL);
+        assertThat(rejected.status()).isEqualTo(OrderStatus.REJECTED.code());
+        assertThat(rejected.rejectReason()).isEqualTo(RejectReason.UNKNOWN_ORDER.code());
+        assertThat(rejected.quantity()).isZero();
+        assertThat(rejected.filledQuantity()).isZero();
+        assertThat(rejected.filledAmount()).isZero();
+        assertThat(rejected.updatedAtMicros()).isPositive();
+        assertThat(rejected.updatedAtMicros()).isGreaterThanOrEqualTo(rejected.submittedAtMicros());
+        // 原订单未被撤单，仍留在活动委托表。
+        assertThat(service.queryUserOrders(60L, SYMBOL, 0, 0, 10).orders()).hasSize(1);
+
+        // 真正不存在的委托仍按忽略处理，不产生通知。
+        service.cancelAsync(999L, 60L, SYMBOL, ++nextCorrelation);
+        assertThat(notifications).doesNotContainKey(999L);
+    }
+
+    @Test
     void scaledSymbolNotificationUsesQuoteAmountAndPriceScaleAverage() {
         int priceScale = 2;
         int baseScale = 8;
         int quoteScale = 6;
-        Map<Long, OrderResult> scaledResults = new HashMap<>();
         Map<Long, OrderNotificationRecord> scaledNotifications = new LinkedHashMap<>();
         OrderService scaled = new OrderServiceImpl(
                 new NoopAsyncAccount(),
-                scaledResults::put,
                 Map.of(SYMBOL, new OrderService.EngineSpec(
                         1_024, 1_024, 0, 1, priceScale, baseScale, quoteScale)),
                 HistorySink.NOOP,

@@ -1,7 +1,6 @@
 package com.exchange.bootstrap.service;
 
 import com.exchange.common.api.OrderQueryResult;
-import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.OrderSummary;
 import com.exchange.common.backup.BackupModule;
 import com.exchange.common.backup.BackupRecord;
@@ -27,8 +26,6 @@ import com.exchange.common.rpc.OrderBookSnapshotCodec;
 import com.exchange.common.rpc.OrderHistoryBatchCodec;
 import com.exchange.common.rpc.OrderIngressCodec;
 import com.exchange.common.rpc.OrderNotificationBatchCodec;
-import com.exchange.common.rpc.OrderResultBatchCodec;
-import com.exchange.common.rpc.OrderRpcCodec;
 import com.exchange.common.rpc.OrderSlotBatchCodec;
 import com.exchange.common.rpc.SettleAckBatchRecordCodec;
 import com.exchange.common.rpc.SettleBatchRecordCodec;
@@ -39,7 +36,6 @@ import com.exchange.marketdata.stream.MarketDataAggregator;
 import com.exchange.order.entrust.AsyncAccountPort;
 import com.exchange.order.entrust.OrderHistorySink;
 import com.exchange.order.entrust.OrderNotificationSink;
-import com.exchange.order.entrust.OrderResultSink;
 import com.exchange.order.entrust.OrderService;
 import com.exchange.order.entrust.TradeHistorySink;
 import com.exchange.order.entrust.impl.OrderServiceImpl;
@@ -82,14 +78,12 @@ import org.agrona.concurrent.UnsafeBuffer;
  *   <li>订阅自己的 insert 队列 {@code 1000+i} 与 update 队列 {@code 1200+i}（由 WAL 模块
  *       写入，消息是 {@link OrderSlotBatchCodec} 的 insert/update 单列表批次）；insert 队列
  *       只承载 newOrder，update 队列承载 freezeAck 与 cancelOrder；</li>
- *   <li>持有自己的结果发布流 {@code 1100+i}，把批次执行产生的受理结果帧按 correlationId 封装为
- *       批次发回 Gateway；</li>
  *   <li>共享一条行情队列 {@code marketdata.stream}（默认 1700）：update 线程把本批
  *       freezeAck 撮合产生的成交记录集按交易对聚合为 OHLC/总数量/总金额行情发往 marketdata
  *       模块消费；</li>
  *   <li>每个 Slot 有固定的 {@code order-slot-i-insert}、{@code order-slot-i-update}
  *       两条执行线程。两条线程各自轮询自己的入口队列、解码单列表批次并执行，互不等待；
- *       各自收集并推送结果帧、历史事件与 Account 账单（insert 冻结账单→3100；update 解冻+结算合批→3101）。insert 线程持续处理
+ *       各自收集并推送历史事件、委托通知与 Account 账单（insert 冻结账单→3100；update 解冻+结算合批→3101）。insert 线程持续处理
  *       新单与冻结请求，update 线程持续处理冻结回执、撤单和撮合。</li>
  * </ul>
  *
@@ -97,8 +91,8 @@ import org.agrona.concurrent.UnsafeBuffer;
  * 不等待冻结回执；update 线程独占冻结回执、撤单和撮合，订单仍为 FREEZE_PENDING 时撤单直接忽略。
  * 出站队列背压时阻塞
  * 重试发送；委托通知队列（Stream 1950）是 best-effort 例外：无订阅者/背压直接丢弃，
- * 不阻塞 Order 主线程。收到 {@code FREEZE_ACK} 成功后先把“下单成功”结果帧（只含 orderId 等受理信息，
- * 不带成交明细）加入当前批次的结果列表，再进入撮合并生成结算账单（设计文档 §4 的完整消息流）；
+ * 不阻塞 Order 主线程。收到 {@code FREEZE_ACK} 成功后进入撮合并生成结算账单，同时通过委托通知
+ * 队列（Stream 1950）推送 NEW/成交/撤单/拒绝等状态变更（设计文档 §4 的完整消息流）；
  * 所有出站批次在当前入站批次执行完后统一发送。</p>
  */
 public final class AeronOrderServer implements AutoCloseable {
@@ -207,8 +201,6 @@ public final class AeronOrderServer implements AutoCloseable {
                         settings.channel(), settings.orderInsertStream(slot));
                 Subscription updateIngress = aeron.addSubscription(
                         settings.channel(), settings.orderUpdateStream(slot));
-                Publication results = aeron.addPublication(
-                        settings.channel(), settings.orderReplyStream(slot));
                 Publication orderHistory = aeron.addPublication(
                         settings.channel(), settings.orderHistoryStream(slot));
                 Publication tradeHistory = aeron.addPublication(
@@ -217,7 +209,6 @@ public final class AeronOrderServer implements AutoCloseable {
                         slot,
                         insertIngress,
                         updateIngress,
-                        results,
                         orderHistory,
                         tradeHistory,
                         accountFreezeWalPublication,
@@ -384,10 +375,6 @@ public final class AeronOrderServer implements AutoCloseable {
         return agents[slot].updateRequestStreamId();
     }
 
-    public int resultStreamId(int slot) {
-        return agents[slot].resultStreamId();
-    }
-
     /** 该 Slot 的委托终态历史流 Stream（history 模块消费）。 */
     public int orderHistoryStreamId(int slot) {
         return agents[slot].orderHistoryStreamId();
@@ -515,7 +502,7 @@ public final class AeronOrderServer implements AutoCloseable {
      * 各 Order Slot 的 insert/update 线程累计执行时间（墙钟），按执行任务计。
      *
      * <p>只统计两条固定线程真正运行 {@code processLane} 的时间，包括当前批次入站处理与
-     * 结果/历史/Freeze/Settle 出站发送，因此也包含下游队列背压时的等待；不包含轮询空闲、
+     * 历史/委托通知/Freeze/Settle 出站发送，因此也包含下游队列背压时的等待；不包含轮询空闲、
      * 批次 decode 或等待另一条线的时间。两条线互不等待。数值为进程启动以来累计，低开销、
      * 无需开关。</p>
      */
@@ -573,7 +560,7 @@ public final class AeronOrderServer implements AutoCloseable {
      * <p>计时从已解码入口消息分派开始到对应 {@code OrderService} 方法返回；入口消息对象
      * 已在批次信封解码（{@link OrderSlotBatchCodec#decodeMessages(byte[])}）时一次性解出，
      * 逐条处理不再调用 {@link OrderIngressCodec#decode(byte[])}。不含线程轮询空闲、批次信封
-     * 与消息对象解码，也不含本批结束后的结果/历史/冻结/结算批量发送与背压等待。
+     * 与消息对象解码，也不含本批结束后的历史/冻结/结算批量发送与背压等待。
      * 每条消息的计时先累加到所属执行线程的本地 {@link FlowTiming.Batch}，每批结束
      * 一次性刷入跨线程累计值，因此热路径仅多两次 {@link System#nanoTime()} 和本地
      * long 运算。</p>
@@ -831,10 +818,10 @@ public final class AeronOrderServer implements AutoCloseable {
 
     /** 一个 Order Slot：insert/update 各自轮询独立入口队列并执行的固定线程。 */
     private static final class SlotAgent
-            implements AsyncAccountPort, OrderResultSink, HistorySink, OrderHistorySink,
+            implements AsyncAccountPort, HistorySink, OrderHistorySink,
             TradeHistorySink, OrderNotificationSink {
 
-        /** 出站结果帧/Account 命令按全流程统一每批记录数切批；与入站执行节奏无关。 */
+        /** 出站 Account 命令/历史等批量记录按全流程统一每批记录数切批；与入站执行节奏无关。 */
         private static final int OUTBOUND_BATCH_RECORDS =
                 com.exchange.common.rpc.BatchLimits.BATCH_MAX_RECORDS;
 
@@ -991,9 +978,6 @@ public final class AeronOrderServer implements AutoCloseable {
             /** SettleFill 复用池（本批 encode/offer 完成、accountCommands 清空后整批归还）。 */
             final SettleFillPool settleFillPool =
                     new SettleFillPool(SETTLE_FILL_POOL_CAPACITY);
-            /** 本线程当前批次收集的 Gateway 结果记录；批次结束由 offer 阶段整批编码。 */
-            final List<OrderRpcCodec.CorrelatedResult> results =
-                    new ArrayList<>(OUTBOUND_BATCH_RECORDS);
             /**
              * 历史记录对象池预建容量：入站批 ≤1000 命令，实测每批约 1,500 条成交 / 930 条终态
              * （单笔 taker 可扫多档 maker，最坏可超过 2×）；池满时自动扩容。
@@ -1021,7 +1005,7 @@ public final class AeronOrderServer implements AutoCloseable {
                     new byte[OrderNotificationBatchCodec.MAX_ENVELOPE_LENGTH];
             final UnsafeBuffer notifyEncodeBuffer = new UnsafeBuffer(notifyEncodeBytes);
             /**
-             * 出站批次复用编码缓冲区：result/account/orderHistory/tradeHistory 直接编码到此
+             * 出站批次复用编码缓冲区：account/orderHistory/tradeHistory 直接编码到此
              * 再 offer（与 notify 复用缓冲同模式），128 KiB 起步按需扩容，不产生每批 byte[]。
              */
             static final int OUTBOUND_ENCODE_INITIAL_CAPACITY = 131_072;
@@ -1046,7 +1030,6 @@ public final class AeronOrderServer implements AutoCloseable {
         private final int slot;
         private final Subscription insertSubscription;
         private final Subscription updateSubscription;
-        private final Publication resultPublication;
         private final Publication orderHistoryPublication;
         private final Publication tradeHistoryPublication;
         private final Publication accountFreezeWalPublication;
@@ -1087,7 +1070,6 @@ public final class AeronOrderServer implements AutoCloseable {
                 int slot,
                 Subscription insertSubscription,
                 Subscription updateSubscription,
-                Publication resultPublication,
                 Publication orderHistoryPublication,
                 Publication tradeHistoryPublication,
                 Publication accountFreezeWalPublication,
@@ -1102,7 +1084,6 @@ public final class AeronOrderServer implements AutoCloseable {
             this.slot = slot;
             this.insertSubscription = insertSubscription;
             this.updateSubscription = updateSubscription;
-            this.resultPublication = resultPublication;
             this.orderHistoryPublication = orderHistoryPublication;
             this.tradeHistoryPublication = tradeHistoryPublication;
             this.accountFreezeWalPublication = accountFreezeWalPublication;
@@ -1117,7 +1098,7 @@ public final class AeronOrderServer implements AutoCloseable {
             this.updateLane = new LaneBuffers("update", historySink);
             this.lanes = new OrderSlotLaneExecutor(slot);
             this.service = new OrderServiceImpl(
-                    this, this, engineSpecs, this, this, this, this);
+                    this, engineSpecs, this, this, this, this);
         }
 
         void start() {
@@ -1228,10 +1209,6 @@ public final class AeronOrderServer implements AutoCloseable {
 
         int updateRequestStreamId() {
             return updateSubscription.streamId();
-        }
-
-        int resultStreamId() {
-            return resultPublication.streamId();
         }
 
         int orderHistoryStreamId() {
@@ -1345,16 +1322,8 @@ public final class AeronOrderServer implements AutoCloseable {
             lane.cancelTiming.flushTo(cancelTiming);
         }
 
-        /** 两条线各自把本批次的结果帧、历史事件和 freeze/settle 账单推送到对应队列。 */
+        /** 两条线各自把本批次的历史事件和 freeze/settle 账单推送到对应队列。 */
         private void finishLane(LaneBuffers lane, OrderSlotBatchCodec.DecodedBatch batch) {
-            try {
-                offerResultBatches(lane);
-            } catch (RuntimeException e) {
-                decodeErrors.incrementAndGet();
-                LOG.log(Level.ERROR,
-                        "order slot {0} {1}: failed to offer result batch",
-                        slot, lane.name, e);
-            }
             try {
                 // 委托通知优先于历史/行情等下游队列发送：延迟口径只关心用户收到状态通知的这段时间，
                 // 下发等待或历史/持久化下游背压不能排在下单通知前面。
@@ -1457,24 +1426,6 @@ public final class AeronOrderServer implements AutoCloseable {
                 LOG.log(Level.ERROR,
                         "order slot {0}: failed to process batched ingress message",
                         slot, e);
-            }
-        }
-
-        /** 结果记录按当前入站批次的产生顺序收集，批次结束后整批直接编码并 offer 到本 Slot 的 Gateway 结果流。 */
-        private void offerResultBatches(LaneBuffers lane) {
-            try {
-                int total = lane.results.size();
-                for (int from = 0; from < total; from += OUTBOUND_BATCH_RECORDS) {
-                    int to = Math.min(total, from + OUTBOUND_BATCH_RECORDS);
-                    int needed = OrderResultBatchCodec.encodedResultsLength(
-                            lane.results, from, to);
-                    byte[] target = ensureOutboundBuffer(lane, needed);
-                    int length = OrderResultBatchCodec.encodeResultsInto(
-                            lane.results, from, to, target);
-                    offerDirect(resultPublication, lane.outboundEncodeBuffer, length, lane);
-                }
-            } finally {
-                lane.results.clear();
             }
         }
 
@@ -1844,12 +1795,6 @@ public final class AeronOrderServer implements AutoCloseable {
         }
 
         @Override
-        public void onOrderResult(long correlationId, OrderResult result) {
-            currentLane().results.add(
-                    new OrderRpcCodec.CorrelatedResult(correlationId, result));
-        }
-
-        @Override
         public boolean enabled() {
             return historySink.enabled();
         }
@@ -1933,7 +1878,7 @@ public final class AeronOrderServer implements AutoCloseable {
         }
 
         /**
-         * 无法形成 OrderRecord 的请求级拒单（下单校验失败等）：由出口直接构建 REJECTED
+         * 无法形成 OrderRecord 的请求级拒单（下单校验失败、撤单拒绝等）：由出口直接构建 REJECTED
          * 通知消息存入本批次结果集（调用方不再构造通知记录）。
          */
         @Override
@@ -2194,11 +2139,6 @@ public final class AeronOrderServer implements AutoCloseable {
             }
             try {
                 updateSubscription.close();
-            } catch (RuntimeException ignored) {
-                // best effort
-            }
-            try {
-                resultPublication.close();
             } catch (RuntimeException ignored) {
                 // best effort
             }

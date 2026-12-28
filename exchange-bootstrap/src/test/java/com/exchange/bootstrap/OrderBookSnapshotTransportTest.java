@@ -63,13 +63,11 @@ class OrderBookSnapshotTransportTest {
         OrderBookSnapshotCache cache = new OrderBookSnapshotCache();
         List<OrderBookSnapshot> received = new CopyOnWriteArrayList<>();
         AtomicLong freezeBatches = new AtomicLong();
-        AtomicLong resultBatches = new AtomicLong();
         AtomicLong settleRecords = new AtomicLong();
         AeronOrderServer server = null;
         OrderBookSnapshotConsumer consumer = null;
         Subscription freezeSubscription = null;
         Subscription settleSubscription = null;
-        Subscription resultSubscription = null;
         Subscription orderHistorySubscription = null;
         Subscription tradeHistorySubscription = null;
         Subscription marketDataSubscription = null;
@@ -80,8 +78,6 @@ class OrderBookSnapshotTransportTest {
                     CHANNEL, settings.accountFreezeWalStream());
             settleSubscription = aeron.addSubscription(
                     CHANNEL, settings.accountSettleWalStream());
-            resultSubscription = aeron.addSubscription(
-                    CHANNEL, settings.orderReplyStream(SLOT));
             orderHistorySubscription = aeron.addSubscription(
                     CHANNEL, settings.orderHistoryStream(SLOT));
             tradeHistorySubscription = aeron.addSubscription(
@@ -94,20 +90,16 @@ class OrderBookSnapshotTransportTest {
                     (buffer, offset, length, header) -> freezeBatches.incrementAndGet());
             FragmentAssembler settleAssembler = new FragmentAssembler(
                     (buffer, offset, length, header) -> settleRecords.incrementAndGet());
-            FragmentAssembler resultAssembler = new FragmentAssembler(
-                    (buffer, offset, length, header) -> resultBatches.incrementAndGet());
             FragmentAssembler ignore = new FragmentAssembler(
                     (buffer, offset, length, header) -> { });
             Subscription freezeSub = freezeSubscription;
             Subscription settleSub = settleSubscription;
-            Subscription resultSub = resultSubscription;
             Subscription orderHistorySub = orderHistorySubscription;
             Subscription tradeHistorySub = tradeHistorySubscription;
             Subscription marketDataSub = marketDataSubscription;
             Runnable pollAll = () -> {
                 freezeSub.poll(freezeAssembler, 256);
                 settleSub.poll(settleAssembler, 256);
-                resultSub.poll(resultAssembler, 64);
                 orderHistorySub.poll(ignore, 64);
                 tradeHistorySub.poll(ignore, 64);
                 marketDataSub.poll(ignore, 64);
@@ -151,7 +143,7 @@ class OrderBookSnapshotTransportTest {
                     freezeAck(103L, 50_003L)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return received.size() >= 1 && resultBatches.get() >= 1L;
+                return received.size() >= 1 && settleRecords.get() >= 1L;
             }, 5_000L, "order book snapshot after resting sells");
 
             OrderBookSnapshot first = received.get(0);
@@ -174,11 +166,11 @@ class OrderBookSnapshotTransportTest {
             long freezeBeforeBuy = freezeBatches.get();
             sendInsert.accept(List.of(newOrder(201L, 60_001L, Side.BUY, 100L, 4L)));
             awaitCounterAbove(freezeBatches, freezeBeforeBuy, pollAll, "taker buy frozen");
-            long resultsBeforeBuy = resultBatches.get();
+            long settleBeforeBuy = settleRecords.get();
             sendUpdate.accept(List.of(freezeAck(201L, 60_001L)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return received.size() >= 2 && resultBatches.get() > resultsBeforeBuy;
+                return received.size() >= 2 && settleRecords.get() > settleBeforeBuy;
             }, 5_000L, "order book snapshot after taker fill");
 
             OrderBookSnapshot second = received.get(1);
@@ -198,7 +190,6 @@ class OrderBookSnapshotTransportTest {
                 server.close();
             }
             closeQuietly(consumer);
-            closeQuietly(resultSubscription);
             closeQuietly(orderHistorySubscription);
             closeQuietly(tradeHistorySubscription);
             closeQuietly(marketDataSubscription);

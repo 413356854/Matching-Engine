@@ -354,4 +354,53 @@ class AccountCommandBatchCodecTest {
     private static int compareBytes(byte[] left, byte[] right) {
         return Arrays.compareUnsigned(left, right);
     }
+
+    @Test
+    void decodedViewMatchesDecodeBatchAndIgnoresReusedBufferTail() {
+        AccountCommandBatchCodec.Source source = new AccountCommandBatchCodec.Source(
+                1, OrderSlotBatchCodec.Lane.UPDATE, 120L);
+        byte[] encoded = AccountCommandBatchCodec.encodeFreezeCommands(
+                List.of(
+                        new AccountCommandCodec.Freeze(101L, 1L, 11L, 1, 2, 1_000L),
+                        new AccountCommandCodec.Release(101L, 1L, 2, 400L)),
+                source);
+        byte[] buffer = new byte[AccountCommandBatchCodec.MAX_ENVELOPE_LENGTH];
+        System.arraycopy(encoded, 0, buffer, 0, encoded.length);
+        Arrays.fill(buffer, encoded.length, encoded.length + 16, (byte) 0x5A);
+        AccountCommandBatchCodec.DecodedView view = new AccountCommandBatchCodec.DecodedView();
+
+        assertThat(view.decode(buffer, encoded.length)).isSameAs(view);
+        assertThat(view.count()).isEqualTo(2);
+        assertThat(view.hasSource()).isTrue();
+        assertThat(view.sourceOrderSlot()).isEqualTo(1);
+        assertThat(view.sourceLane()).isEqualTo(OrderSlotBatchCodec.Lane.UPDATE);
+        assertThat(view.sourceSequence()).isEqualTo(120L);
+        assertThat(AccountCommandCodec.decode(buffer, view.offset(0), view.length(0)))
+                .isEqualTo(AccountCommandCodec.decode(AccountCommandBatchCodec.decode(encoded).get(0)));
+        assertThat(AccountCommandCodec.decode(buffer, view.offset(1), view.length(1)))
+                .isEqualTo(AccountCommandCodec.decode(AccountCommandBatchCodec.decode(encoded).get(1)));
+
+        // v1 批次无来源；isBatch 按实际长度判断，忽略复用缓冲尾部残留。
+        byte[] v1 = AccountCommandBatchCodec.encode(List.of(FREEZE));
+        System.arraycopy(v1, 0, buffer, 0, v1.length);
+        assertThat(AccountCommandBatchCodec.isBatch(buffer, v1.length)).isTrue();
+        assertThat(AccountCommandBatchCodec.isBatch(buffer, 3)).isFalse();
+        assertThat(view.decode(buffer, v1.length).hasSource()).isFalse();
+        assertThat(view.count()).isEqualTo(1);
+
+        // 与 decodeBatch 一致：截断/尾部多余/非法来源均拒绝。
+        assertThatThrownBy(() -> view.decode(encoded, encoded.length - 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        byte[] trailing = Arrays.copyOf(encoded, encoded.length + 1);
+        assertThatThrownBy(() -> view.decode(trailing, trailing.length))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("trailing");
+        byte[] badLane = encoded.clone();
+        badLane[10] = 9;
+        assertThatThrownBy(() -> view.decode(badLane, badLane.length))
+                .isInstanceOf(IllegalArgumentException.class);
+        byte[] sourceOnly = Arrays.copyOf(encoded, 6 + Integer.BYTES + 1 + Long.BYTES);
+        assertThatThrownBy(() -> view.decode(sourceOnly, sourceOnly.length))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

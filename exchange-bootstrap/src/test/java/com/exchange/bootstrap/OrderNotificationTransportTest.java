@@ -63,12 +63,10 @@ class OrderNotificationTransportTest {
         AeronSettings settings = new AeronSettings(aeronDir, CHANNEL, topology);
         List<OrderNotificationRecord> received = new CopyOnWriteArrayList<>();
         AtomicLong freezeBatches = new AtomicLong();
-        AtomicLong resultBatches = new AtomicLong();
         AeronOrderServer server = null;
         OrderNotificationConsumer consumer = null;
         Subscription freezeSubscription = null;
         Subscription settleSubscription = null;
-        Subscription resultSubscription = null;
         Subscription orderHistorySubscription = null;
         Subscription tradeHistorySubscription = null;
         Subscription marketDataSubscription = null;
@@ -79,8 +77,6 @@ class OrderNotificationTransportTest {
                     CHANNEL, settings.accountFreezeWalStream());
             settleSubscription = aeron.addSubscription(
                     CHANNEL, settings.accountSettleWalStream());
-            resultSubscription = aeron.addSubscription(
-                    CHANNEL, settings.orderReplyStream(SLOT));
             orderHistorySubscription = aeron.addSubscription(
                     CHANNEL, settings.orderHistoryStream(SLOT));
             tradeHistorySubscription = aeron.addSubscription(
@@ -96,20 +92,16 @@ class OrderNotificationTransportTest {
                             freezeBatches.incrementAndGet();
                         }
                     });
-            FragmentAssembler resultAssembler = new FragmentAssembler(
-                    (buffer, offset, length, header) -> resultBatches.incrementAndGet());
             FragmentAssembler ignore = new FragmentAssembler(
                     (buffer, offset, length, header) -> { });
             Subscription freezeSub = freezeSubscription;
             Subscription settleSub = settleSubscription;
-            Subscription resultSub = resultSubscription;
             Subscription orderHistorySub = orderHistorySubscription;
             Subscription tradeHistorySub = tradeHistorySubscription;
             Subscription marketDataSub = marketDataSubscription;
             Runnable pollAll = () -> {
                 freezeSub.poll(freezeAssembler, 256);
                 settleSub.poll(ignore, 256);
-                resultSub.poll(resultAssembler, 64);
                 orderHistorySub.poll(ignore, 64);
                 tradeHistorySub.poll(ignore, 64);
                 marketDataSub.poll(ignore, 64);
@@ -140,11 +132,10 @@ class OrderNotificationTransportTest {
             // ① freezeAck 成功：收集 NEW 下单成功通知。
             sendInsert.accept(List.of(newOrder(101L, 50_001L, Side.SELL, 100L, 5L)));
             awaitCounter(freezeBatches, 1L, pollAll, "sell frozen");
-            long resultsBefore = resultBatches.get();
             sendUpdate.accept(List.of(freezeAck(101L, 50_001L, AsyncAccountPort.OK)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultBatches.get() > resultsBefore && findLatest(received, 101L) != null;
+                return findLatest(received, 101L) != null;
             }, 5_000L, "accepted notification for 101");
             OrderNotificationRecord accepted = findLatest(received, 101L);
             assertThat(accepted.userId()).isEqualTo(50_001L);
@@ -164,13 +155,11 @@ class OrderNotificationTransportTest {
             // ② freezeAck 失败：收集 REJECTED + 失败原因。
             sendInsert.accept(List.of(newOrder(102L, 50_002L, Side.SELL, 100L, 2L)));
             awaitCounterAbove(freezeBatches, 1L, pollAll, "second sell frozen");
-            long rejectedResultsBefore = resultBatches.get();
             sendUpdate.accept(List.of(freezeAck(
                     102L, 50_002L, AsyncAccountPort.INSUFFICIENT_FUNDS)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultBatches.get() > rejectedResultsBefore
-                        && findLatest(received, 102L) != null;
+                return findLatest(received, 102L) != null;
             }, 5_000L, "rejected notification for 102");
             OrderNotificationRecord rejected = findLatest(received, 102L);
             assertThat(rejected.status()).isEqualTo(OrderStatus.REJECTED.code());
@@ -183,13 +172,11 @@ class OrderNotificationTransportTest {
             //    taker 与 maker 各产生一条最终状态通知。
             sendInsert.accept(List.of(newOrder(201L, 60_001L, Side.BUY, 100L, 4L)));
             awaitCounterAbove(freezeBatches, 2L, pollAll, "buy frozen");
-            long matchResultsBefore = resultBatches.get();
             int receivedBeforeMatch = received.size();
             sendUpdate.accept(List.of(freezeAck(201L, 60_001L, AsyncAccountPort.OK)));
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultBatches.get() > matchResultsBefore
-                        && received.size() >= receivedBeforeMatch + 2
+                return received.size() >= receivedBeforeMatch + 2
                         && received.stream()
                                 .filter(r -> r.orderId() == 201L)
                                 .findAny().isPresent();
@@ -228,7 +215,6 @@ class OrderNotificationTransportTest {
                 server.close();
             }
             closeQuietly(consumer);
-            closeQuietly(resultSubscription);
             closeQuietly(orderHistorySubscription);
             closeQuietly(tradeHistorySubscription);
             closeQuietly(marketDataSubscription);
@@ -250,11 +236,9 @@ class OrderNotificationTransportTest {
         SlotStreamTopology topology = SlotStreamTopology.defaults();
         AeronSettings settings = new AeronSettings(aeronDir, CHANNEL, topology);
         AtomicLong freezeBatches = new AtomicLong();
-        AtomicLong resultBatches = new AtomicLong();
         AeronOrderServer server = null;
         Subscription freezeSubscription = null;
         Subscription settleSubscription = null;
-        Subscription resultSubscription = null;
         Subscription orderHistorySubscription = null;
         Subscription tradeHistorySubscription = null;
         Subscription marketDataSubscription = null;
@@ -265,8 +249,6 @@ class OrderNotificationTransportTest {
                     CHANNEL, settings.accountFreezeWalStream());
             settleSubscription = aeron.addSubscription(
                     CHANNEL, settings.accountSettleWalStream());
-            resultSubscription = aeron.addSubscription(
-                    CHANNEL, settings.orderReplyStream(SLOT));
             orderHistorySubscription = aeron.addSubscription(
                     CHANNEL, settings.orderHistoryStream(SLOT));
             tradeHistorySubscription = aeron.addSubscription(
@@ -281,20 +263,16 @@ class OrderNotificationTransportTest {
                             freezeBatches.incrementAndGet();
                         }
                     });
-            FragmentAssembler resultAssembler = new FragmentAssembler(
-                    (buffer, offset, length, header) -> resultBatches.incrementAndGet());
             FragmentAssembler ignore = new FragmentAssembler(
                     (buffer, offset, length, header) -> { });
             Subscription freezeSub = freezeSubscription;
             Subscription settleSub = settleSubscription;
-            Subscription resultSub = resultSubscription;
             Subscription orderHistorySub = orderHistorySubscription;
             Subscription tradeHistorySub = tradeHistorySubscription;
             Subscription marketDataSub = marketDataSubscription;
             Runnable pollAll = () -> {
                 freezeSub.poll(freezeAssembler, 256);
                 settleSub.poll(ignore, 256);
-                resultSub.poll(resultAssembler, 64);
                 orderHistorySub.poll(ignore, 64);
                 tradeHistorySub.poll(ignore, 64);
                 marketDataSub.poll(ignore, 64);
@@ -315,14 +293,12 @@ class OrderNotificationTransportTest {
             sendBatch(insertInput, OrderSlotBatchCodec.Lane.INSERT, nextSequence,
                     List.of(newOrder(301L, 70_001L, Side.SELL, 100L, 10L)));
             awaitCounter(freezeBatches, 1L, pollAll, "sell frozen without notification subscriber");
-            long resultsBefore = resultBatches.get();
             sendBatch(updateInput, OrderSlotBatchCodec.Lane.UPDATE, nextSequence,
                     List.of(freezeAck(301L, 70_001L, AsyncAccountPort.OK)));
             // 通知队列无订阅者时 offer 立即返回 NOT_CONNECTED 并丢弃，update 线程不被阻塞。
             TestAwait.until(() -> {
                 pollAll.run();
-                return resultBatches.get() > resultsBefore
-                        && startedServer.orderNotifyDroppedCount(SLOT) > 0L;
+                return startedServer.orderNotifyDroppedCount(SLOT) > 0L;
             }, 5_000L, "order processed and notification dropped");
             assertThat(startedServer.orderNotifySentCount(SLOT)).isZero();
             assertThat(startedServer.droppedMessageCount(SLOT)).isZero();
@@ -332,7 +308,6 @@ class OrderNotificationTransportTest {
             if (server != null) {
                 server.close();
             }
-            closeQuietly(resultSubscription);
             closeQuietly(orderHistorySubscription);
             closeQuietly(tradeHistorySubscription);
             closeQuietly(marketDataSubscription);
