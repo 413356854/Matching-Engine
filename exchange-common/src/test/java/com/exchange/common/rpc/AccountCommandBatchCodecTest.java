@@ -173,6 +173,114 @@ class AccountCommandBatchCodecTest {
     }
 
     @Test
+    void encodeSettleCommandsIntoReusesTargetBufferAndSupportsSubrange() {
+        AccountCommandCodec.Release firstRelease = new AccountCommandCodec.Release(
+                101L, 1L, 2, 400L);
+        AccountCommandCodec.SettleFill fill = new AccountCommandCodec.SettleFill(
+                101L, 7L, 1L, 2, 1_000L, 1, 5L);
+        AccountCommandCodec.Release lastRelease = new AccountCommandCodec.Release(
+                202L, 2L, 1, 5L);
+        List<AccountCommandCodec.Command> commands =
+                List.of(firstRelease, fill, lastRelease);
+        AccountCommandBatchCodec.Source source = new AccountCommandBatchCodec.Source(
+                1, OrderSlotBatchCodec.Lane.UPDATE, 77L);
+        byte[] expected = AccountCommandBatchCodec.encodeSettleCommands(
+                commands.subList(1, 3), source);
+        int needed = AccountCommandBatchCodec.settleCommandsLength(commands, 1, 3, source);
+        assertThat(needed).isEqualTo(expected.length);
+        assertThat(AccountCommandBatchCodec.MAX_ENVELOPE_LENGTH)
+                .isEqualTo(AccountCommandBatchCodec.SOURCE_HEADER_LENGTH
+                        + AccountCommandBatchCodec.MAX_RECORDS
+                                * (AccountCommandBatchCodec.RECORD_HEADER_LENGTH
+                                        + AccountCommandCodec.SETTLE_FILL_LENGTH));
+        byte[] buffer = new byte[needed + 4];
+        Arrays.fill(buffer, (byte) 0x5A);
+
+        int length = AccountCommandBatchCodec.encodeSettleCommandsInto(
+                commands, 1, 3, source, buffer);
+
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(Arrays.copyOf(buffer, length)).isEqualTo(expected);
+        assertThat(buffer[length]).isEqualTo((byte) 0x5A);
+        AccountCommandBatchCodec.DecodedBatch decoded = AccountCommandBatchCodec.decodeBatch(
+                Arrays.copyOf(buffer, length));
+        assertThat(decoded.source()).isEqualTo(source);
+        assertThat(decoded.commands()).hasSize(2);
+        assertThat(AccountCommandCodec.decode(decoded.commands().get(0))).isEqualTo(fill);
+        assertThat(AccountCommandCodec.decode(decoded.commands().get(1)))
+                .isEqualTo(lastRelease);
+
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleCommandsInto(
+                commands, 1, 3, source, new byte[length - 1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleCommandsInto(
+                commands, 1, 3, source, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleCommandsInto(
+                commands, -1, 2, source, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleCommandsInto(
+                commands, 2, 1, source, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleCommandsInto(
+                commands, 0, 4, source, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleCommandsInto(
+                Arrays.asList(fill, null), 0, 2, source, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AccountCommandBatchCodec.settleCommandsLength(
+                List.of(new AccountCommandCodec.Freeze(
+                        101L, 1L, 11L, 1, 2, 1_000L)), 0, 1, source))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("release/settle-fill");
+    }
+
+    @Test
+    void encodeFreezeCommandsIntoReusesTargetBufferAndSupportsSubrange() {
+        AccountCommandCodec.Freeze freeze = new AccountCommandCodec.Freeze(
+                101L, 1L, 11L, 1, 2, 1_000L);
+        AccountCommandCodec.Release release = new AccountCommandCodec.Release(
+                101L, 1L, 2, 400L);
+        AccountCommandCodec.Freeze secondFreeze = new AccountCommandCodec.Freeze(
+                202L, 2L, 12L, 1, 2, 2_000L);
+        List<AccountCommandCodec.Command> commands = List.of(freeze, release, secondFreeze);
+        byte[] expected = AccountCommandBatchCodec.encodeFreezeCommands(
+                List.of(release, secondFreeze));
+        int needed = AccountCommandBatchCodec.freezeCommandsLength(commands, 1, 3, null);
+        assertThat(needed).isEqualTo(expected.length);
+        byte[] buffer = new byte[needed + 4];
+        Arrays.fill(buffer, (byte) 0x5A);
+
+        int length = AccountCommandBatchCodec.encodeFreezeCommandsInto(
+                commands, 1, 3, null, buffer);
+
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(Arrays.copyOf(buffer, length)).isEqualTo(expected);
+        assertThat(buffer[length]).isEqualTo((byte) 0x5A);
+        AccountCommandBatchCodec.DecodedBatch decoded = AccountCommandBatchCodec.decodeBatch(
+                Arrays.copyOf(buffer, length));
+        assertThat(decoded.source()).isNull();
+        assertThat(AccountCommandCodec.decode(decoded.commands().get(0))).isEqualTo(release);
+        assertThat(AccountCommandCodec.decode(decoded.commands().get(1)))
+                .isEqualTo(secondFreeze);
+
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeFreezeCommandsInto(
+                commands, 1, 3, null, new byte[length - 1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> AccountCommandBatchCodec.encodeFreezeCommandsInto(
+                commands, 0, 0, null, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AccountCommandBatchCodec.freezeCommandsLength(
+                List.of(new AccountCommandCodec.SettleFill(
+                        101L, 7L, 1L, 2, 1_000L, 1, 5L)), 0, 1, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("freeze/release");
+    }
+
+    @Test
     void encodeSettleFillsRejectsEmptyOrNullInput() {
         assertThatThrownBy(() -> AccountCommandBatchCodec.encodeSettleFills(null))
                 .isInstanceOf(IllegalArgumentException.class);

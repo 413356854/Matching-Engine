@@ -1020,6 +1020,13 @@ public final class AeronOrderServer implements AutoCloseable {
             final byte[] notifyEncodeBytes =
                     new byte[OrderNotificationBatchCodec.MAX_ENVELOPE_LENGTH];
             final UnsafeBuffer notifyEncodeBuffer = new UnsafeBuffer(notifyEncodeBytes);
+            /**
+             * 出站批次复用编码缓冲区：result/account/orderHistory/tradeHistory 直接编码到此
+             * 再 offer（与 notify 复用缓冲同模式），128 KiB 起步按需扩容，不产生每批 byte[]。
+             */
+            static final int OUTBOUND_ENCODE_INITIAL_CAPACITY = 131_072;
+            byte[] outboundEncodeBytes = new byte[OUTBOUND_ENCODE_INITIAL_CAPACITY];
+            UnsafeBuffer outboundEncodeBuffer = new UnsafeBuffer(outboundEncodeBytes);
             final AtomicLong records = new AtomicLong();
             final LongAdder loopBusyNanos = new LongAdder();
             final LongAdder loopIdleNanos = new LongAdder();
@@ -1456,11 +1463,15 @@ public final class AeronOrderServer implements AutoCloseable {
         /** 结果记录按当前入站批次的产生顺序收集，批次结束后整批直接编码并 offer 到本 Slot 的 Gateway 结果流。 */
         private void offerResultBatches(LaneBuffers lane) {
             try {
-                for (int from = 0; from < lane.results.size(); from += OUTBOUND_BATCH_RECORDS) {
-                    int to = Math.min(lane.results.size(), from + OUTBOUND_BATCH_RECORDS);
-                    byte[] envelope = OrderResultBatchCodec.encodeResults(
-                            lane.results.subList(from, to));
-                    offer(resultPublication, envelope, lane);
+                int total = lane.results.size();
+                for (int from = 0; from < total; from += OUTBOUND_BATCH_RECORDS) {
+                    int to = Math.min(total, from + OUTBOUND_BATCH_RECORDS);
+                    int needed = OrderResultBatchCodec.encodedResultsLength(
+                            lane.results, from, to);
+                    byte[] target = ensureOutboundBuffer(lane, needed);
+                    int length = OrderResultBatchCodec.encodeResultsInto(
+                            lane.results, from, to, target);
+                    offerDirect(resultPublication, lane.outboundEncodeBuffer, length, lane);
                 }
             } finally {
                 lane.results.clear();
@@ -1508,16 +1519,18 @@ public final class AeronOrderServer implements AutoCloseable {
                 return;
             }
             try {
-                for (int from = 0; from < lane.orderHistory.size();
+                int total = lane.orderHistory.size();
+                for (int from = 0; from < total;
                         from += OrderHistoryBatchCodec.MAX_RECORDS) {
-                    int to = Math.min(lane.orderHistory.size(),
-                            from + OrderHistoryBatchCodec.MAX_RECORDS);
-                    byte[] envelope = OrderHistoryBatchCodec.encode(
-                            slot, lane.orderHistory.subList(from, to));
-                    offer(orderHistoryPublication, envelope, lane);
+                    int to = Math.min(total, from + OrderHistoryBatchCodec.MAX_RECORDS);
+                    int needed = OrderHistoryBatchCodec.encodedLength(to - from);
+                    byte[] target = ensureOutboundBuffer(lane, needed);
+                    int length = OrderHistoryBatchCodec.encode(
+                            slot, lane.orderHistory, from, to, target);
+                    offerDirect(orderHistoryPublication, lane.outboundEncodeBuffer, length, lane);
                 }
             } finally {
-                // encode 已把字段拷入 byte[] / 回放输出只保留 envelope 字节，记录可整批归还池。
+                // encode 已把字段写入复用缓冲 / 回放输出保留独立拷贝，记录可整批归还池。
                 lane.orderHistory.clear();
                 lane.orderHistoryPool.reset();
             }
@@ -1601,13 +1614,15 @@ public final class AeronOrderServer implements AutoCloseable {
                 return;
             }
             try {
-                for (int from = 0; from < lane.tradeHistory.size();
+                int total = lane.tradeHistory.size();
+                for (int from = 0; from < total;
                         from += TradeHistoryBatchCodec.MAX_RECORDS) {
-                    int to = Math.min(lane.tradeHistory.size(),
-                            from + TradeHistoryBatchCodec.MAX_RECORDS);
-                    byte[] envelope = TradeHistoryBatchCodec.encode(
-                            slot, lane.tradeHistory.subList(from, to));
-                    offer(tradeHistoryPublication, envelope, lane);
+                    int to = Math.min(total, from + TradeHistoryBatchCodec.MAX_RECORDS);
+                    int needed = TradeHistoryBatchCodec.encodedLength(to - from);
+                    byte[] target = ensureOutboundBuffer(lane, needed);
+                    int length = TradeHistoryBatchCodec.encode(
+                            slot, lane.tradeHistory, from, to, target);
+                    offerDirect(tradeHistoryPublication, lane.outboundEncodeBuffer, length, lane);
                 }
             } finally {
                 // 必须在 offerMarketDataTicks（读 tradeHistory 字段）与 encode 都完成后才归还池。
@@ -1618,18 +1633,22 @@ public final class AeronOrderServer implements AutoCloseable {
 
         /**
          * insert 线冻结账单在回调阶段只收集 Freeze 记录，offer 阶段把本批记录直接编码进
-         * 批次信封发到 Account Freeze WAL 3100；每批最多 1000 条命令。
+         * 复用缓冲的批次信封发到 Account Freeze WAL 3100；每批最多 1000 条命令。
          */
         private void offerFreezeCommandBatches(
                 LaneBuffers lane, OrderSlotBatchCodec.DecodedBatch batch) {
             AccountCommandBatchCodec.Source source = new AccountCommandBatchCodec.Source(
                     slot, batch.lane(), batch.sequence());
-            for (int from = 0; from < lane.accountCommands.size();
+            int total = lane.accountCommands.size();
+            for (int from = 0; from < total;
                     from += OUTBOUND_BATCH_RECORDS) {
-                int to = Math.min(lane.accountCommands.size(), from + OUTBOUND_BATCH_RECORDS);
-                byte[] envelope = AccountCommandBatchCodec.encodeFreezeCommands(
-                        lane.accountCommands.subList(from, to), source);
-                offer(accountFreezeWalPublication, envelope, lane);
+                int to = Math.min(total, from + OUTBOUND_BATCH_RECORDS);
+                int needed = AccountCommandBatchCodec.freezeCommandsLength(
+                        lane.accountCommands, from, to, source);
+                byte[] target = ensureOutboundBuffer(lane, needed);
+                int length = AccountCommandBatchCodec.encodeFreezeCommandsInto(
+                        lane.accountCommands, from, to, source, target);
+                offerDirect(accountFreezeWalPublication, lane.outboundEncodeBuffer, length, lane);
             }
         }
 
@@ -1641,12 +1660,16 @@ public final class AeronOrderServer implements AutoCloseable {
                 LaneBuffers lane, OrderSlotBatchCodec.DecodedBatch batch) {
             AccountCommandBatchCodec.Source source = new AccountCommandBatchCodec.Source(
                     slot, batch.lane(), batch.sequence());
-            for (int from = 0; from < lane.accountCommands.size();
+            int total = lane.accountCommands.size();
+            for (int from = 0; from < total;
                     from += OUTBOUND_BATCH_RECORDS) {
-                int to = Math.min(lane.accountCommands.size(), from + OUTBOUND_BATCH_RECORDS);
-                byte[] envelope = AccountCommandBatchCodec.encodeSettleCommands(
-                        lane.accountCommands.subList(from, to), source);
-                offer(accountSettleWalPublication, envelope, lane);
+                int to = Math.min(total, from + OUTBOUND_BATCH_RECORDS);
+                int needed = AccountCommandBatchCodec.settleCommandsLength(
+                        lane.accountCommands, from, to, source);
+                byte[] target = ensureOutboundBuffer(lane, needed);
+                int length = AccountCommandBatchCodec.encodeSettleCommandsInto(
+                        lane.accountCommands, from, to, source, target);
+                offerDirect(accountSettleWalPublication, lane.outboundEncodeBuffer, length, lane);
             }
         }
 
@@ -2103,6 +2126,44 @@ public final class AeronOrderServer implements AutoCloseable {
             sendBuffer.putBytes(0, payload, 0, payload.length);
             while (running) {
                 long result = publication.offer(sendBuffer, 0, payload.length);
+                if (result >= 0L) {
+                    return true;
+                }
+                if (result == Publication.CLOSED) {
+                    dropped.incrementAndGet();
+                    return false;
+                }
+                // 背压：短暂 park 后无限重试，等待下游恢复；不设超时，保证消息最终发出。
+                LockSupport.parkNanos(100_000L);
+            }
+            dropped.incrementAndGet();
+            return false;
+        }
+
+        /** 返回容量至少 {@code required} 的 lane 复用出站编码缓冲；不足时扩容并重建 UnsafeBuffer 视图。 */
+        private static byte[] ensureOutboundBuffer(LaneBuffers lane, int required) {
+            if (lane.outboundEncodeBytes.length < required) {
+                lane.outboundEncodeBytes = new byte[required];
+                lane.outboundEncodeBuffer = new UnsafeBuffer(lane.outboundEncodeBytes);
+            }
+            return lane.outboundEncodeBytes;
+        }
+
+        /**
+         * 直接 offer 已编码在 lane 复用缓冲中的批次信封（不再拷贝到 sendBuffer）。
+         * 回放路径必须保留独立副本（复用缓冲下一批会被覆盖）；正常路径 Aeron offer 同步拷贝。
+         */
+        private boolean offerDirect(
+                Publication publication, UnsafeBuffer payload, int length, LaneBuffers lane) {
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            if (replayOutput != null) {
+                byte[] copy = new byte[length];
+                payload.getBytes(0, copy, 0, length);
+                replayOutput.accept(new AeronReplayOutput(slot, publication, copy, false));
+                return true;
+            }
+            while (running) {
+                long result = publication.offer(payload, 0, length);
                 if (result >= 0L) {
                     return true;
                 }

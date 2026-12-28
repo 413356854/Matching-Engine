@@ -30,6 +30,8 @@ public final class OrderHistoryBatchCodec {
     public static final int HEADER_LENGTH = Integer.BYTES + Short.BYTES + Integer.BYTES + Integer.BYTES;
     public static final int RECORD_LENGTH = 2 * Long.BYTES + Integer.BYTES + 2 + 6 * Long.BYTES;
     public static final int MAX_RECORDS = BatchLimits.BATCH_MAX_RECORDS;
+    /** 单帧最大信封字节数（{@code HEADER_LENGTH + MAX_RECORDS × RECORD_LENGTH}）。 */
+    public static final int MAX_ENVELOPE_LENGTH = HEADER_LENGTH + MAX_RECORDS * RECORD_LENGTH;
 
     private OrderHistoryBatchCodec() {
     }
@@ -53,19 +55,57 @@ public final class OrderHistoryBatchCodec {
         }
     }
 
+    /** 单条记录数对应的信封字节数。 */
+    public static int encodedLength(int recordCount) {
+        return HEADER_LENGTH + RECORD_LENGTH * recordCount;
+    }
+
     public static byte[] encode(int slot, List<OrderHistoryRecord> records) {
         Batch batch = new Batch(slot, records);
-        long encodedBytes = HEADER_LENGTH + (long) RECORD_LENGTH * batch.records().size();
-        if (encodedBytes > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("order history batch too large: " + encodedBytes);
+        byte[] bytes = new byte[encodedLength(batch.records().size())];
+        encode(slot, batch.records(), 0, batch.records().size(), bytes);
+        return bytes;
+    }
+
+    /**
+     * 直接把 {@code records[from, to)} 编码到调用方复用缓冲区（不产生中间数组、不做列表拷贝），
+     * 字节与 {@link #encode(int, List)} 完全一致；返回写入长度。
+     */
+    public static int encode(
+            int slot,
+            List<OrderHistoryRecord> records,
+            int from,
+            int to,
+            byte[] target) {
+        if (slot < 0) {
+            throw new IllegalArgumentException("slot must be >= 0");
         }
-        byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        if (records == null) {
+            throw new IllegalArgumentException("records must not be null");
+        }
+        int count = to - from;
+        if (count <= 0 || from < 0 || to > records.size()) {
+            throw new IllegalArgumentException(
+                    "invalid order history batch range: from=" + from
+                            + " to=" + to + " size=" + records.size());
+        }
+        if (count > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "order history batch exceeds " + MAX_RECORDS + ": " + count);
+        }
+        int length = encodedLength(count);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "order history encode buffer too small: need=" + length
+                            + " available=" + (target == null ? 0 : target.length));
+        }
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
         out.putInt(MAGIC);
         out.putShort(VERSION);
-        out.putInt(batch.slot());
-        out.putInt(batch.records().size());
-        for (OrderHistoryRecord record : batch.records()) {
+        out.putInt(slot);
+        out.putInt(count);
+        for (int i = from; i < to; i++) {
+            OrderHistoryRecord record = records.get(i);
             if (record == null) {
                 throw new IllegalArgumentException("order history record must not be null");
             }
@@ -81,7 +121,7 @@ public final class OrderHistoryBatchCodec {
             out.putLong(record.createdAtMicros());
             out.putLong(record.updatedAtMicros());
         }
-        return bytes;
+        return length;
     }
 
     public static Batch decode(byte[] payload) {

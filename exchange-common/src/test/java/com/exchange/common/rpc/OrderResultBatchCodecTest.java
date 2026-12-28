@@ -67,6 +67,58 @@ class OrderResultBatchCodecTest {
     }
 
     @Test
+    void encodeResultsIntoReusesTargetBufferAndSupportsSubrange() {
+        com.exchange.common.api.TradeFill fill = new com.exchange.common.api.TradeFill(
+                501L, 3, 99L, 4L, 41L, 42L, (byte) 1);
+        OrderResult filled = new OrderResult(
+                true, (byte) 0, 41L, 301L, 3, (byte) 0, 99L, 10L, 4L, 6L,
+                (byte) 1, List.of(fill, fill));
+        List<OrderRpcCodec.CorrelatedResult> records = List.of(
+                new OrderRpcCodec.CorrelatedResult(9101L, ACCEPTED),
+                new OrderRpcCodec.CorrelatedResult(9102L, REJECTED),
+                new OrderRpcCodec.CorrelatedResult(9103L, filled));
+
+        byte[] expected = OrderResultBatchCodec.encodeResults(records.subList(1, 3));
+        int needed = OrderResultBatchCodec.encodedResultsLength(records, 1, 3);
+        assertThat(needed).isEqualTo(expected.length);
+        byte[] buffer = new byte[needed + 8];
+        Arrays.fill(buffer, (byte) 0x5A);
+
+        int length = OrderResultBatchCodec.encodeResultsInto(records, 1, 3, buffer);
+
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(Arrays.copyOf(buffer, length)).isEqualTo(expected);
+        assertThat(buffer[length]).isEqualTo((byte) 0x5A);
+        List<byte[]> frames = OrderResultBatchCodec.decode(Arrays.copyOf(buffer, length));
+        assertThat(frames).hasSize(2);
+        assertThat(OrderRpcCodec.decodeResultFrame(frames.get(0)))
+                .isEqualTo(new OrderRpcCodec.CorrelatedResult(9102L, REJECTED));
+        assertThat(OrderRpcCodec.decodeResultFrame(frames.get(1)))
+                .isEqualTo(new OrderRpcCodec.CorrelatedResult(9103L, filled));
+
+        assertThatThrownBy(() -> OrderResultBatchCodec.encodeResultsInto(
+                records, 1, 3, new byte[length - 1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> OrderResultBatchCodec.encodeResultsInto(
+                records, 1, 3, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> OrderResultBatchCodec.encodeResultsInto(
+                records, -1, 2, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderResultBatchCodec.encodeResultsInto(
+                records, 2, 1, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderResultBatchCodec.encodeResultsInto(
+                records, 0, 4, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderResultBatchCodec.encodeResultsInto(
+                null, 0, 1, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void encodeResultsRejectsEmptyAndInvalidRecords() {
         assertThatThrownBy(() -> OrderResultBatchCodec.encodeResults(List.of()))
                 .isInstanceOf(IllegalArgumentException.class);

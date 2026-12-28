@@ -4,7 +4,6 @@ import com.exchange.common.api.OrderQueryResult;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.OrderSummary;
-import com.exchange.common.api.TradeFill;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.market.OrderBookSnapshot;
 import com.exchange.common.market.OrderStatus;
@@ -78,7 +77,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     private final Map<Integer, Set<Long>> ordersBySymbol = new ConcurrentHashMap<>();
     /** FREEZE_PENDING 订单数，仅用于观测；订单本身只存放在 {@link #orders}。 */
     private final AtomicInteger freezePendingGauge = new AtomicInteger();
-    private List<TradeFill> currentTrades;
     private volatile boolean settlementFailed;
     private volatile long settleFailures;
 
@@ -229,7 +227,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         }
         freezePendingGauge.decrementAndGet();
         long correlationId = record.correlationId;
-        long now = nowMicros();
+        record.updatedAtMicros = nowMicros();
         OrderResult reply;
         if (result != AsyncAccountPort.OK) {
             byte reason = accountRejectReason(result);
@@ -239,17 +237,17 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             publishResult(correlationId, reply);
             archiveIfTerminal(record);
             // freezeAck 失败：下单失败通知（带失败原因）。
-            notifyCreated(record, reason, now);
+            notifyCreated(record, reason);
             return;
         }
         // 冻结成功：订单从冻结中变为可撮合、可撤单的有效订单。
         record.status = OrderStatus.NEW.code();
         // 冻结回执成功即视为“下单成功”：返回只含委托标识/数量的受理结果。
-        // 此时尚未撮合，不携带任何 TradeFill；撮合结果不再回传 Gateway。
-        reply = buildResult(record, List.of());
+        // 此时尚未撮合，结果只含受理信息；撮合结果不再回传 Gateway。
+        reply = buildResult(record);
         publishResult(correlationId, reply);
         // 先收集“下单成功”通知；随后的撮合更新会以最终成交状态覆盖同一委托。
-        notifyCreated(record, RejectReason.NONE.code(), now);
+        notifyCreated(record, RejectReason.NONE.code());
         acceptAndMatch(record);
     }
 
@@ -277,12 +275,13 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             publishResult(correlationId, rejectUnknown(orderId, userId, symbolId));
             return;
         }
+        record.updatedAtMicros = nowMicros();
         release(record);
         record.status = OrderStatus.CANCELED.code();
-        OrderResult canceled = buildResult(record, List.of());
+        OrderResult canceled = buildResult(record);
         archiveIfTerminal(record);
         publishResult(correlationId, canceled);
-        notifyStatus(record, RejectReason.NONE.code(), nowMicros());
+        notifyStatus(record, RejectReason.NONE.code());
     }
 
     // ------------------------------------------------------------------
@@ -300,11 +299,21 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             byte takerSide) {
         OrderRecord taker = orders.get(takerOrderId);
         OrderRecord maker = orders.get(makerOrderId);
+        // update 线程在消息入口（onFreezeAck / cancelAsync / onOrderClosed）已为本单赋值
+        // updatedAtMicros；成交时直接引用它作为本消息的统一时间戳，不再重复调用 nowMicros()。
+        long now = taker != null && taker.updatedAtMicros > 0L
+                ? taker.updatedAtMicros
+                : nowMicros();
+        if (taker != null && taker.updatedAtMicros <= 0L) {
+            taker.updatedAtMicros = now;
+        }
+        if (maker != null) {
+            maker.updatedAtMicros = now;
+        }
         long amount = tradeAmount(symbolId, price, quantity);
         applyFill(taker, quantity, amount);
         applyFill(maker, quantity, amount);
         CoreMetrics.matchingTrade();
-        long now = nowMicros();
         tradeHistory.onTradeHistory(
                 tradeId, symbolId, price, quantity, amount,
                 takerOrderId, makerOrderId, takerSide, now);
@@ -324,15 +333,10 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             archiveIfTerminal(taker);
             archiveIfTerminal(maker);
         }
-        if (currentTrades != null) {
-            currentTrades.add(new TradeFill(
-                    tradeId, symbolId, price, quantity,
-                    takerOrderId, makerOrderId, takerSide));
-        }
         // 撮合更新了吃单与挂单双方的状态：取出本批次已有通知消息复用并累加成交量/金额、
         // 更新为部分成交/完全成交；挂单方若本批次没有通知消息（跨批次挂单）则新建一条。
-        notifyFill(taker, quantity, amount, now);
-        notifyFill(maker, quantity, amount, now);
+        notifyFill(taker, quantity, amount);
+        notifyFill(maker, quantity, amount);
     }
 
     /**
@@ -344,11 +348,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         if (record == null || record.archived) {
             return;
         }
-        long now = nowMicros();
+        record.updatedAtMicros = nowMicros();
         release(record);
         record.status = OrderStatus.CANCELED.code();
         archiveIfTerminal(record);
-        notifyStatus(record, RejectReason.NONE.code(), now);
+        notifyStatus(record, RejectReason.NONE.code());
     }
 
     /** 以数量为基准的成交金额：floor(price × quantity)（精度由交易对 EngineSpec 决定）。 */
@@ -443,10 +447,9 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     // 内部工具
     // ------------------------------------------------------------------
 
-    /** 撮合一张已冻结的委托，返回终态结果（拒绝时已写入 history）。 */
-    private OrderResult acceptAndMatch(OrderRecord record) {
+    /** 撮合一张已冻结的委托（终态结果不再回传 Gateway；拒绝时已写入 history）。 */
+    private void acceptAndMatch(OrderRecord record) {
         MatchingEngine engine = engines.get(record.symbolId);
-        currentTrades = new ArrayList<>(0);
         settlementFailed = false;
         long budget = record.orderType == OrderType.MARKET.code()
                 && record.side == Side.BUY.code()
@@ -465,11 +468,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             record.status = OrderStatus.REJECTED.code();
             release(record);
             // 先发布结果再移除活动委托，与 onFreezeAck 拒绝路径保持相同顺序。
-            OrderResult rejected = reject(record, reason);
+            reject(record, reason);
             removeOrder(record);
             archiveIfTerminal(record);
-            notifyStatus(record, reason, nowMicros());
-            return rejected;
+            notifyStatus(record, reason);
+            return;
         }
         record.status = statusFor(record.filledQuantity, record.quantity);
         long remaining = record.quantity - record.filledQuantity;
@@ -491,9 +494,8 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         }
         if (notifyCanceled) {
             // 无成交的 IOC/市价单按取消收尾：把本批次已有通知消息更新为 CANCELED。
-            notifyStatus(record, RejectReason.NONE.code(), nowMicros());
+            notifyStatus(record, RejectReason.NONE.code());
         }
-        return buildResult(record, currentTrades);
     }
 
     /**
@@ -521,7 +523,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     private OrderResult reject(OrderRecord record, byte reason) {
         history.onReject(
                 record.orderId, record.userId, record.symbolId, record.side,
-                reason, record.price, record.quantity, nowMicros());
+                reason, record.price, record.quantity, record.updatedAtMicros);
         return OrderResult.rejected(
                 record.orderId, record.userId, record.symbolId, reason);
     }
@@ -551,23 +553,21 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 外层不再构造临时 {@link OrderNotificationRecord}，由通知出口按订单状态直接生成/更新
      * 批次内可复用的通知消息。
      */
-    private void notifyCreated(OrderRecord record, byte rejectReason, long eventMicros) {
-        notifyOrderState(record, rejectReason, eventMicros, true);
+    private void notifyCreated(OrderRecord record, byte rejectReason) {
+        notifyOrderState(record, rejectReason, true);
     }
 
     /** 拒单/撤单/尘量关闭/无成交 IOC 取消等非成交状态更新：复用同 orderId 已有通知消息原地更新。 */
-    private void notifyStatus(OrderRecord record, byte rejectReason, long eventMicros) {
-        notifyOrderState(record, rejectReason, eventMicros, false);
+    private void notifyStatus(OrderRecord record, byte rejectReason) {
+        notifyOrderState(record, rejectReason, false);
     }
 
     private void notifyOrderState(
-            OrderRecord record, byte rejectReason, long eventMicros, boolean created) {
+            OrderRecord record, byte rejectReason, boolean created) {
         if (record == null) {
             return;
         }
-        long updatedAt = record.archived && record.updatedAtMicros > 0L
-                ? record.updatedAtMicros
-                : eventMicros;
+        long updatedAt = record.updatedAtMicros;
         if (created) {
             notificationSink.onOrderCreated(record, rejectReason, updatedAt);
         } else {
@@ -580,14 +580,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 修改状态为部分成交/完全成交并累加成交量/金额；跨批次挂单等无已有消息时由出口新建。
      */
     private void notifyFill(
-            OrderRecord record, long fillQuantity, long fillAmount, long eventMicros) {
+            OrderRecord record, long fillQuantity, long fillAmount) {
         if (record == null) {
             return;
         }
-        long updatedAt = record.archived && record.updatedAtMicros > 0L
-                ? record.updatedAtMicros
-                : eventMicros;
-        notificationSink.onOrderFill(record, fillQuantity, fillAmount, updatedAt);
+        notificationSink.onOrderFill(record, fillQuantity, fillAmount, record.updatedAtMicros);
     }
 
     /**
@@ -647,7 +644,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
 
     private void archiveRecord(OrderRecord record, byte status) {
         record.archived = true;
-        record.updatedAtMicros = nowMicros();
         removeOrder(record);
         orderHistory.onOrderHistory(
                 record.orderId,
@@ -923,7 +919,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         }
     }
 
-    private static OrderResult buildResult(OrderRecord record, List<TradeFill> trades) {
+    private static OrderResult buildResult(OrderRecord record) {
         return new OrderResult(
                 true,
                 RejectReason.NONE.code(),
@@ -936,7 +932,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
                 record.filledQuantity,
                 record.quantity - record.filledQuantity,
                 record.status,
-                trades);
+                List.of());
     }
 
     private static byte validate(OrderRequest request, EngineSpec spec) {
@@ -1183,7 +1179,6 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             }
         }
         freezePendingGauge.set(pending);
-        currentTrades = null;
         settlementFailed = false;
         settleFailures = 0L;
     }

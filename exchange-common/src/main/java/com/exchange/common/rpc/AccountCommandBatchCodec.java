@@ -41,6 +41,12 @@ public final class AccountCommandBatchCodec {
     public static final int RECORD_HEADER_LENGTH = 4;
     /** 单个批次信封最多命令条数（与 Order 出站 1000 条切批一致，保证单条消息 ≤1000 条记录）。 */
     public static final int MAX_RECORDS = BatchLimits.BATCH_MAX_RECORDS;
+    /** 单帧最大信封字节数（v2 头 + 1000 条最大命令）。 */
+    public static final int MAX_ENVELOPE_LENGTH =
+            SOURCE_HEADER_LENGTH + MAX_RECORDS * (RECORD_HEADER_LENGTH
+                    + Math.max(AccountCommandCodec.SETTLE_FILL_LENGTH,
+                            Math.max(AccountCommandCodec.RELEASE_LENGTH,
+                                    AccountCommandCodec.FREEZE_LENGTH)));
 
     private AccountCommandBatchCodec() {
     }
@@ -192,8 +198,31 @@ public final class AccountCommandBatchCodec {
             throw new IllegalArgumentException(
                     "account command batch exceeds " + MAX_RECORDS + ": " + commands.size());
         }
+        int encodedBytes = settleCommandsLength(commands, 0, commands.size(), source);
+        byte[] bytes = new byte[encodedBytes];
+        encodeSettleCommandsInto(commands, 0, commands.size(), source, bytes);
+        return bytes;
+    }
+
+    /**
+     * 计算 {@code commands[from, to)} 编码为 settle 命令批次的信封长度（不分配）。
+     */
+    public static int settleCommandsLength(
+            List<? extends AccountCommandCodec.Command> commands,
+            int from,
+            int to,
+            Source source) {
+        if (commands == null || from < 0 || to > commands.size() || to - from <= 0) {
+            throw new IllegalArgumentException("account command batch must not be empty");
+        }
+        int count = to - from;
+        if (count > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "account command batch exceeds " + MAX_RECORDS + ": " + count);
+        }
         long encodedBytes = headerLength(source);
-        for (AccountCommandCodec.Command command : commands) {
+        for (int i = from; i < to; i++) {
+            AccountCommandCodec.Command command = commands.get(i);
             if (command == null) {
                 throw new IllegalArgumentException("account command must not be null");
             }
@@ -202,10 +231,29 @@ public final class AccountCommandBatchCodec {
         if (encodedBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
         }
-        byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        putHeader(out, source, commands.size());
-        for (AccountCommandCodec.Command command : commands) {
+        return (int) encodedBytes;
+    }
+
+    /**
+     * 直接把 {@code commands[from, to)} 编码到调用方复用缓冲区（不产生中间数组、不做列表拷贝），
+     * 字节与 {@link #encodeSettleCommands(List, Source)} 完全一致；返回写入长度。
+     */
+    public static int encodeSettleCommandsInto(
+            List<? extends AccountCommandCodec.Command> commands,
+            int from,
+            int to,
+            Source source,
+            byte[] target) {
+        int length = settleCommandsLength(commands, from, to, source);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "account command encode buffer too small: need=" + length
+                            + " available=" + (target == null ? 0 : target.length));
+        }
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
+        putHeader(out, source, to - from);
+        for (int i = from; i < to; i++) {
+            AccountCommandCodec.Command command = commands.get(i);
             switch (command) {
                 case AccountCommandCodec.Release release -> {
                     out.putInt(AccountCommandCodec.RELEASE_LENGTH);
@@ -232,7 +280,7 @@ public final class AccountCommandBatchCodec {
                         "not a release/settle-fill account command: " + command);
             }
         }
-        return bytes;
+        return length;
     }
 
     private static int settleCommandLength(AccountCommandCodec.Command command) {
@@ -267,8 +315,29 @@ public final class AccountCommandBatchCodec {
             throw new IllegalArgumentException(
                     "account command batch exceeds " + MAX_RECORDS + ": " + commands.size());
         }
+        int encodedBytes = freezeCommandsLength(commands, 0, commands.size(), source);
+        byte[] bytes = new byte[encodedBytes];
+        encodeFreezeCommandsInto(commands, 0, commands.size(), source, bytes);
+        return bytes;
+    }
+
+    /** 计算 {@code commands[from, to)} 编码为 freeze 命令批次的信封长度（不分配）。 */
+    public static int freezeCommandsLength(
+            List<? extends AccountCommandCodec.Command> commands,
+            int from,
+            int to,
+            Source source) {
+        if (commands == null || from < 0 || to > commands.size() || to - from <= 0) {
+            throw new IllegalArgumentException("account command batch must not be empty");
+        }
+        int count = to - from;
+        if (count > MAX_RECORDS) {
+            throw new IllegalArgumentException(
+                    "account command batch exceeds " + MAX_RECORDS + ": " + count);
+        }
         long encodedBytes = headerLength(source);
-        for (AccountCommandCodec.Command command : commands) {
+        for (int i = from; i < to; i++) {
+            AccountCommandCodec.Command command = commands.get(i);
             if (command == null) {
                 throw new IllegalArgumentException("account command must not be null");
             }
@@ -277,10 +346,29 @@ public final class AccountCommandBatchCodec {
         if (encodedBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
         }
-        byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        putHeader(out, source, commands.size());
-        for (AccountCommandCodec.Command command : commands) {
+        return (int) encodedBytes;
+    }
+
+    /**
+     * 直接把 {@code commands[from, to)} 编码到调用方复用缓冲区（不产生中间数组、不做列表拷贝），
+     * 字节与 {@link #encodeFreezeCommands(List, Source)} 完全一致；返回写入长度。
+     */
+    public static int encodeFreezeCommandsInto(
+            List<? extends AccountCommandCodec.Command> commands,
+            int from,
+            int to,
+            Source source,
+            byte[] target) {
+        int length = freezeCommandsLength(commands, from, to, source);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "account command encode buffer too small: need=" + length
+                            + " available=" + (target == null ? 0 : target.length));
+        }
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
+        putHeader(out, source, to - from);
+        for (int i = from; i < to; i++) {
+            AccountCommandCodec.Command command = commands.get(i);
             switch (command) {
                 case AccountCommandCodec.Freeze freeze -> {
                     out.putInt(AccountCommandCodec.FREEZE_LENGTH);
@@ -306,7 +394,7 @@ public final class AccountCommandBatchCodec {
                         "not a freeze/release account command: " + command);
             }
         }
-        return bytes;
+        return length;
     }
 
     private static int freezeCommandLength(AccountCommandCodec.Command command) {

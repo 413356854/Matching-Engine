@@ -63,6 +63,62 @@ class TradeHistoryBatchCodecTest {
     }
 
     @Test
+    void encodeIntoReusesTargetBufferAndMatchesEncodeByteForByte() {
+        TradeHistoryRecord first = record(11L, 100L, 4L);
+        TradeHistoryRecord second = record(12L, 99L, 6L);
+        TradeHistoryRecord third = record(13L, 98L, 5L);
+        List<TradeHistoryRecord> records = List.of(first, second, third);
+        byte[] expected = TradeHistoryBatchCodec.encode(2, List.of(second, third));
+        int needed = TradeHistoryBatchCodec.encodedLength(2);
+        assertThat(needed).isEqualTo(expected.length);
+        assertThat(TradeHistoryBatchCodec.MAX_ENVELOPE_LENGTH)
+                .isEqualTo(TradeHistoryBatchCodec.encodedLength(
+                        TradeHistoryBatchCodec.MAX_RECORDS));
+        byte[] buffer = new byte[needed + 4];
+        java.util.Arrays.fill(buffer, (byte) 0x5A);
+
+        int length = TradeHistoryBatchCodec.encode(2, records, 1, 3, buffer);
+
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(java.util.Arrays.copyOf(buffer, length)).isEqualTo(expected);
+        assertThat(buffer[length]).isEqualTo((byte) 0x5A);
+        TradeHistoryBatchCodec.Batch decoded =
+                TradeHistoryBatchCodec.decode(java.util.Arrays.copyOf(buffer, length));
+        assertThat(decoded.slot()).isEqualTo(2);
+        assertThat(decoded.records()).containsExactly(second, third);
+
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                2, records, 1, 3, new byte[length - 1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(2, records, 1, 3, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                -1, records, 1, 3, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                2, null, 1, 3, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                2, records, -1, 2, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                2, records, 2, 1, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                2, records, 0, 4, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        List<TradeHistoryRecord> tooMany = java.util.Collections.nCopies(
+                TradeHistoryBatchCodec.MAX_RECORDS + 1, first);
+        assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(
+                2, tooMany, 0, tooMany.size(),
+                new byte[TradeHistoryBatchCodec.MAX_ENVELOPE_LENGTH]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exceeds");
+    }
+
+    @Test
     void rejectsEmptyInvalidAndCorruptedBatches() {
         assertThatThrownBy(() -> TradeHistoryBatchCodec.encode(0, List.of()))
                 .isInstanceOf(IllegalArgumentException.class);

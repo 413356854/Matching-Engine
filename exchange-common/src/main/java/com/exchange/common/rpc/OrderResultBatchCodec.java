@@ -76,8 +76,23 @@ public final class OrderResultBatchCodec {
         if (results == null || results.isEmpty()) {
             throw new IllegalArgumentException("order result batch must not be empty");
         }
+        int encodedBytes = encodedResultsLength(results, 0, results.size());
+        byte[] bytes = new byte[encodedBytes];
+        encodeResultsInto(results, 0, results.size(), bytes);
+        return bytes;
+    }
+
+    /**
+     * 计算 {@code results[from, to)} 编码后的信封长度（不含分配）。
+     */
+    public static int encodedResultsLength(
+            List<OrderRpcCodec.CorrelatedResult> results, int from, int to) {
+        if (results == null || from < 0 || to > results.size() || to - from <= 0) {
+            throw new IllegalArgumentException("order result batch must not be empty");
+        }
         long encodedBytes = HEADER_LENGTH;
-        for (OrderRpcCodec.CorrelatedResult record : results) {
+        for (int i = from; i < to; i++) {
+            OrderRpcCodec.CorrelatedResult record = results.get(i);
             if (record == null || record.result() == null) {
                 throw new IllegalArgumentException("order result must not be null");
             }
@@ -87,18 +102,36 @@ public final class OrderResultBatchCodec {
         if (encodedBytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("order result batch too large: " + encodedBytes);
         }
-        byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
+        return (int) encodedBytes;
+    }
+
+    /**
+     * 直接把 {@code results[from, to)} 编码到调用方复用缓冲区（不产生中间数组、不做列表拷贝），
+     * 字节与 {@link #encodeResults(List)} 完全一致；返回写入长度。
+     */
+    public static int encodeResultsInto(
+            List<OrderRpcCodec.CorrelatedResult> results,
+            int from,
+            int to,
+            byte[] target) {
+        int length = encodedResultsLength(results, from, to);
+        if (target == null || target.length < length) {
+            throw new IllegalArgumentException(
+                    "order result encode buffer too small: need=" + length
+                            + " available=" + (target == null ? 0 : target.length));
+        }
+        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
         out.putInt(MAGIC);
         out.putShort(VERSION);
-        out.putInt(results.size());
-        for (OrderRpcCodec.CorrelatedResult record : results) {
+        out.putInt(to - from);
+        for (int i = from; i < to; i++) {
+            OrderRpcCodec.CorrelatedResult record = results.get(i);
             long frameLength = OrderRpcCodec.resultFrameLength(record.result());
             out.putInt((int) frameLength);
             out.putLong(record.correlationId());
             OrderRpcCodec.writeResult(out, record.result());
         }
-        return bytes;
+        return length;
     }
 
     /**

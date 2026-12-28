@@ -62,6 +62,62 @@ class OrderHistoryBatchCodecTest {
     }
 
     @Test
+    void encodeIntoReusesTargetBufferAndMatchesEncodeByteForByte() {
+        OrderHistoryRecord first = record(11L, 10L, 0L, (byte) 2);
+        OrderHistoryRecord second = record(12L, 4L, 6L, (byte) 3);
+        OrderHistoryRecord third = record(13L, 2L, 8L, (byte) 3);
+        List<OrderHistoryRecord> records = List.of(first, second, third);
+        byte[] expected = OrderHistoryBatchCodec.encode(2, List.of(second, third));
+        int needed = OrderHistoryBatchCodec.encodedLength(2);
+        assertThat(needed).isEqualTo(expected.length);
+        assertThat(OrderHistoryBatchCodec.MAX_ENVELOPE_LENGTH)
+                .isEqualTo(OrderHistoryBatchCodec.encodedLength(
+                        OrderHistoryBatchCodec.MAX_RECORDS));
+        byte[] buffer = new byte[needed + 4];
+        java.util.Arrays.fill(buffer, (byte) 0x5A);
+
+        int length = OrderHistoryBatchCodec.encode(2, records, 1, 3, buffer);
+
+        assertThat(length).isEqualTo(expected.length);
+        assertThat(java.util.Arrays.copyOf(buffer, length)).isEqualTo(expected);
+        assertThat(buffer[length]).isEqualTo((byte) 0x5A);
+        OrderHistoryBatchCodec.Batch decoded =
+                OrderHistoryBatchCodec.decode(java.util.Arrays.copyOf(buffer, length));
+        assertThat(decoded.slot()).isEqualTo(2);
+        assertThat(decoded.records()).containsExactly(second, third);
+
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                2, records, 1, 3, new byte[length - 1]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(2, records, 1, 3, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("too small");
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                -1, records, 1, 3, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                2, null, 1, 3, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                2, records, -1, 2, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                2, records, 2, 1, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                2, records, 0, 4, buffer))
+                .isInstanceOf(IllegalArgumentException.class);
+        List<OrderHistoryRecord> tooMany = java.util.Collections.nCopies(
+                OrderHistoryBatchCodec.MAX_RECORDS + 1, first);
+        assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(
+                2, tooMany, 0, tooMany.size(),
+                new byte[OrderHistoryBatchCodec.MAX_ENVELOPE_LENGTH]))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exceeds");
+    }
+
+    @Test
     void rejectsEmptyOversizedAndCorruptedBatches() {
         assertThatThrownBy(() -> OrderHistoryBatchCodec.encode(0, List.of()))
                 .isInstanceOf(IllegalArgumentException.class);
