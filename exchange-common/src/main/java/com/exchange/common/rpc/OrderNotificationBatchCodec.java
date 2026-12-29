@@ -1,9 +1,6 @@
 package com.exchange.common.rpc;
 
 import com.exchange.common.notify.OrderNotificationRecord;
-import java.nio.BufferUnderflowException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -94,16 +91,12 @@ public final class OrderNotificationBatchCodec {
     public static byte[] encode(int slot, List<OrderNotificationRecord> records) {
         Batch batch = new Batch(slot, records);
         byte[] bytes = new byte[envelopeLength(batch.records().size())];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(batch.slot());
-        out.putInt(batch.records().size());
+        int p = putHeader(bytes, batch.slot(), batch.records().size());
         for (OrderNotificationRecord record : batch.records()) {
             if (record == null) {
                 throw new IllegalArgumentException("order notification record must not be null");
             }
-            putRecord(out, record);
+            p = putRecord(bytes, p, record);
         }
         return bytes;
     }
@@ -136,33 +129,52 @@ public final class OrderNotificationBatchCodec {
                     "order notification encode buffer too small: need=" + length
                             + " available=" + (target == null ? 0 : target.length));
         }
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(slot);
-        out.putInt(count);
+        int p = putHeader(target, slot, count);
         for (int i = from; i < to; i++) {
             OrderNotificationRecord record = records[i];
             if (record == null) {
                 throw new IllegalArgumentException("order notification record must not be null");
             }
-            putRecord(out, record);
+            p = putRecord(target, p, record);
         }
         return length;
     }
 
-    private static void putRecord(ByteBuffer out, OrderNotificationRecord record) {
-        out.putLong(record.orderId());
-        out.putLong(record.userId());
-        out.putInt(record.symbolId());
-        out.put(record.status());
-        out.put(record.rejectReason());
-        out.putLong(record.quantity());
-        out.putLong(record.filledQuantity());
-        out.putLong(record.filledAmount());
-        out.putLong(record.submittedAtMicros());
-        out.putLong(record.submittedAtNanos());
-        out.putLong(record.updatedAtMicros());
+    private static int putHeader(byte[] target, int slot, int count) {
+        int p = 0;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
+        BigEndianBytes.putShort(target, p, VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, slot);
+        p += Integer.BYTES;
+        BigEndianBytes.putInt(target, p, count);
+        p += Integer.BYTES;
+        return p;
+    }
+
+    private static int putRecord(byte[] target, int p, OrderNotificationRecord record) {
+        BigEndianBytes.putLong(target, p, record.orderId());
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, record.userId());
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, record.symbolId());
+        p += Integer.BYTES;
+        target[p++] = record.status();
+        target[p++] = record.rejectReason();
+        BigEndianBytes.putLong(target, p, record.quantity());
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, record.filledQuantity());
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, record.filledAmount());
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, record.submittedAtMicros());
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, record.submittedAtNanos());
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, record.updatedAtMicros());
+        p += Long.BYTES;
+        return p;
     }
 
     public static Batch decode(byte[] payload) {
@@ -171,36 +183,49 @@ public final class OrderNotificationBatchCodec {
                     "order notification batch too short: "
                             + (payload == null ? 0 : payload.length));
         }
-        try {
-            ByteBuffer in = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
-            int magic = in.getInt();
-            short version = in.getShort();
-            int slot = in.getInt();
-            int count = in.getInt();
-            validateHeader(magic, version, slot, count, payload.length);
-            List<OrderNotificationRecord> records = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                records.add(new OrderNotificationRecord(
-                        in.getLong(),
-                        in.getLong(),
-                        in.getInt(),
-                        in.get(),
-                        in.get(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong()));
-            }
-            if (in.hasRemaining()) {
-                throw new IllegalArgumentException(
-                        "order notification batch has trailing bytes: " + in.remaining());
-            }
-            return new Batch(slot, records);
-        } catch (BufferUnderflowException e) {
-            throw new IllegalArgumentException("order notification batch truncated", e);
+        int p = 0;
+        int magic = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        short version = BigEndianBytes.getShort(payload, p);
+        p += Short.BYTES;
+        int slot = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        int count = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        validateHeader(magic, version, slot, count, payload.length);
+        List<OrderNotificationRecord> records = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            long orderId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long userId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            int symbolId = BigEndianBytes.getInt(payload, p);
+            p += Integer.BYTES;
+            byte status = payload[p++];
+            byte rejectReason = payload[p++];
+            long quantity = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long filledQuantity = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long filledAmount = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long submittedAtMicros = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long submittedAtNanos = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long updatedAtMicros = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            records.add(new OrderNotificationRecord(
+                    orderId, userId, symbolId, status, rejectReason,
+                    quantity, filledQuantity, filledAmount,
+                    submittedAtMicros, submittedAtNanos, updatedAtMicros));
         }
+        if (p != payload.length) {
+            throw new IllegalArgumentException(
+                    "order notification batch has trailing bytes: "
+                            + (payload.length - p));
+        }
+        return new Batch(slot, records);
     }
 
     /** 是否为委托通知批次信封；仅检查固定魔数。 */

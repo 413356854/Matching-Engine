@@ -6,8 +6,6 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.Objects;
 
 /**
@@ -72,14 +70,110 @@ public final class AccountCommandCodec {
 
     /**
      * 冻结请求：币种账户与金额由 Order 计算；{@code symbolId} 仅用于把冻结回执路由回 Order Slot。
+     *
+     * <p><b>可变性约定：</b>为配合 Order insert lane 出站批次的对象复用，本类型为可变类
+     * （字段全部为原始类型）：insert lane 从 per-lane 池取用并原地 {@link #set}，批次编码/
+     * 发送完成后整批归还；非池化路径仍可通过 6 参构造创建独立实例，需要跨调用保留请使用
+     * {@link #copy()}。与 {@link SettleFill} 的可变约定保持一致。</p>
      */
-    public record Freeze(
-            long userId,
-            long orderId,
-            long freezeId,
-            int symbolId,
-            int accountId,
-            long amount) implements Command {
+    public static final class Freeze implements Command {
+        private long userId;
+        private long orderId;
+        private long freezeId;
+        private int symbolId;
+        private int accountId;
+        private long amount;
+
+        /** 供对象池预分配的空实例；使用前必须调用 {@link #set} 或使用 6 参构造。 */
+        public Freeze() {
+        }
+
+        public Freeze(
+                long userId,
+                long orderId,
+                long freezeId,
+                int symbolId,
+                int accountId,
+                long amount) {
+            set(userId, orderId, freezeId, symbolId, accountId, amount);
+        }
+
+        /** 原地覆盖全部字段（对象池复用）；返回 {@code this} 便于链式调用。 */
+        public Freeze set(
+                long userId,
+                long orderId,
+                long freezeId,
+                int symbolId,
+                int accountId,
+                long amount) {
+            this.userId = userId;
+            this.orderId = orderId;
+            this.freezeId = freezeId;
+            this.symbolId = symbolId;
+            this.accountId = accountId;
+            this.amount = amount;
+            return this;
+        }
+
+        /** 复制当前字段为独立实例（需要长期持有记录引用时使用）。 */
+        public Freeze copy() {
+            return new Freeze(userId, orderId, freezeId, symbolId, accountId, amount);
+        }
+
+        public long userId() {
+            return userId;
+        }
+
+        public long orderId() {
+            return orderId;
+        }
+
+        public long freezeId() {
+            return freezeId;
+        }
+
+        public int symbolId() {
+            return symbolId;
+        }
+
+        public int accountId() {
+            return accountId;
+        }
+
+        public long amount() {
+            return amount;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof Freeze that)) {
+                return false;
+            }
+            return userId == that.userId
+                    && orderId == that.orderId
+                    && freezeId == that.freezeId
+                    && symbolId == that.symbolId
+                    && accountId == that.accountId
+                    && amount == that.amount;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(userId, orderId, freezeId, symbolId, accountId, amount);
+        }
+
+        @Override
+        public String toString() {
+            return "Freeze[userId=" + userId
+                    + ", orderId=" + orderId
+                    + ", freezeId=" + freezeId
+                    + ", symbolId=" + symbolId
+                    + ", accountId=" + accountId
+                    + ", amount=" + amount + ']';
+        }
     }
 
     /** 解冻请求：币种账户与金额由 Order 计算，Account 不查询订单记录。 */
@@ -319,57 +413,69 @@ public final class AccountCommandCodec {
     public static byte[] encodeFreeze(
             long userId, long orderId, long freezeId, int symbolId, int accountId, long amount) {
         byte[] bytes = new byte[FREEZE_LENGTH];
-        writeFreeze(
-                ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN),
-                userId, orderId, freezeId, symbolId, accountId, amount);
+        writeFreeze(bytes, 0, userId, orderId, freezeId, symbolId, accountId, amount);
         return bytes;
     }
 
     /**
-     * 把一条 {@code FREEZE} 直接写入大端缓冲区；供单条编码与
+     * 把一条 {@code FREEZE} 直接写入大端字节数组；供单条编码与
      * {@link AccountCommandBatchCodec#encodeFreezeCommands} 批次编码共用，保证线格式一致。
+     * 返回写入结束位置。
      */
-    static void writeFreeze(
-            ByteBuffer out,
+    static int writeFreeze(
+            byte[] target,
+            int offset,
             long userId,
             long orderId,
             long freezeId,
             int symbolId,
             int accountId,
             long amount) {
-        out.put(TYPE_FREEZE);
-        out.putLong(userId);
-        out.putLong(orderId);
-        out.putLong(freezeId);
-        out.putInt(symbolId);
-        out.putInt(accountId);
-        out.putLong(amount);
+        int p = offset;
+        target[p++] = TYPE_FREEZE;
+        BigEndianBytes.putLong(target, p, userId);
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, orderId);
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, freezeId);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, symbolId);
+        p += Integer.BYTES;
+        BigEndianBytes.putInt(target, p, accountId);
+        p += Integer.BYTES;
+        BigEndianBytes.putLong(target, p, amount);
+        return p + Long.BYTES;
     }
 
     public static byte[] encodeRelease(
             long userId, long orderId, int accountId, long amount) {
         byte[] bytes = new byte[RELEASE_LENGTH];
-        writeRelease(
-                ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN),
-                userId, orderId, accountId, amount);
+        writeRelease(bytes, 0, userId, orderId, accountId, amount);
         return bytes;
     }
 
     /**
-     * 把一条 {@code RELEASE} 直接写入大端缓冲区；供单条编码与
+     * 把一条 {@code RELEASE} 直接写入大端字节数组；供单条编码与
      * {@link AccountCommandBatchCodec#encodeFreezeCommands} 批次编码共用，保证线格式一致。
+     * 返回写入结束位置。
      */
-    static void writeRelease(
-            ByteBuffer out,
+    static int writeRelease(
+            byte[] target,
+            int offset,
             long userId,
             long orderId,
             int accountId,
             long amount) {
-        out.put(TYPE_RELEASE);
-        out.putLong(userId);
-        out.putLong(orderId);
-        out.putInt(accountId);
-        out.putLong(amount);
+        int p = offset;
+        target[p++] = TYPE_RELEASE;
+        BigEndianBytes.putLong(target, p, userId);
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, orderId);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, accountId);
+        p += Integer.BYTES;
+        BigEndianBytes.putLong(target, p, amount);
+        return p + Long.BYTES;
     }
 
     public static byte[] encodeSettleFill(
@@ -381,19 +487,19 @@ public final class AccountCommandCodec {
             int creditAccountId,
             long creditAmount) {
         byte[] bytes = new byte[SETTLE_FILL_LENGTH];
-        writeSettleFill(
-                ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN),
-                userId, tradeId, orderId,
+        writeSettleFill(bytes, 0, userId, tradeId, orderId,
                 debitAccountId, debitAmount, creditAccountId, creditAmount);
         return bytes;
     }
 
     /**
-     * 把一条 {@code SETTLE_FILL} 直接写入大端缓冲区；供单条编码与
+     * 把一条 {@code SETTLE_FILL} 直接写入大端字节数组；供单条编码与
      * {@link AccountCommandBatchCodec#encodeSettleFills} 批次编码共用，保证线格式一致。
+     * 返回写入结束位置。
      */
-    static void writeSettleFill(
-            ByteBuffer out,
+    static int writeSettleFill(
+            byte[] target,
+            int offset,
             long userId,
             long tradeId,
             long orderId,
@@ -401,14 +507,22 @@ public final class AccountCommandCodec {
             long debitAmount,
             int creditAccountId,
             long creditAmount) {
-        out.put(TYPE_SETTLE_FILL);
-        out.putLong(userId);
-        out.putLong(tradeId);
-        out.putLong(orderId);
-        out.putInt(debitAccountId);
-        out.putLong(debitAmount);
-        out.putInt(creditAccountId);
-        out.putLong(creditAmount);
+        int p = offset;
+        target[p++] = TYPE_SETTLE_FILL;
+        BigEndianBytes.putLong(target, p, userId);
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, tradeId);
+        p += Long.BYTES;
+        BigEndianBytes.putLong(target, p, orderId);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, debitAccountId);
+        p += Integer.BYTES;
+        BigEndianBytes.putLong(target, p, debitAmount);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, creditAccountId);
+        p += Integer.BYTES;
+        BigEndianBytes.putLong(target, p, creditAmount);
+        return p + Long.BYTES;
     }
 
     public static byte[] encodeDeposit(long correlationId, long userId, int accountId, long amount) {

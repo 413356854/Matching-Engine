@@ -12,11 +12,14 @@ import org.junit.jupiter.api.Test;
 class AccountEngineHistoryTest {
 
     private final List<String> flows = new ArrayList<>();
+    private final List<Long> timestamps = new ArrayList<>();
 
     private final FundsFlowSink sink = (userId, accountId, op, orderId, tradeId,
-                                        amount, availableAfter, frozenAfter, occurredAtMicros) ->
-            flows.add(opName(op) + ":" + userId + ":" + accountId + ":" + amount
-                    + ":avail=" + availableAfter + ":frozen=" + frozenAfter);
+                                        amount, availableAfter, frozenAfter, occurredAtMicros) -> {
+        flows.add(opName(op) + ":" + userId + ":" + accountId + ":" + amount
+                + ":avail=" + availableAfter + ":frozen=" + frozenAfter);
+        timestamps.add(occurredAtMicros);
+    };
 
     private final AccountEngine engine = new AccountEngine(2, 2, sink);
 
@@ -64,6 +67,21 @@ class AccountEngineHistoryTest {
                 .isEqualTo(AccountResult.INSUFFICIENT_FUNDS);
         assertThat(flows).isEmpty();
         engine.assertInvariants();
+    }
+
+    @Test
+    void settleUsesOneTimestampForDebitAndCreditFlows() {
+        engine.deposit(101L, 1, 10_000L);
+        engine.deposit(202L, 0, 100L);
+        engine.freeze(101L, 1_001L, 1, 2_000L);
+        engine.freeze(202L, 1_002L, 0, 10L);
+        timestamps.clear();
+
+        assertThat(engine.settle(101L, 1L, 1_001L, 1, 1_000L, 0, 10L))
+                .isEqualTo(AccountResult.OK);
+
+        assertThat(timestamps).hasSize(2);
+        assertThat(timestamps.get(0)).isPositive().isEqualTo(timestamps.get(1));
     }
 
     @Test

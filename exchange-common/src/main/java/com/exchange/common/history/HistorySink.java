@@ -1,5 +1,6 @@
 package com.exchange.common.history;
 
+import com.exchange.common.context.OrderLaneContext;
 import java.util.List;
 
 /**
@@ -99,6 +100,22 @@ public interface HistorySink {
             byte takerSide,
             long executedAtMicros);
 
+    /** 按 Order lane 上下文投递成交历史；默认忽略上下文回到旧签名。 */
+    default void onTrade(
+            OrderLaneContext context,
+            long tradeId,
+            int symbolId,
+            long price,
+            long quantity,
+            long amount,
+            long takerOrderId,
+            long makerOrderId,
+            byte takerSide,
+            long executedAtMicros) {
+        onTrade(tradeId, symbolId, price, quantity, amount,
+                takerOrderId, makerOrderId, takerSide, executedAtMicros);
+    }
+
     /**
      * 委托状态快照。同一 orderId 的后续调用覆盖前一次（QuestDB dedup upsert，
      * 以 createdAt 作为稳定主键时间戳），因此 createdAtMicros 在委托生命周期内必须保持不变。
@@ -119,6 +136,24 @@ public interface HistorySink {
             long createdAtMicros,
             long updatedAtMicros);
 
+    /** 按 Order lane 上下文投递委托历史；默认忽略上下文回到旧签名。 */
+    default void onOrder(
+            OrderLaneContext context,
+            long orderId,
+            long userId,
+            int symbolId,
+            byte side,
+            byte status,
+            long price,
+            long quantity,
+            long filledQuantity,
+            long remainingQuantity,
+            long createdAtMicros,
+            long updatedAtMicros) {
+        onOrder(orderId, userId, symbolId, side, status, price, quantity,
+                filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros);
+    }
+
     /** 被拒绝委托（含失败的冻结、非法参数、重复委托等）。 */
     void onReject(
             long orderId,
@@ -129,6 +164,20 @@ public interface HistorySink {
             long price,
             long quantity,
             long failedAtMicros);
+
+    /** 按 Order lane 上下文投递拒绝历史；默认忽略上下文回到旧签名。 */
+    default void onReject(
+            OrderLaneContext context,
+            long orderId,
+            long userId,
+            int symbolId,
+            byte side,
+            byte reason,
+            long price,
+            long quantity,
+            long failedAtMicros) {
+        onReject(orderId, userId, symbolId, side, reason, price, quantity, failedAtMicros);
+    }
 
     /**
      * 资金流水：一次余额变动一行。
@@ -147,6 +196,22 @@ public interface HistorySink {
             long availableAfter,
             long frozenAfter,
             long occurredAtMicros);
+
+    /** 按 Order lane 上下文投递资金流水；默认忽略上下文回到旧签名。 */
+    default void onFundsFlow(
+            OrderLaneContext context,
+            long userId,
+            int accountId,
+            byte op,
+            long orderId,
+            long tradeId,
+            long amount,
+            long availableAfter,
+            long frozenAfter,
+            long occurredAtMicros) {
+        onFundsFlow(userId, accountId, op, orderId, tradeId,
+                amount, availableAfter, frozenAfter, occurredAtMicros);
+    }
 
     /** 是否真正在收集历史（NOOP 返回 false）。 */
     default boolean enabled() {

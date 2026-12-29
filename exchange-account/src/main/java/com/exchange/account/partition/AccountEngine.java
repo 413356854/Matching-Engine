@@ -99,8 +99,10 @@ public final class AccountEngine {
         AccountSlot slot = account(userId);
         slot.deposit(accountId, amount);
         if (amount > 0L && fundsFlow.enabled()) {
+            // 每个账户事件只取一次时间并传给资金流水出口。
+            long occurredAtMicros = nowMicros();
             fundsFlow.onFundsFlow(userId, accountId, FundsOp.DEPOSIT, 0L, 0L, amount,
-                    slot.available(accountId), slot.frozen(accountId), nowMicros());
+                    slot.available(accountId), slot.frozen(accountId), occurredAtMicros);
         }
     }
 
@@ -113,8 +115,10 @@ public final class AccountEngine {
         AccountSlot slot = account(userId);
         byte result = slot.freeze(accountId, amount);
         if (result == AccountResult.OK && fundsFlow.enabled()) {
+            // 每条冻结命令只取一次时间并传入流水出口。
+            long occurredAtMicros = nowMicros();
             fundsFlow.onFundsFlow(userId, accountId, FundsOp.FREEZE, orderId, 0L, amount,
-                    slot.available(accountId), slot.frozen(accountId), nowMicros());
+                    slot.available(accountId), slot.frozen(accountId), occurredAtMicros);
         }
         return result;
     }
@@ -128,8 +132,10 @@ public final class AccountEngine {
         AccountSlot slot = account(userId);
         byte result = slot.release(accountId, amount);
         if (result == AccountResult.OK && fundsFlow.enabled()) {
+            // 每条解冻命令只取一次时间并传入流水出口。
+            long occurredAtMicros = nowMicros();
             fundsFlow.onFundsFlow(userId, accountId, FundsOp.RELEASE, orderId, 0L, amount,
-                    slot.available(accountId), slot.frozen(accountId), nowMicros());
+                    slot.available(accountId), slot.frozen(accountId), occurredAtMicros);
         }
         return result;
     }
@@ -154,16 +160,19 @@ public final class AccountEngine {
         if (result != AccountResult.OK) {
             return result;
         }
-        if (fundsFlow.enabled()) {
+        boolean flowEnabled = fundsFlow.enabled();
+        // 一条结算命令产生扣冻结/入账两条流水，共用同一次时钟读取，避免每腿重复 nowMicros()。
+        long occurredAtMicros = flowEnabled ? nowMicros() : 0L;
+        if (flowEnabled) {
             fundsFlow.onFundsFlow(userId, debitAccountId, FundsOp.SETTLE, orderId, tradeId,
                     debitAmount, slot.available(debitAccountId), slot.frozen(debitAccountId),
-                    nowMicros());
+                    occurredAtMicros);
         }
         slot.credit(creditAccountId, creditAmount);
-        if (fundsFlow.enabled()) {
+        if (flowEnabled) {
             fundsFlow.onFundsFlow(userId, creditAccountId, FundsOp.SETTLE, orderId, tradeId,
                     creditAmount, slot.available(creditAccountId), slot.frozen(creditAccountId),
-                    nowMicros());
+                    occurredAtMicros);
         }
         CoreMetrics.accountSettlement();
         return AccountResult.OK;

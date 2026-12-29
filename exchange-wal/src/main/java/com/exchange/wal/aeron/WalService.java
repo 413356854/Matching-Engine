@@ -1848,7 +1848,7 @@ public final class WalService implements AutoCloseable {
                         headerEndNanos - copyEndNanos, routeEndNanos - headerEndNanos);
             }
             if (pending.size() >= OrderSlotBatchCodec.MAX_RECORDS) {
-                flushOrderLane(slot, lane, pending.take());
+                flushOrderLane(slot, lane, pending);
             }
         }
 
@@ -2225,7 +2225,7 @@ public final class WalService implements AutoCloseable {
                 long nowNanos) {
             if (!pending.isEmpty()
                     && nowNanos - pending.firstQueuedNanos() >= orderBatchWaitNanos) {
-                flushOrderLane(slot, lane, pending.take());
+                flushOrderLane(slot, lane, pending);
             }
         }
 
@@ -2233,14 +2233,27 @@ public final class WalService implements AutoCloseable {
             for (int slot = 0; slot < rings.length; slot++) {
                 PendingBatch insert = orderInsertPending[slot];
                 if (!insert.isEmpty()) {
-                    flushOrderLane(
-                            slot, OrderSlotBatchCodec.Lane.INSERT, insert.take());
+                    flushOrderLane(slot, OrderSlotBatchCodec.Lane.INSERT, insert);
                 }
                 PendingBatch update = orderUpdatePending[slot];
                 if (!update.isEmpty()) {
-                    flushOrderLane(
-                            slot, OrderSlotBatchCodec.Lane.UPDATE, update.take());
+                    flushOrderLane(slot, OrderSlotBatchCodec.Lane.UPDATE, update);
                 }
+            }
+        }
+
+        /**
+         * 取出 PendingBatch 当前列表投送，返回后清空并放回原 ArrayList 复用（含已扩容容量），
+         * 避免每批 new ArrayList&lt;&gt;(batchRecords) 及后续扩容分配。单消费线程内同步执行，
+         * flushOrderLane 完成编码/发布前不会再有 add 进入该 PendingBatch。
+         */
+        private void flushOrderLane(
+                int slot, OrderSlotBatchCodec.Lane lane, PendingBatch pending) {
+            List<byte[]> payloads = pending.take();
+            try {
+                flushOrderLane(slot, lane, payloads);
+            } finally {
+                pending.recycle(payloads);
             }
         }
 
@@ -2676,6 +2689,11 @@ public final class WalService implements AutoCloseable {
             private long[] sourceInsert;
             private long[] sourceUpdate;
 
+            PendingBatch() {
+                // 预分配批次列表，后续每个批次结束后清空复用，不再每批 new ArrayList。
+                this.payloads = new ArrayList<>(batchRecords);
+            }
+
             private void add(byte[] payload, long nowNanos) {
                 add(payload, nowNanos, null);
             }
@@ -2683,11 +2701,11 @@ public final class WalService implements AutoCloseable {
             private void add(
                     byte[] payload, long nowNanos,
                     AccountCommandBatchCodec.Source source) {
-                if (payloads == null) {
-                    payloads = new ArrayList<>(batchRecords);
+                boolean wasEmpty = payloads.isEmpty();
+                payloads.add(payload);
+                if (wasEmpty) {
                     firstQueuedNanos = nowNanos;
                 }
-                payloads.add(payload);
                 if (source != null) {
                     int orderSlotCount = topology.orderSlotCount();
                     if (sourceInsert == null) {
@@ -2708,7 +2726,7 @@ public final class WalService implements AutoCloseable {
             }
 
             private boolean isEmpty() {
-                return payloads == null;
+                return payloads == null || payloads.isEmpty();
             }
 
             private long firstQueuedNanos() {
@@ -2722,6 +2740,16 @@ public final class WalService implements AutoCloseable {
                 sourceInsert = null;
                 sourceUpdate = null;
                 return taken;
+            }
+
+            private void recycle(List<byte[]> taken) {
+                if (taken == null) {
+                    return;
+                }
+                taken.clear();
+                if (payloads == null) {
+                    payloads = taken;
+                }
             }
 
             private List<SlotWalEnvelope.SourceProgress> sources() {

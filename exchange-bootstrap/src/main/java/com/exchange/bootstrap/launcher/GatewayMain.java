@@ -34,7 +34,9 @@ public final class GatewayMain {
                 settings,
                 rpcTimeout,
                 config.getInt("order.query-stream", 1_500),
-                config.getInt("order.query-reply-stream", 1_501));
+                config.getInt("order.query-reply-stream", 1_501),
+                config.get("order.submit-wal-term-length",
+                        AeronOrderHandler.DEFAULT_ORDER_SUBMIT_WAL_TERM_LENGTH));
         GatewayServer server = new GatewayServer(
                 config.getInt("gateway.port", 9090),
                 handler,

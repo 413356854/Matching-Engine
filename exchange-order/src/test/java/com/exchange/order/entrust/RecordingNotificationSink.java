@@ -1,5 +1,6 @@
 package com.exchange.order.entrust;
 
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.entity.OrderRecord;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.RejectReason;
@@ -34,23 +35,27 @@ final class RecordingNotificationSink implements OrderNotificationSink {
     }
 
     @Override
-    public void onOrderCreated(OrderRecord record, byte rejectReason, long updatedAtMicros) {
+    public void onOrderCreated(
+            OrderLaneContext context, OrderRecord record, byte rejectReason, long updatedAtMicros) {
         putFromOrder(record, rejectReason, updatedAtMicros);
     }
 
     @Override
-    public void onOrderStatus(OrderRecord record, byte rejectReason, long updatedAtMicros) {
+    public void onOrderStatus(
+            OrderLaneContext context, OrderRecord record, byte rejectReason, long updatedAtMicros) {
         putFromOrder(record, rejectReason, updatedAtMicros);
     }
 
     @Override
     public void onOrderFill(
+            OrderLaneContext context,
             OrderRecord record, long fillQuantity, long fillAmount, long updatedAtMicros) {
         putFromOrder(record, RejectReason.NONE.code(), updatedAtMicros);
     }
 
     @Override
     public void onRequestRejected(
+            OrderLaneContext context,
             long orderId, long userId, int symbolId, byte rejectReason, long quantity,
             long submittedAtMicros, long submittedAtNanos, long updatedAtMicros) {
         byOrder.put(orderId, new OrderNotificationRecord(

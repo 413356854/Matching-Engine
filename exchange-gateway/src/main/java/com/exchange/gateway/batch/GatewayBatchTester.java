@@ -3,6 +3,7 @@ package com.exchange.gateway.batch;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
 import com.exchange.gateway.order.GatewayOrderHandler;
+import com.exchange.gateway.order.OrderRequestPool;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -52,7 +53,9 @@ public final class GatewayBatchTester {
         long start = System.nanoTime();
         for (int i = 0; i < orders; i++) {
             // orderId = 0 为占位：Gateway 会忽略请求端的 orderId 并由系统序列号生成。
-            OrderRequest order = new OrderRequest(
+            // 请求对象取自池；submit 完成后（offer 后）由实现方回收，循环内只使用返回结果。
+            OrderRequest order = OrderRequestPool.acquire();
+            order.set(
                     0L,
                     request.userId(),
                     request.symbolId(),

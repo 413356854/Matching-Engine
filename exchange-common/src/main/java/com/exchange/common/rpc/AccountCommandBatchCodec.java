@@ -1,8 +1,5 @@
 package com.exchange.common.rpc;
 
-import java.nio.BufferUnderflowException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -235,18 +232,25 @@ public final class AccountCommandBatchCodec {
         }
     }
 
-    private static void putHeader(ByteBuffer out, Source source, int count) {
-        out.putInt(MAGIC);
+    private static int putHeader(byte[] target, int offset, Source source, int count) {
+        int p = offset;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
         if (source == null) {
-            out.putShort(VERSION);
-            out.putInt(count);
-            return;
+            BigEndianBytes.putShort(target, p, VERSION);
+            p += Short.BYTES;
+            BigEndianBytes.putInt(target, p, count);
+            return p + Integer.BYTES;
         }
-        out.putShort(SOURCE_VERSION);
-        out.putInt(source.orderSlot());
-        out.put(source.lane().code());
-        out.putLong(source.sequence());
-        out.putInt(count);
+        BigEndianBytes.putShort(target, p, SOURCE_VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, source.orderSlot());
+        p += Integer.BYTES;
+        target[p++] = source.lane().code();
+        BigEndianBytes.putLong(target, p, source.sequence());
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, count);
+        return p + Integer.BYTES;
     }
 
     private static int headerLength(Source source) {
@@ -282,11 +286,12 @@ public final class AccountCommandBatchCodec {
             throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
         }
         byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        putHeader(out, source, commands.size());
+        int p = putHeader(bytes, 0, source, commands.size());
         for (byte[] command : commands) {
-            out.putInt(command.length);
-            out.put(command);
+            BigEndianBytes.putInt(bytes, p, command.length);
+            p += Integer.BYTES;
+            System.arraycopy(command, 0, bytes, p, command.length);
+            p += command.length;
         }
         return bytes;
     }
@@ -317,15 +322,16 @@ public final class AccountCommandBatchCodec {
             throw new IllegalArgumentException("account command batch too large: " + encodedBytes);
         }
         byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        putHeader(out, source, fills.size());
+        int p = putHeader(bytes, 0, source, fills.size());
         for (AccountCommandCodec.SettleFill fill : fills) {
             if (fill == null) {
                 throw new IllegalArgumentException("account command must not be null");
             }
-            out.putInt(AccountCommandCodec.SETTLE_FILL_LENGTH);
-            AccountCommandCodec.writeSettleFill(
-                    out,
+            BigEndianBytes.putInt(bytes, p, AccountCommandCodec.SETTLE_FILL_LENGTH);
+            p += Integer.BYTES;
+            p = AccountCommandCodec.writeSettleFill(
+                    bytes,
+                    p,
                     fill.userId(),
                     fill.tradeId(),
                     fill.orderId(),
@@ -412,24 +418,27 @@ public final class AccountCommandBatchCodec {
                     "account command encode buffer too small: need=" + length
                             + " available=" + (target == null ? 0 : target.length));
         }
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        putHeader(out, source, to - from);
+        int p = putHeader(target, 0, source, to - from);
         for (int i = from; i < to; i++) {
             AccountCommandCodec.Command command = commands.get(i);
             switch (command) {
                 case AccountCommandCodec.Release release -> {
-                    out.putInt(AccountCommandCodec.RELEASE_LENGTH);
-                    AccountCommandCodec.writeRelease(
-                            out,
+                    BigEndianBytes.putInt(target, p, AccountCommandCodec.RELEASE_LENGTH);
+                    p += Integer.BYTES;
+                    p = AccountCommandCodec.writeRelease(
+                            target,
+                            p,
                             release.userId(),
                             release.orderId(),
                             release.accountId(),
                             release.amount());
                 }
                 case AccountCommandCodec.SettleFill fill -> {
-                    out.putInt(AccountCommandCodec.SETTLE_FILL_LENGTH);
-                    AccountCommandCodec.writeSettleFill(
-                            out,
+                    BigEndianBytes.putInt(target, p, AccountCommandCodec.SETTLE_FILL_LENGTH);
+                    p += Integer.BYTES;
+                    p = AccountCommandCodec.writeSettleFill(
+                            target,
+                            p,
                             fill.userId(),
                             fill.tradeId(),
                             fill.orderId(),
@@ -527,15 +536,16 @@ public final class AccountCommandBatchCodec {
                     "account command encode buffer too small: need=" + length
                             + " available=" + (target == null ? 0 : target.length));
         }
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        putHeader(out, source, to - from);
+        int p = putHeader(target, 0, source, to - from);
         for (int i = from; i < to; i++) {
             AccountCommandCodec.Command command = commands.get(i);
             switch (command) {
                 case AccountCommandCodec.Freeze freeze -> {
-                    out.putInt(AccountCommandCodec.FREEZE_LENGTH);
-                    AccountCommandCodec.writeFreeze(
-                            out,
+                    BigEndianBytes.putInt(target, p, AccountCommandCodec.FREEZE_LENGTH);
+                    p += Integer.BYTES;
+                    p = AccountCommandCodec.writeFreeze(
+                            target,
+                            p,
                             freeze.userId(),
                             freeze.orderId(),
                             freeze.freezeId(),
@@ -544,9 +554,11 @@ public final class AccountCommandBatchCodec {
                             freeze.amount());
                 }
                 case AccountCommandCodec.Release release -> {
-                    out.putInt(AccountCommandCodec.RELEASE_LENGTH);
-                    AccountCommandCodec.writeRelease(
-                            out,
+                    BigEndianBytes.putInt(target, p, AccountCommandCodec.RELEASE_LENGTH);
+                    p += Integer.BYTES;
+                    p = AccountCommandCodec.writeRelease(
+                            target,
+                            p,
                             release.userId(),
                             release.orderId(),
                             release.accountId(),
@@ -582,58 +594,65 @@ public final class AccountCommandBatchCodec {
             throw new IllegalArgumentException(
                     "account command batch too short: " + (batch == null ? 0 : batch.length));
         }
-        try {
-            ByteBuffer in = ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN);
-            int magic = in.getInt();
-            short version = in.getShort();
-            if (magic != MAGIC) {
-                throw new IllegalArgumentException(
-                        "invalid account command batch magic: 0x" + Integer.toHexString(magic));
-            }
-            if (version != VERSION && version != SOURCE_VERSION) {
-                throw new IllegalArgumentException(
-                        "unsupported account command batch version: " + version);
-            }
-            Source source = null;
-            if (version == SOURCE_VERSION) {
-                if (in.remaining() < Integer.BYTES + 1 + Long.BYTES) {
-                    throw new IllegalArgumentException(
-                            "account command batch source header truncated");
-                }
-                int orderSlot = in.getInt();
-                byte laneCode = in.get();
-                long sequence = in.getLong();
-                source = new Source(
-                        orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode), sequence);
-            }
-            int count = in.getInt();
-            if (count <= 0 || count > MAX_RECORDS
-                    || count > in.remaining() / RECORD_HEADER_LENGTH) {
-                throw new IllegalArgumentException(
-                        "invalid account command batch count: " + count);
-            }
-            List<byte[]> commands = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                if (in.remaining() < RECORD_HEADER_LENGTH) {
-                    throw new IllegalArgumentException("account command batch record header truncated");
-                }
-                int length = in.getInt();
-                if (length < 0 || length > in.remaining()) {
-                    throw new IllegalArgumentException(
-                            "invalid account command payload length: " + length);
-                }
-                byte[] command = new byte[length];
-                in.get(command);
-                commands.add(command);
-            }
-            if (in.hasRemaining()) {
-                throw new IllegalArgumentException(
-                        "account command batch has trailing bytes: " + in.remaining());
-            }
-            return new DecodedBatch(source, commands);
-        } catch (BufferUnderflowException e) {
-            throw new IllegalArgumentException("account command batch truncated", e);
+        int p = 0;
+        int magic = BigEndianBytes.getInt(batch, p);
+        p += Integer.BYTES;
+        short version = BigEndianBytes.getShort(batch, p);
+        p += Short.BYTES;
+        if (magic != MAGIC) {
+            throw new IllegalArgumentException(
+                    "invalid account command batch magic: 0x" + Integer.toHexString(magic));
         }
+        if (version != VERSION && version != SOURCE_VERSION) {
+            throw new IllegalArgumentException(
+                    "unsupported account command batch version: " + version);
+        }
+        Source source = null;
+        if (version == SOURCE_VERSION) {
+            if (batch.length - p < Integer.BYTES + 1 + Long.BYTES) {
+                throw new IllegalArgumentException(
+                        "account command batch source header truncated");
+            }
+            int orderSlot = BigEndianBytes.getInt(batch, p);
+            p += Integer.BYTES;
+            byte laneCode = batch[p++];
+            long sequence = BigEndianBytes.getLong(batch, p);
+            p += Long.BYTES;
+            source = new Source(
+                    orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode), sequence);
+        }
+        if (batch.length - p < Integer.BYTES) {
+            throw new IllegalArgumentException("account command batch truncated");
+        }
+        int count = BigEndianBytes.getInt(batch, p);
+        p += Integer.BYTES;
+        if (count <= 0 || count > MAX_RECORDS
+                || count > (batch.length - p) / RECORD_HEADER_LENGTH) {
+            throw new IllegalArgumentException(
+                    "invalid account command batch count: " + count);
+        }
+        List<byte[]> commands = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            if (batch.length - p < RECORD_HEADER_LENGTH) {
+                throw new IllegalArgumentException(
+                        "account command batch record header truncated");
+            }
+            int length = BigEndianBytes.getInt(batch, p);
+            p += RECORD_HEADER_LENGTH;
+            if (length < 0 || length > batch.length - p) {
+                throw new IllegalArgumentException(
+                        "invalid account command payload length: " + length);
+            }
+            byte[] command = new byte[length];
+            System.arraycopy(batch, p, command, 0, length);
+            p += length;
+            commands.add(command);
+        }
+        if (p != batch.length) {
+            throw new IllegalArgumentException(
+                    "account command batch has trailing bytes: " + (batch.length - p));
+        }
+        return new DecodedBatch(source, commands);
     }
 
     /**

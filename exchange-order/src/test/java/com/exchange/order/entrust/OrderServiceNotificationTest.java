@@ -3,6 +3,7 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.entity.OrderRecord;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.market.OrderStatus;
@@ -270,18 +271,21 @@ class OrderServiceNotificationTest {
 
         @Override
         public void onOrderCreated(
+                OrderLaneContext context,
                 OrderRecord record, byte rejectReason, long updatedAtMicros) {
             putFromOrder(record, rejectReason, updatedAtMicros);
         }
 
         @Override
         public void onOrderStatus(
+                OrderLaneContext context,
                 OrderRecord record, byte rejectReason, long updatedAtMicros) {
             putFromOrder(record, rejectReason, updatedAtMicros);
         }
 
         @Override
         public void onOrderFill(
+                OrderLaneContext context,
                 OrderRecord record, long fillQuantity, long fillAmount,
                 long updatedAtMicros) {
             putFromOrder(record, RejectReason.NONE.code(), updatedAtMicros);
@@ -289,6 +293,7 @@ class OrderServiceNotificationTest {
 
         @Override
         public void onRequestRejected(
+                OrderLaneContext context,
                 long orderId, long userId, int symbolId, byte rejectReason, long quantity,
                 long submittedAtMicros, long submittedAtNanos, long updatedAtMicros) {
             target.put(orderId, new OrderNotificationRecord(

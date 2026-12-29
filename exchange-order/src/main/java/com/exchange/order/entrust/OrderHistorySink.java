@@ -1,5 +1,7 @@
 package com.exchange.order.entrust;
 
+import com.exchange.common.context.OrderLaneContext;
+
 /**
  * 委托终态历史出口。OrderService 在委托进入终态时调用一次。
  *
@@ -12,12 +14,13 @@ package com.exchange.order.entrust;
 @FunctionalInterface
 public interface OrderHistorySink {
 
-    OrderHistorySink NOOP = (orderId, userId, symbolId, side, status, price, quantity,
+    OrderHistorySink NOOP = (context, orderId, userId, symbolId, side, status, price, quantity,
                              filledQuantity, remainingQuantity, createdAtMicros,
                              updatedAtMicros) -> {
     };
 
     void onOrderHistory(
+            OrderLaneContext context,
             long orderId,
             long userId,
             int symbolId,

@@ -8,6 +8,7 @@ import com.exchange.common.api.OrderResult;
 import com.exchange.common.market.RejectReason;
 import com.exchange.common.time.HighResClock;
 import com.exchange.gateway.order.GatewayOrderHandler;
+import com.exchange.gateway.order.OrderRequestPool;
 import com.exchange.transport.sbe.CancelOrderDecoder;
 import com.exchange.transport.sbe.MessageHeaderDecoder;
 import com.exchange.transport.sbe.NewOrderDecoder;
@@ -78,8 +79,9 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
         }
         NewOrderDecoder decoder = new NewOrderDecoder().wrap(
                 buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
-        OrderRequest request = new OrderRequest(
-                // 请求端不允许指定 orderId：忽略 wire 字段，由系统内部生成。
+        OrderRequest request = OrderRequestPool.acquire();
+        // 请求端不允许指定 orderId：忽略 wire 字段，由系统内部生成。
+        request.set(
                 0L,
                 decoder.userId(),
                 (int) decoder.symbolId(),
@@ -90,8 +92,10 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 decoder.clientOrderId(),
                 ingressTimestamp,
                 decoder.amount());
+        // submit 完成后 request 会被实现方回收复用，回包所需字段（orderType）须在 submit 前读取。
+        byte orderType = request.orderType();
         OrderResult result = orderHandler.submit(request);
-        writeResult(context, result, request.orderType());
+        writeResult(context, result, orderType);
     }
 
     private void handleCancel(ChannelHandlerContext context, byte[] payload) {

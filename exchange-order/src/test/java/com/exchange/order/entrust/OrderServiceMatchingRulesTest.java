@@ -3,6 +3,7 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.notify.OrderNotificationRecord;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.history.OrderHistoryRecord;
@@ -77,13 +78,15 @@ class OrderServiceMatchingRulesTest {
                     1_024, 1_024, 0, 1,
                     PRICE_SCALE, BASE_RAW_SCALE, QUOTE_RAW_SCALE)),
             HistorySink.NOOP,
-            (orderId, userId, symbolId, side, status, price, quantity,
-                    filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros) ->
+            (OrderLaneContext context, long orderId, long userId, int symbolId, byte side,
+                    byte status, long price, long quantity, long filledQuantity,
+                    long remainingQuantity, long createdAtMicros, long updatedAtMicros) ->
                     orderHistory.add(new OrderHistoryRecord(
                             orderId, userId, symbolId, side, status, price, quantity,
                             filledQuantity, remainingQuantity, createdAtMicros, updatedAtMicros)),
-            (tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,
-                    takerSide, executedAtMicros) ->
+            (OrderLaneContext context, long tradeId, int symbolId, long price, long quantity,
+                    long amount, long takerOrderId, long makerOrderId,
+                    byte takerSide, long executedAtMicros) ->
                     tradeHistory.add(new TradeHistoryRecord(
                             tradeId, symbolId, price, quantity, amount,
                             takerOrderId, makerOrderId, takerSide, executedAtMicros)),

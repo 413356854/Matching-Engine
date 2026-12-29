@@ -7,14 +7,12 @@ package com.exchange.order.matching.index;
 public final class OrderIndex {
 
     private static final long EMPTY = 0L;
-    private static final long TOMBSTONE = -1L;
 
     private long[] keys;
     private int[] slots;
     private int capacity;
     private int mask;
     private int size;
-    private int usedSlots;
 
     public OrderIndex(int expectedSize) {
         int cap = nextPowerOfTwo(Math.max(16, expectedSize * 2));
@@ -28,7 +26,6 @@ public final class OrderIndex {
         slots = new int[cap];
         java.util.Arrays.fill(slots, -1);
         size = 0;
-        usedSlots = 0;
     }
 
     private static int nextPowerOfTwo(int value) {
@@ -54,13 +51,34 @@ public final class OrderIndex {
             slots[index] = slot;
             return false;
         }
-        if (keys[index] == EMPTY) {
-            usedSlots++;
+        keys[index] = key;
+        slots[index] = slot;
+        size++;
+        if (size * 2 >= capacity) {
+            resize();
+        }
+        return true;
+    }
+
+    /**
+     * 仅当 key 不存在时插入并返回 {@code true}；key 已存在时保持原 slot 不变并返回 {@code false}。
+     * 供撮合入口用一次探测同时完成重复校验与插入。
+     */
+    public boolean putIfAbsent(long key, int slot) {
+        if (key <= 0) {
+            throw new IllegalArgumentException("orderId must be > 0: " + key);
+        }
+        if (slot < 0) {
+            throw new IllegalArgumentException("slot must be >= 0: " + slot);
+        }
+        int index = findSlot(key);
+        if (keys[index] == key) {
+            return false;
         }
         keys[index] = key;
         slots[index] = slot;
         size++;
-        if (usedSlots * 2 >= capacity) {
+        if (size * 2 >= capacity) {
             resize();
         }
         return true;
@@ -83,9 +101,8 @@ public final class OrderIndex {
         if (index < 0) {
             return false;
         }
-        keys[index] = TOMBSTONE;
-        slots[index] = -1;
         size--;
+        eraseSlot(index);
         return true;
     }
 
@@ -103,17 +120,10 @@ public final class OrderIndex {
 
     private int findSlot(long key) {
         int index = hash(key) & mask;
-        int firstTombstone = -1;
         while (true) {
             long current = keys[index];
-            if (current == EMPTY) {
-                return firstTombstone >= 0 ? firstTombstone : index;
-            }
-            if (current == key) {
+            if (current == EMPTY || current == key) {
                 return index;
-            }
-            if (current == TOMBSTONE && firstTombstone < 0) {
-                firstTombstone = index;
             }
             index = (index + 1) & mask;
         }
@@ -138,6 +148,25 @@ public final class OrderIndex {
         return (int) (h ^ (h >>> 32));
     }
 
+    /**
+     * 删除槽位并做线性探测的 backward-shift 重排：删除后不留 TOMBSTONE，探测链长度只取决于
+     * 当前活跃记录分布，避免长期增删导致墓碑累积、put/get 探测退化及无意义扩容。
+     */
+    private void eraseSlot(int hole) {
+        int next = (hole + 1) & mask;
+        while (keys[next] != EMPTY) {
+            int ideal = hash(keys[next]) & mask;
+            if (((hole - ideal) & mask) < ((next - ideal) & mask)) {
+                keys[hole] = keys[next];
+                slots[hole] = slots[next];
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        keys[hole] = EMPTY;
+        slots[hole] = -1;
+    }
+
     private void resize() {
         long[] oldKeys = keys;
         int[] oldSlots = slots;
@@ -148,7 +177,6 @@ public final class OrderIndex {
                 int index = findSlot(key);
                 keys[index] = key;
                 slots[index] = oldSlots[i];
-                usedSlots++;
                 size++;
             }
         }

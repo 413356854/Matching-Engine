@@ -29,6 +29,54 @@ public final class MarketDataAggregator {
         if (trades == null || trades.isEmpty()) {
             return List.of();
         }
+        // 常见批次由同一条 Update Lane 产出（单 symbol）：直接累加，跳过 LinkedHashMap/Accumulator/ArrayList。
+        TradeHistoryRecord first = trades.get(0);
+        if (first == null) {
+            throw new IllegalArgumentException("trade record must not be null");
+        }
+        int symbolId = first.symbolId();
+        long openPrice = first.price();
+        long highPrice = openPrice;
+        long lowPrice = openPrice;
+        long closePrice = openPrice;
+        long totalQuantity = first.quantity();
+        long totalAmount = first.amount();
+        long timestampMicros = first.executedAtMicros();
+        int tradeCount = 1;
+        for (int i = 1, size = trades.size(); i < size; i++) {
+            TradeHistoryRecord trade = trades.get(i);
+            if (trade == null) {
+                throw new IllegalArgumentException("trade record must not be null");
+            }
+            if (trade.symbolId() != symbolId) {
+                return aggregateMultiSymbol(trades);
+            }
+            long price = trade.price();
+            if (price > highPrice) {
+                highPrice = price;
+            }
+            if (price < lowPrice) {
+                lowPrice = price;
+            }
+            closePrice = price;
+            totalQuantity = Math.addExact(totalQuantity, trade.quantity());
+            totalAmount = Math.addExact(totalAmount, trade.amount());
+            timestampMicros = trade.executedAtMicros();
+            tradeCount++;
+        }
+        return List.of(new MarketDataTick(
+                symbolId,
+                timestampMicros,
+                openPrice,
+                highPrice,
+                lowPrice,
+                closePrice,
+                totalQuantity,
+                totalAmount,
+                tradeCount));
+    }
+
+    private static List<MarketDataTick> aggregateMultiSymbol(List<TradeHistoryRecord> trades) {
         Map<Integer, Accumulator> bySymbol = new LinkedHashMap<>();
         for (TradeHistoryRecord trade : trades) {
             if (trade == null) {

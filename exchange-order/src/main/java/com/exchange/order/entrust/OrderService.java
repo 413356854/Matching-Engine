@@ -3,6 +3,7 @@ package com.exchange.order.entrust;
 import com.exchange.common.api.OrderQueryResult;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.market.OrderBookSnapshot;
 import java.util.List;
 
@@ -64,18 +65,48 @@ public interface OrderService extends AutoCloseable {
      * 接收新委托：校验后以 {@code FREEZE_PENDING} 状态登记，把冻结请求投递到该账户所属
      * Account Slot 队列并立即返回。结果稍后通过 {@code FREEZE_ACK} 回到
      * {@link #onFreezeAck}，再按 correlationId 回给 Gateway。
+     *
+     * @param context 当前 lane 执行上下文（首参显式透传给各出口；非 lane 调用可为 null）
      */
-    void submitAsync(OrderRequest request, long correlationId);
+    void submitAsync(OrderLaneContext context, OrderRequest request, long correlationId);
+
+    /** 兼容旧调用方：无 lane 上下文（出口需自行忽略上下文或为测试/回放实现）。 */
+    default void submitAsync(OrderRequest request, long correlationId) {
+        submitAsync(null, request, correlationId);
+    }
 
     /**
      * 冻结回执：成功后先向 Gateway 返回“下单成功”结果，再进入撮合；失败直接拒绝。
      */
-    void onFreezeAck(long orderId, long freezeId, long userId, int symbolId, byte result);
+    void onFreezeAck(
+            OrderLaneContext context,
+            long orderId,
+            long freezeId,
+            long userId,
+            int symbolId,
+            byte result);
+
+    /** 兼容旧调用方：无 lane 上下文。 */
+    default void onFreezeAck(
+            long orderId, long freezeId, long userId, int symbolId, byte result) {
+        onFreezeAck(null, orderId, freezeId, userId, symbolId, result);
+    }
 
     /**
      * 撤单（异步）：只有已登记且状态已不是 {@code FREEZE_PENDING} 的委托才可以撤销。
      */
-    void cancelAsync(long orderId, long userId, int symbolId, long correlationId);
+    void cancelAsync(
+            OrderLaneContext context,
+            long orderId,
+            long userId,
+            int symbolId,
+            long correlationId);
+
+    /** 兼容旧调用方：无 lane 上下文。 */
+    default void cancelAsync(
+            long orderId, long userId, int symbolId, long correlationId) {
+        cancelAsync(null, orderId, userId, symbolId, correlationId);
+    }
 
     /**
      * 前端用户查询本人当前（非终态）委托：只从 {@code ordersByUser} 索引取候选集合，

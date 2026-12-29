@@ -1,5 +1,6 @@
 package com.exchange.order.entrust;
 
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.entity.OrderRecord;
 
 /**
@@ -18,21 +19,25 @@ public interface OrderNotificationSink {
     OrderNotificationSink NOOP = new OrderNotificationSink() {
         @Override
         public void onOrderCreated(
+                OrderLaneContext context,
                 OrderRecord record, byte rejectReason, long updatedAtMicros) {
         }
 
         @Override
         public void onOrderStatus(
+                OrderLaneContext context,
                 OrderRecord record, byte rejectReason, long updatedAtMicros) {
         }
 
         @Override
         public void onOrderFill(
+                OrderLaneContext context,
                 OrderRecord record, long fillQuantity, long fillAmount, long updatedAtMicros) {
         }
 
         @Override
         public void onRequestRejected(
+                OrderLaneContext context,
                 long orderId, long userId, int symbolId, byte rejectReason, long quantity,
                 long submittedAtMicros, long submittedAtNanos, long updatedAtMicros) {
         }
@@ -43,6 +48,7 @@ public interface OrderNotificationSink {
      * 实现方负责创建/更新本批次该委托的通知消息。
      */
     void onOrderCreated(
+            OrderLaneContext context,
             OrderRecord record, byte rejectReason, long updatedAtMicros);
 
     /**
@@ -50,6 +56,7 @@ public interface OrderNotificationSink {
      * 原地更新状态、成交量/金额与更新时间；没有已有消息时新建一条。
      */
     void onOrderStatus(
+            OrderLaneContext context,
             OrderRecord record, byte rejectReason, long updatedAtMicros);
 
     /**
@@ -58,6 +65,7 @@ public interface OrderNotificationSink {
      * 通知消息（跨批次挂单等），则按订单当前累计状态新建一条。
      */
     void onOrderFill(
+            OrderLaneContext context,
             OrderRecord record, long fillQuantity, long fillAmount, long updatedAtMicros);
 
     /**
@@ -65,6 +73,7 @@ public interface OrderNotificationSink {
      * 由实现方写出 REJECTED 通知消息。
      */
     void onRequestRejected(
+            OrderLaneContext context,
             long orderId, long userId, int symbolId, byte rejectReason, long quantity,
             long submittedAtMicros, long submittedAtNanos, long updatedAtMicros);
 }

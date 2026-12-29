@@ -72,6 +72,55 @@ class RecentTradeCacheTest {
     }
 
     @Test
+    void dedupMatchesReferenceAcrossMonotonicReplaysAndEvictions() {
+        RecentTradeCache cache = new RecentTradeCache();
+        List<Long> expected = new ArrayList<>();
+        java.util.Random random = new java.util.Random(20261229L);
+        long nextId = 1L;
+        for (int i = 0; i < 4_000; i++) {
+            long tradeId;
+            int kind = random.nextInt(10);
+            if (kind < 2 && !expected.isEmpty()) {
+                // 重放窗口内已有成交：必须忽略。
+                tradeId = expected.get(random.nextInt(expected.size()));
+            } else if (kind == 2) {
+                // 已淘汰/乱序旧成交：若不在窗口内应重新进入队头。
+                tradeId = 1L + random.nextInt((int) Math.max(1L, nextId - 1L));
+            } else {
+                tradeId = nextId++;
+            }
+            cache.add(List.of(record(tradeId, 1, 100 + tradeId, 1, Side.BUY, tradeId)));
+            if (!expected.contains(tradeId)) {
+                expected.add(0, tradeId);
+                if (expected.size() > RecentTradeCache.CAPACITY) {
+                    expected.remove(expected.size() - 1);
+                }
+            }
+            assertThat(cache.recent(1, 100))
+                    .extracting(TradeRecord::tradeId)
+                    .isEqualTo(expected);
+            assertThat(cache.latest(1).tradeId()).isEqualTo(expected.get(0));
+            assertThat(cache.size(1)).isEqualTo(expected.size());
+        }
+    }
+
+    @Test
+    void supportsSmallDenseAndLargeFallbackSymbolIds() {
+        RecentTradeCache cache = new RecentTradeCache();
+        cache.add(List.of(
+                record(1L, 1, 100, 1, Side.BUY, 1L),
+                record(2L, 500, 200, 1, Side.SELL, 2L),
+                record(3L, 5_000, 300, 1, Side.BUY, 3L),
+                record(2L, 500, 999, 9, Side.BUY, 9L)));
+        assertThat(cache.recent(1, 10)).extracting(TradeRecord::tradeId).containsExactly(1L);
+        assertThat(cache.recent(500, 10)).extracting(TradeRecord::tradeId).containsExactly(2L);
+        assertThat(cache.recent(5_000, 10)).extracting(TradeRecord::tradeId).containsExactly(3L);
+        assertThat(cache.latest(500).price()).isEqualTo(200L);
+        assertThat(cache.size(5_000)).isEqualTo(1);
+        assertThat(cache.size()).isEqualTo(3);
+    }
+
+    @Test
     void ringWrapsManyTimesKeepingNewestAndDeduplicatingWithinCache() {
         RecentTradeCache cache = new RecentTradeCache();
         List<TradeHistoryRecord> batch = new ArrayList<>();

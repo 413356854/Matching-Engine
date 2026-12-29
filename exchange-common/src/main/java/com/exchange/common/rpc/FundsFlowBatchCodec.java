@@ -2,9 +2,6 @@ package com.exchange.common.rpc;
 
 import com.exchange.common.history.FundsFlowRecord;
 import com.exchange.common.history.FundsFlowRecordPool;
-import java.nio.BufferUnderflowException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -115,27 +112,39 @@ public final class FundsFlowBatchCodec {
 
     private static void writeBatch(
             byte[] target, int slot, List<FundsFlowRecord> records, int from, int count) {
-        ByteBuffer out = ByteBuffer.wrap(target, 0, HEADER_LENGTH + RECORD_LENGTH * count)
-                .order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(slot);
-        out.putInt(count);
+        int p = 0;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
+        BigEndianBytes.putShort(target, p, VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, slot);
+        p += Integer.BYTES;
+        BigEndianBytes.putInt(target, p, count);
+        p += Integer.BYTES;
         for (int i = from; i < from + count; i++) {
             FundsFlowRecord record = records.get(i);
             if (record == null) {
                 throw new IllegalArgumentException("funds flow record must not be null");
             }
-            out.putLong(record.eventId());
-            out.putLong(record.userId());
-            out.putInt(record.accountId());
-            out.put(record.op());
-            out.putLong(record.orderId());
-            out.putLong(record.tradeId());
-            out.putLong(record.amount());
-            out.putLong(record.availableAfter());
-            out.putLong(record.frozenAfter());
-            out.putLong(record.occurredAtMicros());
+            BigEndianBytes.putLong(target, p, record.eventId());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.userId());
+            p += Long.BYTES;
+            BigEndianBytes.putInt(target, p, record.accountId());
+            p += Integer.BYTES;
+            target[p++] = record.op();
+            BigEndianBytes.putLong(target, p, record.orderId());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.tradeId());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.amount());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.availableAfter());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.frozenAfter());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.occurredAtMicros());
+            p += Long.BYTES;
         }
     }
 
@@ -178,51 +187,62 @@ public final class FundsFlowBatchCodec {
             throw new IllegalArgumentException(
                     "funds flow batch too short: " + (payload == null ? 0 : length));
         }
-        try {
-            ByteBuffer in = ByteBuffer.wrap(payload, 0, length).order(ByteOrder.BIG_ENDIAN);
-            int magic = in.getInt();
-            short version = in.getShort();
-            if (magic != MAGIC) {
-                throw new IllegalArgumentException(
-                        "invalid funds flow batch magic: 0x" + Integer.toHexString(magic));
-            }
-            if (version != VERSION) {
-                throw new IllegalArgumentException(
-                        "unsupported funds flow batch version: " + version);
-            }
-            int slot = in.getInt();
-            if (slot < 0) {
-                throw new IllegalArgumentException("invalid funds flow batch slot: " + slot);
-            }
-            int count = in.getInt();
-            if (count < 1 || count > MAX_RECORDS
-                    || (long) count * RECORD_LENGTH != in.remaining()) {
-                throw new IllegalArgumentException(
-                        "invalid funds flow batch record count: " + count);
-            }
-            for (int i = 0; i < count; i++) {
-                FundsFlowRecord record = pool == null ? new FundsFlowRecord() : pool.acquire();
-                record.set(
-                        in.getLong(),
-                        in.getLong(),
-                        in.getInt(),
-                        in.get(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong());
-                out.add(record);
-            }
-            if (in.hasRemaining()) {
-                throw new IllegalArgumentException(
-                        "funds flow batch has trailing bytes: " + in.remaining());
-            }
-            return slot;
-        } catch (BufferUnderflowException e) {
-            throw new IllegalArgumentException("funds flow batch truncated", e);
+        int p = 0;
+        int magic = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        short version = BigEndianBytes.getShort(payload, p);
+        p += Short.BYTES;
+        if (magic != MAGIC) {
+            throw new IllegalArgumentException(
+                    "invalid funds flow batch magic: 0x" + Integer.toHexString(magic));
         }
+        if (version != VERSION) {
+            throw new IllegalArgumentException(
+                    "unsupported funds flow batch version: " + version);
+        }
+        int slot = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        if (slot < 0) {
+            throw new IllegalArgumentException("invalid funds flow batch slot: " + slot);
+        }
+        int count = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        if (count < 1 || count > MAX_RECORDS
+                || (long) count * RECORD_LENGTH != length - p) {
+            throw new IllegalArgumentException(
+                    "invalid funds flow batch record count: " + count);
+        }
+        for (int i = 0; i < count; i++) {
+            long eventId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long userId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            int accountId = BigEndianBytes.getInt(payload, p);
+            p += Integer.BYTES;
+            byte op = payload[p++];
+            long orderId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long tradeId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long amount = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long availableAfter = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long frozenAfter = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long occurredAtMicros = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            FundsFlowRecord record = pool == null ? new FundsFlowRecord() : pool.acquire();
+            record.set(
+                    eventId, userId, accountId, op, orderId, tradeId,
+                    amount, availableAfter, frozenAfter, occurredAtMicros);
+            out.add(record);
+        }
+        if (p != length) {
+            throw new IllegalArgumentException(
+                    "funds flow batch has trailing bytes: " + (length - p));
+        }
+        return slot;
     }
 
     /** 是否为资金流水批次信封；仅检查固定魔数。 */

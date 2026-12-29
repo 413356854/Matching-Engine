@@ -88,6 +88,11 @@ class MatchingEngineTest {
         MatchingEngine tiny = new MatchingEngine(7, 2, 8, trades);
         assertThat(tiny.submitLimit(1L, 1L, 100L, 1L, Side.BUY.code())).isEqualTo(MatchingEngine.SUBMIT_ACCEPTED);
         assertThat(tiny.submitLimit(2L, 1L, 99L, 1L, Side.BUY.code())).isEqualTo(MatchingEngine.SUBMIT_ACCEPTED);
+        // 池满时仍优先识别重复单，且重复单不会覆盖/释放原挂单。
+        assertThat(tiny.submitLimit(1L, 1L, 98L, 5L, Side.BUY.code()))
+                .isEqualTo(MatchingEngine.SUBMIT_REJECTED_DUPLICATE);
+        assertThat(tiny.bestBidPrice()).isEqualTo(100L);
+        assertThat(tiny.activeOrderCount()).isEqualTo(2);
         assertThat(tiny.submitLimit(3L, 1L, 98L, 1L, Side.BUY.code()))
                 .isEqualTo(MatchingEngine.SUBMIT_REJECTED_CAPACITY);
     }

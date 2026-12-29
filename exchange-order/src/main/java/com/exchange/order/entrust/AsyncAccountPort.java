@@ -1,5 +1,7 @@
 package com.exchange.order.entrust;
 
+import com.exchange.common.context.OrderLaneContext;
+
 /**
  * Order Slot → Account Slot 的异步账户出口（并行下单链路）。
  *
@@ -9,7 +11,9 @@ package com.exchange.order.entrust;
  * {@link OrderService#onFreezeAck} 处理；结算/解冻执行后不回执。</p>
  *
  * <p>线程约束：异步模式下每 Order Slot 的 insert/update 两条固定线程会并发调用；
- * 实现必须线程安全，或按调用线程分别收集（Order Slot Aeron 实现使用后者）。</p>
+ * 实现必须线程安全，或按调用线程分别收集（Order Slot Aeron 实现使用后者）。带
+ * {@link OrderLaneContext} 重载把当前 lane 作为首参显式传入，供按 lane 隔离的实现使用；
+ * 旧签名重载默认委托到旧方法，保持测试/回放出口兼容。</p>
  */
 public interface AsyncAccountPort {
 
@@ -27,8 +31,30 @@ public interface AsyncAccountPort {
             int accountId,
             long amount);
 
+    /** 按 lane 上下文投递冻结请求；默认忽略上下文回到旧签名。 */
+    default void freeze(
+            OrderLaneContext context,
+            long userId,
+            long orderId,
+            long freezeId,
+            int symbolId,
+            int accountId,
+            long amount) {
+        freeze(userId, orderId, freezeId, symbolId, accountId, amount);
+    }
+
     /** 投递解冻请求（撤单/成交剩余释放）；无回执。 */
     void release(long userId, long orderId, int accountId, long amount);
+
+    /** 按 lane 上下文投递解冻请求；默认忽略上下文回到旧签名。 */
+    default void release(
+            OrderLaneContext context,
+            long userId,
+            long orderId,
+            int accountId,
+            long amount) {
+        release(userId, orderId, accountId, amount);
+    }
 
     /** 投递一个账户的成交结算（先扣冻结，再入账）；无回执。 */
     void settleFill(
@@ -39,4 +65,18 @@ public interface AsyncAccountPort {
             long debitAmount,
             int creditAccountId,
             long creditAmount);
+
+    /** 按 lane 上下文投递成交结算；默认忽略上下文回到旧签名。 */
+    default void settleFill(
+            OrderLaneContext context,
+            long userId,
+            long tradeId,
+            long orderId,
+            int debitAccountId,
+            long debitAmount,
+            int creditAccountId,
+            long creditAmount) {
+        settleFill(userId, tradeId, orderId,
+                debitAccountId, debitAmount, creditAccountId, creditAmount);
+    }
 }

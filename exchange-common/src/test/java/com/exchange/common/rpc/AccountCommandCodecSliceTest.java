@@ -66,6 +66,26 @@ class AccountCommandCodecSliceTest {
     }
 
     @Test
+    void freezeIsReusableAndCopyIsIndependent() {
+        AccountCommandCodec.Freeze target = new AccountCommandCodec.Freeze();
+        target.set(101L, 11L, 12L, 3, 2, 1_000L);
+        assertThat(target).isEqualTo(new AccountCommandCodec.Freeze(
+                101L, 11L, 12L, 3, 2, 1_000L));
+        assertThat(target.symbolId()).isEqualTo(3);
+        assertThat(target.accountId()).isEqualTo(2);
+
+        AccountCommandCodec.Freeze copy = target.copy();
+        target.set(202L, 21L, 22L, 1, 4, 2_000L);
+        assertThat(target.userId()).isEqualTo(202L);
+        assertThat(target.orderId()).isEqualTo(21L);
+        assertThat(target.freezeId()).isEqualTo(22L);
+        assertThat(target.amount()).isEqualTo(2_000L);
+        assertThat(copy.userId()).isEqualTo(101L);
+        assertThat(copy.amount()).isEqualTo(1_000L);
+        assertThat(copy).isNotEqualTo(target);
+    }
+
+    @Test
     void sliceDecodeRejectsTruncatedOrInvalidSlices() {
         byte[] settle = AccountCommandCodec.encodeSettleFill(
                 101L, 7L, 11L, 2, 1_000L, 1, 5L);

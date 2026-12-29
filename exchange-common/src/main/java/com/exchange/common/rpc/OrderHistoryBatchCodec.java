@@ -2,9 +2,6 @@ package com.exchange.common.rpc;
 
 import com.exchange.common.history.OrderHistoryRecord;
 import com.exchange.common.history.OrderHistoryRecordPool;
-import java.nio.BufferUnderflowException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -99,27 +96,40 @@ public final class OrderHistoryBatchCodec {
                     "order history encode buffer too small: need=" + length
                             + " available=" + (target == null ? 0 : target.length));
         }
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(slot);
-        out.putInt(count);
+        int p = 0;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
+        BigEndianBytes.putShort(target, p, VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, slot);
+        p += Integer.BYTES;
+        BigEndianBytes.putInt(target, p, count);
+        p += Integer.BYTES;
         for (int i = from; i < to; i++) {
             OrderHistoryRecord record = records.get(i);
             if (record == null) {
                 throw new IllegalArgumentException("order history record must not be null");
             }
-            out.putLong(record.orderId());
-            out.putLong(record.userId());
-            out.putInt(record.symbolId());
-            out.put(record.side());
-            out.put(record.status());
-            out.putLong(record.price());
-            out.putLong(record.quantity());
-            out.putLong(record.filledQuantity());
-            out.putLong(record.remainingQuantity());
-            out.putLong(record.createdAtMicros());
-            out.putLong(record.updatedAtMicros());
+            BigEndianBytes.putLong(target, p, record.orderId());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.userId());
+            p += Long.BYTES;
+            BigEndianBytes.putInt(target, p, record.symbolId());
+            p += Integer.BYTES;
+            target[p++] = record.side();
+            target[p++] = record.status();
+            BigEndianBytes.putLong(target, p, record.price());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.quantity());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.filledQuantity());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.remainingQuantity());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.createdAtMicros());
+            p += Long.BYTES;
+            BigEndianBytes.putLong(target, p, record.updatedAtMicros());
+            p += Long.BYTES;
         }
         return length;
     }
@@ -155,52 +165,65 @@ public final class OrderHistoryBatchCodec {
             throw new IllegalArgumentException(
                     "order history batch too short: " + (payload == null ? 0 : payload.length));
         }
-        try {
-            ByteBuffer in = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
-            int magic = in.getInt();
-            short version = in.getShort();
-            if (magic != MAGIC) {
-                throw new IllegalArgumentException(
-                        "invalid order history batch magic: 0x" + Integer.toHexString(magic));
-            }
-            if (version != VERSION) {
-                throw new IllegalArgumentException(
-                        "unsupported order history batch version: " + version);
-            }
-            int slot = in.getInt();
-            if (slot < 0) {
-                throw new IllegalArgumentException("invalid order history batch slot: " + slot);
-            }
-            int count = in.getInt();
-            if (count < 1 || count > MAX_RECORDS
-                    || (long) count * RECORD_LENGTH != in.remaining()) {
-                throw new IllegalArgumentException(
-                        "invalid order history batch record count: " + count);
-            }
-            for (int i = 0; i < count; i++) {
-                OrderHistoryRecord record = pool == null ? new OrderHistoryRecord() : pool.acquire();
-                record.set(
-                        in.getLong(),
-                        in.getLong(),
-                        in.getInt(),
-                        in.get(),
-                        in.get(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong(),
-                        in.getLong());
-                out.add(record);
-            }
-            if (in.hasRemaining()) {
-                throw new IllegalArgumentException(
-                        "order history batch has trailing bytes: " + in.remaining());
-            }
-            return slot;
-        } catch (BufferUnderflowException e) {
-            throw new IllegalArgumentException("order history batch truncated", e);
+        int p = 0;
+        int magic = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        short version = BigEndianBytes.getShort(payload, p);
+        p += Short.BYTES;
+        if (magic != MAGIC) {
+            throw new IllegalArgumentException(
+                    "invalid order history batch magic: 0x" + Integer.toHexString(magic));
         }
+        if (version != VERSION) {
+            throw new IllegalArgumentException(
+                    "unsupported order history batch version: " + version);
+        }
+        int slot = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        if (slot < 0) {
+            throw new IllegalArgumentException("invalid order history batch slot: " + slot);
+        }
+        int count = BigEndianBytes.getInt(payload, p);
+        p += Integer.BYTES;
+        if (count < 1 || count > MAX_RECORDS
+                || (long) count * RECORD_LENGTH != payload.length - p) {
+            throw new IllegalArgumentException(
+                    "invalid order history batch record count: " + count);
+        }
+        for (int i = 0; i < count; i++) {
+            long orderId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long userId = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            int symbolId = BigEndianBytes.getInt(payload, p);
+            p += Integer.BYTES;
+            byte side = payload[p++];
+            byte status = payload[p++];
+            long price = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long quantity = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long filledQuantity = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long remainingQuantity = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long createdAtMicros = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            long updatedAtMicros = BigEndianBytes.getLong(payload, p);
+            p += Long.BYTES;
+            OrderHistoryRecord record = pool == null
+                    ? new OrderHistoryRecord() : pool.acquire();
+            record.set(
+                    orderId, userId, symbolId, side, status,
+                    price, quantity, filledQuantity, remainingQuantity,
+                    createdAtMicros, updatedAtMicros);
+            out.add(record);
+        }
+        if (p != payload.length) {
+            throw new IllegalArgumentException(
+                    "order history batch has trailing bytes: " + (payload.length - p));
+        }
+        return slot;
     }
 
     /** 是否为委托历史批次信封；仅检查固定魔数。 */

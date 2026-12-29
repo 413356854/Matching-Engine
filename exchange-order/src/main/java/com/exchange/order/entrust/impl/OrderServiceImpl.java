@@ -4,6 +4,7 @@ import com.exchange.common.api.OrderQueryResult;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.OrderResult;
 import com.exchange.common.api.OrderSummary;
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.market.OrderBookSnapshot;
 import com.exchange.common.market.OrderStatus;
@@ -35,6 +36,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Function;
 
 /**
  * Order Slot 的委托核心：校验、撮合、结算编排。
@@ -65,16 +68,34 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     private final OrderHistorySink orderHistory;
     private final TradeHistorySink tradeHistory;
     private final OrderNotificationSink notificationSink;
+    private static final int MAX_DENSE_SYMBOL_ID = 65_536;
+
     private final Map<Integer, EngineSpec> engineSpecs = new LinkedHashMap<>();
     private final Map<Integer, MatchingEngine> engines = new LinkedHashMap<>();
+    /** 按 symbolId 直接索引的稠密查找表；常规小 symbolId 热路径不再走 LinkedHashMap。 */
+    private final EngineSpec[] engineSpecsBySymbol;
+    private final MatchingEngine[] enginesBySymbol;
     /** 全部委托（含冻结中与已生效）。订单是否可撮合、可撤单只由 {@code OrderRecord.status} 区分。 */
     private final Map<Long, OrderRecord> orders;
     /** 当前（非终态）委托索引：userId -> orderId 集合；查询直接读取实时状态，接受旧值/不一致字段。 */
     private final Map<Long, Set<Long>> ordersByUser = new ConcurrentHashMap<>();
     /** 当前（非终态）委托索引：symbolId -> orderId 集合。 */
     private final Map<Integer, Set<Long>> ordersBySymbol = new ConcurrentHashMap<>();
+    /** 空集合保留后，索引创建只需一次无捕获静态工厂；add 直接调用线程安全 Set.add。 */
+    private static final Function<Long, Set<Long>> USER_INDEX_FACTORY =
+            ignored -> ConcurrentHashMap.newKeySet();
+    private static final Function<Integer, Set<Long>> SYMBOL_INDEX_FACTORY =
+            ignored -> ConcurrentHashMap.newKeySet();
+    /** userId -> 装箱 Long 键的有界无锁缓存：避免每单 Long.valueOf(userId)。 */
+    private final UserIdKeyCache userIdKeyCache = new UserIdKeyCache();
     /** FREEZE_PENDING 订单数，仅用于观测；订单本身只存放在 {@link #orders}。 */
     private final AtomicInteger freezePendingGauge = new AtomicInteger();
+    /**
+     * update 线程当前正在撮合的 taker 记录。撮合回调是同步的，{@link #onTrade} 直接复用该
+     * 记录，避免每笔成交再做一次 {@code orders.get(takerOrderId)}；仅 update 线程读写。
+     */
+    private OrderRecord activeTakerRecord;
+    private long activeTakerOrderId;
     private volatile boolean settlementFailed;
     private volatile long settleFailures;
 
@@ -133,15 +154,49 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         this.notificationSink =
                 notificationSink == null ? OrderNotificationSink.NOOP : notificationSink;
         this.orders = new ConcurrentHashMap<>();
-        for (Map.Entry<Integer, EngineSpec> entry : specs.entrySet()) {
-            EngineSpec spec = entry.getValue();
-            this.engineSpecs.put(entry.getKey(), spec);
-            engines.put(
-                    entry.getKey(),
-                    new MatchingEngine(
-                            entry.getKey(), spec.orderCapacity(), spec.levelCapacity(), this,
-                            spec.priceScale(), spec.baseRawScale(), spec.quoteRawScale()));
+        int maxSymbolId = -1;
+        for (Integer symbolId : specs.keySet()) {
+            if (symbolId != null && symbolId > maxSymbolId) {
+                maxSymbolId = symbolId;
+            }
         }
+        int denseSize = maxSymbolId >= 0 && maxSymbolId < MAX_DENSE_SYMBOL_ID
+                ? maxSymbolId + 1 : 0;
+        EngineSpec[] specBySymbol = new EngineSpec[denseSize];
+        MatchingEngine[] engineBySymbol = new MatchingEngine[denseSize];
+        for (Map.Entry<Integer, EngineSpec> entry : specs.entrySet()) {
+            Integer symbolId = entry.getKey();
+            EngineSpec spec = entry.getValue();
+            MatchingEngine engine = new MatchingEngine(
+                    symbolId, spec.orderCapacity(), spec.levelCapacity(), this,
+                    spec.priceScale(), spec.baseRawScale(), spec.quoteRawScale());
+            this.engineSpecs.put(symbolId, spec);
+            engines.put(symbolId, engine);
+            if (symbolId != null && symbolId >= 0 && symbolId < denseSize) {
+                specBySymbol[symbolId] = spec;
+                engineBySymbol[symbolId] = engine;
+            }
+        }
+        this.engineSpecsBySymbol = specBySymbol;
+        this.enginesBySymbol = engineBySymbol;
+    }
+
+    /** 取交易对规格：小 symbolId 走数组，超范围/负值回退冷路径 Map。 */
+    private EngineSpec specForSymbol(int symbolId) {
+        EngineSpec[] bySymbol = engineSpecsBySymbol;
+        if (symbolId >= 0 && symbolId < bySymbol.length) {
+            return bySymbol[symbolId];
+        }
+        return engineSpecs.get(symbolId);
+    }
+
+    /** 取撮合引擎：小 symbolId 走数组，超范围/负值回退冷路径 Map。 */
+    private MatchingEngine engineForSymbol(int symbolId) {
+        MatchingEngine[] bySymbol = enginesBySymbol;
+        if (symbolId >= 0 && symbolId < bySymbol.length) {
+            return bySymbol[symbolId];
+        }
+        return engines.get(symbolId);
     }
 
     // ------------------------------------------------------------------
@@ -159,20 +214,21 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 校验失败或冻结失败才拒绝。</p>
      */
     @Override
-    public void submitAsync(OrderRequest request, long correlationId) {
+    public void submitAsync(OrderLaneContext context, OrderRequest request, long correlationId) {
         CoreMetrics.orderSubmitted();
         long now = nowMicros();
-        EngineSpec spec = engineSpecs.get(request.symbolId());
-        if (spec == null || !engines.containsKey(request.symbolId())) {
+        int symbolId = request.symbolId();
+        EngineSpec spec = specForSymbol(symbolId);
+        if (spec == null || engineForSymbol(symbolId) == null) {
             byte reason = RejectReason.INVALID_ORDER.code();
-            reject(request, reason);
-            notifyRejectedRequest(request, reason, now);
+            reject(context, request, reason);
+            notifyRejectedRequest(context, request, reason, now);
             return;
         }
         byte reason = validate(request, spec);
         if (reason != RejectReason.NONE.code()) {
-            reject(request, reason);
-            notifyRejectedRequest(request, reason, now);
+            reject(context, request, reason);
+            notifyRejectedRequest(context, request, reason, now);
             return;
         }
         OrderRecord record = newRecord(request);
@@ -187,6 +243,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         indexOrder(record);
         freezePendingGauge.incrementAndGet();
         asyncAccount.freeze(
+                context,
                 request.userId(),
                 orderId,
                 freezeId,
@@ -207,7 +264,13 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 资金释放只由 Order 的撤单、撮合拒绝或成交结束路径显式发起，不能根据一条迟到回执盲目解冻。</p>
      */
     @Override
-    public void onFreezeAck(long orderId, long freezeId, long userId, int symbolId, byte result) {
+    public void onFreezeAck(
+            OrderLaneContext context,
+            long orderId,
+            long freezeId,
+            long userId,
+            int symbolId,
+            byte result) {
         OrderRecord record = orders.get(orderId);
         if (record == null
                 || record.status != OrderStatus.FREEZE_PENDING.code()
@@ -219,18 +282,18 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         if (result != AsyncAccountPort.OK) {
             byte reason = accountRejectReason(result);
             record.status = OrderStatus.REJECTED.code();
-            reject(record, reason);
+            reject(context, record, reason);
             removeOrder(record);
-            archiveIfTerminal(record);
+            archiveIfTerminal(context, record);
             // freezeAck 失败：委托失败通知（带失败原因）。
-            notifyCreated(record, reason);
+            notifyCreated(context, record, reason);
             return;
         }
         // 冻结成功：订单从冻结中变为可撮合、可撤单的有效订单。
         record.status = OrderStatus.NEW.code();
         // 先收集“委托成功（NEW）”通知；随后的撮合更新会以最终成交状态覆盖同一委托。
-        notifyCreated(record, RejectReason.NONE.code());
-        acceptAndMatch(record);
+        notifyCreated(context, record, RejectReason.NONE.code());
+        acceptAndMatch(context, record);
     }
 
     /**
@@ -239,29 +302,34 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 不占用 correlationId，也不影响之后到达的冻结回执；已被冻结失败删除或未知的委托同样忽略。
      */
     @Override
-    public void cancelAsync(long orderId, long userId, int symbolId, long correlationId) {
+    public void cancelAsync(
+            OrderLaneContext context,
+            long orderId,
+            long userId,
+            int symbolId,
+            long correlationId) {
         OrderRecord record = orders.get(orderId);
         if (record == null || record.status == OrderStatus.FREEZE_PENDING.code()) {
             return;
         }
         if (record.userId != userId) {
-            rejectUnknown(orderId, userId, symbolId);
+            rejectUnknown(context, orderId, userId, symbolId);
             return;
         }
-        MatchingEngine engine = engines.get(record.symbolId);
+        MatchingEngine engine = engineForSymbol(record.symbolId);
         if (engine == null) {
-            rejectUnknown(orderId, userId, symbolId);
+            rejectUnknown(context, orderId, userId, symbolId);
             return;
         }
         if (engine.cancel(orderId) != MatchingEngine.CANCEL_ACCEPTED) {
-            rejectUnknown(orderId, userId, symbolId);
+            rejectUnknown(context, orderId, userId, symbolId);
             return;
         }
         record.updatedAtMicros = nowMicros();
-        release(record);
+        release(context, record);
         record.status = OrderStatus.CANCELED.code();
-        archiveIfTerminal(record);
-        notifyStatus(record, RejectReason.NONE.code());
+        archiveIfTerminal(context, record);
+        notifyStatus(context, record, RejectReason.NONE.code());
     }
 
     // ------------------------------------------------------------------
@@ -270,6 +338,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
 
     @Override
     public void onTrade(
+            OrderLaneContext context,
             long tradeId,
             int symbolId,
             long price,
@@ -277,7 +346,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             long takerOrderId,
             long makerOrderId,
             byte takerSide) {
-        OrderRecord taker = orders.get(takerOrderId);
+        OrderRecord taker = activeTakerRecord;
+        if (taker == null || activeTakerOrderId != takerOrderId
+                || taker.orderId != takerOrderId) {
+            taker = orders.get(takerOrderId);
+        }
         OrderRecord maker = orders.get(makerOrderId);
         // update 线程在消息入口（onFreezeAck / cancelAsync / onOrderClosed）已为本单赋值
         // updatedAtMicros；成交时直接引用它作为本消息的统一时间戳，不再重复调用 nowMicros()。
@@ -295,49 +368,69 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         applyFill(maker, quantity, amount);
         CoreMetrics.matchingTrade();
         tradeHistory.onTradeHistory(
-                tradeId, symbolId, price, quantity, amount,
+                context, tradeId, symbolId, price, quantity, amount,
                 takerOrderId, makerOrderId, takerSide, now);
         long takerUserId = taker != null ? taker.userId : 0L;
         long makerUserId = maker != null ? maker.userId : 0L;
         boolean settled = settleTrade(
-                tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,
-                takerUserId, makerUserId, takerSide);
+                context, tradeId, symbolId, price, quantity, amount,
+                takerOrderId, makerOrderId, takerUserId, makerUserId, takerSide);
         if (settled) {
             // Order 负责维护每个委托的剩余冻结额；Account 只执行本次实际扣减。
             consumeFrozen(taker, quantity, amount);
             consumeFrozen(maker, quantity, amount);
             // 买单可能按优于限价的价格成交，完全成交后把多冻结的余额释放回可用。
-            releaseIfFilled(taker);
-            releaseIfFilled(maker);
+            releaseIfFilled(context, taker);
+            releaseIfFilled(context, maker);
             // 买卖双方都可能在本次成交后进入终态（吃单完全成交或挂单被吃完），各自只归档一次。
-            archiveIfTerminal(taker);
-            archiveIfTerminal(maker);
+            archiveIfTerminal(context, taker);
+            archiveIfTerminal(context, maker);
         }
         // 撮合更新了吃单与挂单双方的状态：取出本批次已有通知消息复用并累加成交量/金额、
         // 更新为部分成交/完全成交；挂单方若本批次没有通知消息（跨批次挂单）则新建一条。
-        notifyFill(taker, quantity, amount);
-        notifyFill(maker, quantity, amount);
+        notifyFill(context, taker, quantity, amount);
+        notifyFill(context, maker, quantity, amount);
+    }
+
+    /** 兼容旧 TradeSink 调用：无 lane 上下文。 */
+    @Override
+    public void onTrade(
+            long tradeId,
+            int symbolId,
+            long price,
+            long quantity,
+            long takerOrderId,
+            long makerOrderId,
+            byte takerSide) {
+        onTrade(null, tradeId, symbolId, price, quantity,
+                takerOrderId, makerOrderId, takerSide);
     }
 
     /**
      * 撮合过程中挂单剩余量变成微尘被引擎移除：按终态收尾（CANCELED）并退回未使用冻结。
      */
     @Override
-    public void onOrderClosed(long orderId) {
+    public void onOrderClosed(OrderLaneContext context, long orderId) {
         OrderRecord record = orders.get(orderId);
         if (record == null || record.archived) {
             return;
         }
         record.updatedAtMicros = nowMicros();
-        release(record);
+        release(context, record);
         record.status = OrderStatus.CANCELED.code();
-        archiveIfTerminal(record);
-        notifyStatus(record, RejectReason.NONE.code());
+        archiveIfTerminal(context, record);
+        notifyStatus(context, record, RejectReason.NONE.code());
+    }
+
+    /** 兼容旧 TradeSink 调用：无 lane 上下文。 */
+    @Override
+    public void onOrderClosed(long orderId) {
+        onOrderClosed(null, orderId);
     }
 
     /** 以数量为基准的成交金额：floor(price × quantity)（精度由交易对 EngineSpec 决定）。 */
     private long tradeAmount(int symbolId, long price, long quantity) {
-        EngineSpec spec = engineSpecs.get(symbolId);
+        EngineSpec spec = specForSymbol(symbolId);
         if (spec == null) {
             return Math.multiplyExact(price, quantity);
         }
@@ -361,6 +454,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * @return true 表示结算命令已投递给 Account
      */
     private boolean settleTrade(
+            OrderLaneContext context,
             long tradeId,
             int symbolId,
             long price,
@@ -371,7 +465,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             long takerUserId,
             long makerUserId,
             byte takerSide) {
-        EngineSpec spec = engineSpecs.get(symbolId);
+        EngineSpec spec = specForSymbol(symbolId);
         if (spec == null) {
             failSettlement("unknown symbol " + symbolId, tradeId);
             return false;
@@ -389,9 +483,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         int baseAccount = spec.baseAccountId();
         int quoteAccount = spec.quoteAccountId();
         asyncAccount.settleFill(
+                context,
                 buyerUserId, tradeId, buyerOrderId,
                 quoteAccount, amount, baseAccount, quantity);
         asyncAccount.settleFill(
+                context,
                 sellerUserId, tradeId, sellerOrderId,
                 baseAccount, quantity, quoteAccount, amount);
         return true;
@@ -415,11 +511,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         record.frozenRemaining = Math.max(0L, record.frozenRemaining - debit);
     }
 
-    private void releaseIfFilled(OrderRecord record) {
+    private void releaseIfFilled(OrderLaneContext context, OrderRecord record) {
         if (record != null
                 && record.status == OrderStatus.FILLED.code()
                 && record.frozenRemaining > 0L) {
-            release(record);
+            release(context, record);
         }
     }
 
@@ -428,30 +524,41 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     // ------------------------------------------------------------------
 
     /** 撮合一张已冻结的委托（终态结果不再回传 Gateway；拒绝时已写入 history）。 */
-    private void acceptAndMatch(OrderRecord record) {
-        MatchingEngine engine = engines.get(record.symbolId);
+    private void acceptAndMatch(OrderLaneContext context, OrderRecord record) {
+        MatchingEngine engine = engineForSymbol(record.symbolId);
         settlementFailed = false;
         long budget = record.orderType == OrderType.MARKET.code()
                 && record.side == Side.BUY.code()
                 ? record.requestedAmount
                 : 0L;
-        byte submitResult = engine.submit(
-                record.orderId,
-                record.userId,
-                record.side,
-                record.orderType,
-                record.price,
-                record.quantity,
-                budget);
+        OrderRecord previousTaker = activeTakerRecord;
+        long previousTakerOrderId = activeTakerOrderId;
+        activeTakerRecord = record;
+        activeTakerOrderId = record.orderId;
+        byte submitResult;
+        try {
+            submitResult = engine.submit(
+                    context,
+                    record.orderId,
+                    record.userId,
+                    record.side,
+                    record.orderType,
+                    record.price,
+                    record.quantity,
+                    budget);
+        } finally {
+            activeTakerRecord = previousTaker;
+            activeTakerOrderId = previousTakerOrderId;
+        }
         if (submitResult != MatchingEngine.SUBMIT_ACCEPTED) {
             byte reason = submitRejectReason(submitResult);
             record.status = OrderStatus.REJECTED.code();
-            release(record);
+            release(context, record);
             // 先发布结果再移除活动委托，与 onFreezeAck 拒绝路径保持相同顺序。
-            reject(record, reason);
+            reject(context, record, reason);
             removeOrder(record);
-            archiveIfTerminal(record);
-            notifyStatus(record, reason);
+            archiveIfTerminal(context, record);
+            notifyStatus(context, record, reason);
             return;
         }
         record.status = statusFor(record.filledQuantity, record.quantity);
@@ -461,45 +568,48 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             // 市价单 IOC 未成交部分、金额驱动的市价买预算耗尽、或限价单微尘剩余：不挂单，
             // 退回未使用冻结。有成交的保留成交状态（PARTIALLY_FILLED），不按订单取消处理；
             // 完全未成交才按取消处理。
-            release(record);
+            release(context, record);
             if (record.filledQuantity > 0L) {
-                archiveClosed(record);
+                archiveClosed(context, record);
             } else {
                 record.status = OrderStatus.CANCELED.code();
-                archiveIfTerminal(record);
+                archiveIfTerminal(context, record);
                 notifyCanceled = true;
             }
         } else {
-            archiveIfTerminal(record);
+            archiveIfTerminal(context, record);
         }
         if (notifyCanceled) {
             // 无成交的 IOC/市价单按取消收尾：把本批次已有通知消息更新为 CANCELED。
-            notifyStatus(record, RejectReason.NONE.code());
+            notifyStatus(context, record, RejectReason.NONE.code());
         }
     }
 
     /**
      * 按 Order 自己维护的剩余冻结额发起释放；Account 不查询订单，也不保存冻结记录。
      */
-    private void release(OrderRecord record) {
+    private void release(OrderLaneContext context, OrderRecord record) {
         long amount = record.frozenRemaining;
         if (amount <= 0L) {
             return;
         }
         record.frozenRemaining = 0L;
-        asyncAccount.release(record.userId, record.orderId, record.frozenAccountId, amount);
+        asyncAccount.release(
+                context, record.userId, record.orderId, record.frozenAccountId, amount);
     }
 
     /** 拒绝路径统一埋点：记录被拒委托（含原始尝试价格/数量）。 */
-    private void reject(OrderRequest request, byte reason) {
+    private void reject(OrderLaneContext context, OrderRequest request, byte reason) {
         history.onReject(
+                context,
                 request.orderId(), request.userId(), request.symbolId(), request.side(),
                 reason, request.price(), request.quantity(), nowMicros());
     }
 
     /** 已建订单记录后的拒绝路径；订单已从 orders 删除或从未进入撮合时，结果写入历史表。 */
-    private void reject(OrderRecord record, byte reason) {
+    private void reject(OrderLaneContext context, OrderRecord record, byte reason) {
         history.onReject(
+                context,
                 record.orderId, record.userId, record.symbolId, record.side,
                 reason, record.price, record.quantity, record.updatedAtMicros);
     }
@@ -508,12 +618,15 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 撤单请求级拒绝（非本人、交易对引擎缺失或订单已不在引擎中）：写入拒绝历史，并向请求方
      * 推送一条 REJECTED 委托通知（原因 {@link RejectReason#UNKNOWN_ORDER}）。
      */
-    private void rejectUnknown(long orderId, long userId, int symbolId) {
+    private void rejectUnknown(
+            OrderLaneContext context, long orderId, long userId, int symbolId) {
         long now = nowMicros();
         history.onReject(
+                context,
                 orderId, userId, symbolId, (byte) 0,
                 RejectReason.UNKNOWN_ORDER.code(), 0L, 0L, now);
         notificationSink.onRequestRejected(
+                context,
                 orderId, userId, symbolId, RejectReason.UNKNOWN_ORDER.code(),
                 0L, now, 0L, now);
     }
@@ -535,25 +648,28 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 外层不再构造临时 {@link OrderNotificationRecord}，由通知出口按订单状态直接生成/更新
      * 批次内可复用的通知消息。
      */
-    private void notifyCreated(OrderRecord record, byte rejectReason) {
-        notifyOrderState(record, rejectReason, true);
+    private void notifyCreated(
+            OrderLaneContext context, OrderRecord record, byte rejectReason) {
+        notifyOrderState(context, record, rejectReason, true);
     }
 
     /** 拒单/撤单/尘量关闭/无成交 IOC 取消等非成交状态更新：复用同 orderId 已有通知消息原地更新。 */
-    private void notifyStatus(OrderRecord record, byte rejectReason) {
-        notifyOrderState(record, rejectReason, false);
+    private void notifyStatus(
+            OrderLaneContext context, OrderRecord record, byte rejectReason) {
+        notifyOrderState(context, record, rejectReason, false);
     }
 
     private void notifyOrderState(
+            OrderLaneContext context,
             OrderRecord record, byte rejectReason, boolean created) {
         if (record == null) {
             return;
         }
         long updatedAt = record.updatedAtMicros;
         if (created) {
-            notificationSink.onOrderCreated(record, rejectReason, updatedAt);
+            notificationSink.onOrderCreated(context, record, rejectReason, updatedAt);
         } else {
-            notificationSink.onOrderStatus(record, rejectReason, updatedAt);
+            notificationSink.onOrderStatus(context, record, rejectReason, updatedAt);
         }
     }
 
@@ -562,18 +678,22 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * 修改状态为部分成交/完全成交并累加成交量/金额；跨批次挂单等无已有消息时由出口新建。
      */
     private void notifyFill(
+            OrderLaneContext context,
             OrderRecord record, long fillQuantity, long fillAmount) {
         if (record == null) {
             return;
         }
-        notificationSink.onOrderFill(record, fillQuantity, fillAmount, record.updatedAtMicros);
+        notificationSink.onOrderFill(
+                context, record, fillQuantity, fillAmount, record.updatedAtMicros);
     }
 
     /**
      * 下单校验/路由失败的委托通知：尚未进入 {@link #orders}，直接按请求构造 REJECTED 记录，
      * 让用户同样能得到“订单失败”的高精度时间通知。
      */
-    private void notifyRejectedRequest(OrderRequest request, byte rejectReason, long eventMicros) {
+    private void notifyRejectedRequest(
+            OrderLaneContext context,
+            OrderRequest request, byte rejectReason, long eventMicros) {
         long submittedAt;
         long submittedNanos = submittedNanosOf(request);
         if (submittedNanos > 0L) {
@@ -585,6 +705,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             }
         }
         notificationSink.onRequestRejected(
+                context,
                 request.orderId(),
                 request.userId(),
                 request.symbolId(),
@@ -600,7 +721,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * CANCELED 或 REJECTED；非终态不产生记录。所有终态都不再可撮合、可撤单，
      * 因此统一生成终态历史记录并从活动 {@link #orders} 表移除。
      */
-    private void archiveIfTerminal(OrderRecord record) {
+    private void archiveIfTerminal(OrderLaneContext context, OrderRecord record) {
         if (record == null || record.archived) {
             return;
         }
@@ -610,24 +731,26 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
                 && status != OrderStatus.REJECTED.code()) {
             return;
         }
-        archiveRecord(record, status);
+        archiveRecord(context, record, status);
     }
 
     /**
      * IOC/市价单有成交但剩余部分不挂簿时的收尾：保留 PARTIALLY_FILLED 成交状态，
      * 不再按 CANCELED 处理，但该委托已无后续成交可能，仍强制移出活动委托并写出终态历史。
      */
-    private void archiveClosed(OrderRecord record) {
+    private void archiveClosed(OrderLaneContext context, OrderRecord record) {
         if (record == null || record.archived) {
             return;
         }
-        archiveRecord(record, record.status);
+        archiveRecord(context, record, record.status);
     }
 
-    private void archiveRecord(OrderRecord record, byte status) {
+    private void archiveRecord(
+            OrderLaneContext context, OrderRecord record, byte status) {
         record.archived = true;
         removeOrder(record);
         orderHistory.onOrderHistory(
+                context,
                 record.orderId,
                 record.userId,
                 record.symbolId,
@@ -648,16 +771,18 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     private void indexOrder(OrderRecord record) {
         Long orderKey = orderIdKey(record);
         Long userKey = userIdKey(record);
-        ordersByUser.compute(userKey, (userId, ids) -> {
-            Set<Long> set = ids == null ? ConcurrentHashMap.newKeySet() : ids;
-            set.add(orderKey);
-            return set;
-        });
-        ordersBySymbol.compute(record.symbolId, (symbolId, ids) -> {
-            Set<Long> set = ids == null ? ConcurrentHashMap.newKeySet() : ids;
-            set.add(orderKey);
-            return set;
-        });
+        // removeOrder 已保留空集合，集合对象不再被删除；只有首次创建需要 computeIfAbsent
+        // 原子占位，后续直接 get + Set.add，避免每单 CHM.compute 与 ThreadLocal 暂存键。
+        Set<Long> userIds = ordersByUser.get(userKey);
+        if (userIds == null) {
+            userIds = ordersByUser.computeIfAbsent(userKey, USER_INDEX_FACTORY);
+        }
+        userIds.add(orderKey);
+        Set<Long> symbolIds = ordersBySymbol.get(record.symbolId);
+        if (symbolIds == null) {
+            symbolIds = ordersBySymbol.computeIfAbsent(record.symbolId, SYMBOL_INDEX_FACTORY);
+        }
+        symbolIds.add(orderKey);
     }
 
     /** 从活动 orders 移除委托，并同步清理 userId/symbolId 实时查询索引。 */
@@ -667,21 +792,14 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         Long userKey = userIdKey(record);
         Set<Long> userIds = ordersByUser.get(userKey);
         if (userIds != null) {
+            // 保留空集合以便同一用户下一批订单复用，避免 removeOrder 删除后
+            // indexOrder 再次 newKeySet()/扩容导致 CHM 频繁 transfer 与节点分配。
             userIds.remove(orderKey);
-            if (userIds.isEmpty()) {
-                // 仅集合为空时才做一次原子清理；清理 lambda 在 CHM 锁内复查 isEmpty，
-                // 与 indexOrder 的 compute 串行，避免误删并发新加入的索引项。
-                ordersByUser.computeIfPresent(userKey,
-                        (userId, ids) -> ids.isEmpty() ? null : ids);
-            }
         }
         Set<Long> symbolIds = ordersBySymbol.get(record.symbolId);
         if (symbolIds != null) {
+            // 与 ordersByUser 同样保留空集合，避免同一交易对反复删除/重建集合。
             symbolIds.remove(orderKey);
-            if (symbolIds.isEmpty()) {
-                ordersBySymbol.computeIfPresent(record.symbolId,
-                        (symbolId, ids) -> ids.isEmpty() ? null : ids);
-            }
         }
     }
 
@@ -695,11 +813,11 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         return key;
     }
 
-    /** 返回可复用的装箱 userId；仅在缺失或不一致时补建。 */
-    private static Long userIdKey(OrderRecord record) {
+    /** 返回可复用的装箱 userId；仅在缺失或不一致时从共享缓存补建。 */
+    private Long userIdKey(OrderRecord record) {
         Long key = record.userIdKey;
         if (key == null || key.longValue() != record.userId) {
-            key = Long.valueOf(record.userId);
+            key = userIdKeyCache.get(record.userId);
             record.userIdKey = key;
         }
         return key;
@@ -828,7 +946,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         record.orderId = request.orderId();
         record.userId = request.userId();
         record.orderIdKey = Long.valueOf(record.orderId);
-        record.userIdKey = Long.valueOf(record.userId);
+        record.userIdKey = userIdKeyCache.get(record.userId);
         record.symbolId = request.symbolId();
         record.side = request.side();
         record.orderType = request.orderType();
@@ -846,7 +964,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             long submittedAt = HighResClock.normalizeEpochMicros(request.timestamp());
             record.submittedAtMicros = submittedAt > 0L ? submittedAt : now;
         }
-        initializeFrozen(record, engineSpecs.get(request.symbolId()));
+        initializeFrozen(record, specForSymbol(request.symbolId()));
         return record;
     }
 
@@ -995,8 +1113,8 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             if (bookState == null) {
                 throw new WalCorruptionException("order backup state contains null book");
             }
-            EngineSpec spec = engineSpecs.get(bookState.symbolId());
-            if (spec == null || !engines.containsKey(bookState.symbolId())) {
+            EngineSpec spec = specForSymbol(bookState.symbolId());
+            if (spec == null || engineForSymbol(bookState.symbolId()) == null) {
                 throw new WalCorruptionException(
                         "order backup state has unknown symbol: " + bookState.symbolId());
             }
@@ -1014,8 +1132,8 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
                 throw new WalCorruptionException(
                         "invalid order id/user in order backup state: orderId=" + entry.orderId());
             }
-            EngineSpec spec = engineSpecs.get(entry.symbolId());
-            if (spec == null || !engines.containsKey(entry.symbolId())) {
+            EngineSpec spec = specForSymbol(entry.symbolId());
+            if (spec == null || engineForSymbol(entry.symbolId()) == null) {
                 throw new WalCorruptionException(
                         "unknown symbol in order backup state: " + entry.symbolId());
             }
@@ -1043,7 +1161,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             record.orderId = entry.orderId();
             record.userId = entry.userId();
             record.orderIdKey = Long.valueOf(record.orderId);
-            record.userIdKey = Long.valueOf(record.userId);
+            record.userIdKey = userIdKeyCache.get(record.userId);
             record.symbolId = entry.symbolId();
             record.side = entry.side();
             record.orderType = entry.orderType();
@@ -1094,7 +1212,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         Map<Integer, MatchingEngine> restoredEngines = new LinkedHashMap<>();
         for (Map.Entry<Integer, MatchingEngine> entry : engines.entrySet()) {
             Integer symbolId = entry.getKey();
-            EngineSpec spec = engineSpecs.get(symbolId);
+            EngineSpec spec = specForSymbol(symbolId);
             MatchingEngine.EngineState bookState = booksBySymbol.get(symbolId);
             MatchingEngine engine = bookState == null
                     ? new MatchingEngine(
@@ -1107,6 +1225,13 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         }
         engines.clear();
         engines.putAll(restoredEngines);
+        java.util.Arrays.fill(enginesBySymbol, null);
+        for (Map.Entry<Integer, MatchingEngine> entry : restoredEngines.entrySet()) {
+            Integer symbolId = entry.getKey();
+            if (symbolId != null && symbolId >= 0 && symbolId < enginesBySymbol.length) {
+                enginesBySymbol[symbolId] = entry.getValue();
+            }
+        }
         orders.clear();
         orders.putAll(restoredOrders);
         ordersByUser.clear();
@@ -1146,7 +1271,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
     /** Modify is not part of the phase-5 MVP and is rejected explicitly. */
     @Override
     public OrderResult modify(long orderId, long userId, int symbolId) {
-        history.onReject(orderId, userId, symbolId, (byte) 0,
+        history.onReject(null, orderId, userId, symbolId, (byte) 0,
                 RejectReason.INVALID_ORDER.code(), 0L, 0L, nowMicros());
         return OrderResult.rejected(orderId, userId, symbolId, RejectReason.INVALID_ORDER.code());
     }
@@ -1158,7 +1283,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
 
     @Override
     public long bookVersion(int symbolId) {
-        MatchingEngine engine = engines.get(symbolId);
+        MatchingEngine engine = engineForSymbol(symbolId);
         return engine == null ? 0L : engine.bookVersion();
     }
 
@@ -1168,7 +1293,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      */
     @Override
     public OrderBookSnapshot depthSnapshot(int symbolId, int depth, long timestampMicros) {
-        MatchingEngine engine = engines.get(symbolId);
+        MatchingEngine engine = engineForSymbol(symbolId);
         if (engine == null) {
             return null;
         }
@@ -1187,6 +1312,45 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         }
         return new OrderBookSnapshot(
                 symbolId, engine.bookVersion(), timestampMicros, bids, asks);
+    }
+
+    /**
+     * 有界无锁 userId -> 装箱 Long 缓存（开放寻址 + 线性探测，表满或探测超限回退
+     * {@code Long.valueOf}，不阻塞、不扩容）。并发写入同一空槽时 CAS 失败后重新读取该槽
+     * 比较值：相等则复用，不等则继续探测；所有写入的 Long 值都等于 userId，因此读取方无须
+     * 额外同步即可安全共享。
+     */
+    private static final class UserIdKeyCache {
+        private static final int TABLE_SIZE = 2048;
+        private static final int MAX_PROBE = 8;
+        private static final int MASK = TABLE_SIZE - 1;
+        private final AtomicReferenceArray<Long> table = new AtomicReferenceArray<>(TABLE_SIZE);
+
+        Long get(long userId) {
+            int slot = mix(userId) & MASK;
+            for (int probe = 0; probe < MAX_PROBE; probe++) {
+                Long existing = table.get(slot);
+                if (existing == null) {
+                    Long created = Long.valueOf(userId);
+                    if (table.compareAndSet(slot, null, created)) {
+                        return created;
+                    }
+                    existing = table.get(slot);
+                    if (existing != null && existing.longValue() == userId) {
+                        return existing;
+                    }
+                } else if (existing.longValue() == userId) {
+                    return existing;
+                }
+                slot = (slot + 1) & MASK;
+            }
+            return Long.valueOf(userId);
+        }
+
+        private static int mix(long key) {
+            long h = key * 0x9E3779B97F4A7C15L;
+            return (int) (h ^ (h >>> 32));
+        }
     }
 
     /** 无本地持久化资源；保留生命周期入口以兼容调用方，队列消息的持久化由 WAL 模块负责。 */

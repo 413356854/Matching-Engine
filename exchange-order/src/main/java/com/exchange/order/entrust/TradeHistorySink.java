@@ -1,5 +1,7 @@
 package com.exchange.order.entrust;
 
+import com.exchange.common.context.OrderLaneContext;
+
 /**
  * 撮合成交记录出口。每次成交由 update 线程调用一次，Order Slot 在当前批次结束时把记录
  * 按批发送到 {@code order-slot-N-trade-aeron}，由 history 服务消费后写入 QuestDB {@code mf_trade}。
@@ -11,11 +13,12 @@ package com.exchange.order.entrust;
 @FunctionalInterface
 public interface TradeHistorySink {
 
-    TradeHistorySink NOOP = (tradeId, symbolId, price, quantity, amount,
+    TradeHistorySink NOOP = (context, tradeId, symbolId, price, quantity, amount,
                              takerOrderId, makerOrderId, takerSide, executedAtMicros) -> {
     };
 
     void onTradeHistory(
+            OrderLaneContext context,
             long tradeId,
             int symbolId,
             long price,

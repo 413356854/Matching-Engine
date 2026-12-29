@@ -12,6 +12,7 @@ import com.exchange.common.routing.SlotRouter;
 import com.exchange.common.trace.Trace;
 import com.exchange.common.trace.TraceScope;
 import com.exchange.gateway.order.GatewayOrderHandler;
+import com.exchange.gateway.order.OrderRequestPool;
 import com.exchange.transport.aeron.AeronSupport;
 import com.exchange.transport.aeron.OrderQueryClient;
 import io.aeron.Aeron;
@@ -45,6 +46,11 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
 
     private static final Logger LOG = System.getLogger(AeronOrderHandler.class.getName());
     private static final int INITIAL_ENCODE_BUFFER_BYTES = 256;
+    /**
+     * order-submit-wal 单条流的 IPC term 长度。全局 driver 默认 8m（发布窗口 4 MiB），
+     * 该流通过 channel 参数单独覆盖为 16m：发布窗口 8 MiB（约 65,536 笔 128B 订单帧）。
+     */
+    public static final String DEFAULT_ORDER_SUBMIT_WAL_TERM_LENGTH = "16m";
 
     private final Publication orderSubmitWalPublication;
     private final AtomicLong correlation =
@@ -86,7 +92,20 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
             long timeoutMillis,
             int queryStream,
             int replyStream) {
-        return open(aeron, settings, timeoutMillis, queryStream, replyStream, null);
+        return open(aeron, settings, timeoutMillis, queryStream, replyStream,
+                DEFAULT_ORDER_SUBMIT_WAL_TERM_LENGTH, null);
+    }
+
+    /** 同上，并覆盖 order-submit-wal 单条流的 IPC term 长度（如 "16m" 使发布窗口翻倍到 8 MiB）。 */
+    public static AeronOrderHandler open(
+            Aeron aeron,
+            AeronSettings settings,
+            long timeoutMillis,
+            int queryStream,
+            int replyStream,
+            String orderSubmitWalTermLength) {
+        return open(aeron, settings, timeoutMillis, queryStream, replyStream,
+                orderSubmitWalTermLength, null);
     }
 
     private static AeronOrderHandler open(
@@ -95,6 +114,7 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
             long timeoutMillis,
             int queryStream,
             int replyStream,
+            String orderSubmitWalTermLength,
             Aeron ownedAeron) {
         if (aeron == null) {
             throw new IllegalArgumentException("aeron must not be null");
@@ -104,7 +124,8 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
         OrderQueryClient queryClient = null;
         try {
             orderSubmitWalPublication = aeron.addPublication(
-                    settings.channel(), settings.orderSubmitWalStream());
+                    orderSubmitWalChannel(settings.channel(), orderSubmitWalTermLength),
+                    settings.orderSubmitWalStream());
             queryClient = OrderQueryClient.open(
                     aeron, settings.channel(), queryStream, replyStream, timeoutMillis);
         } catch (RuntimeException e) {
@@ -118,6 +139,51 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
                 orderSubmitWalPublication, slotCount, timeoutMillis, ownedAeron, queryClient);
     }
 
+    /**
+     * 把 term-length 参数附加/替换到 Aeron channel URI 上。只作用于 order-submit-wal
+     * publication；其他流和订阅端仍使用全局 aeron:ipc（订阅端按 streamId 连接，不受该参数影响）。
+     */
+    static String orderSubmitWalChannel(String channel, String termLength) {
+        String value = termLength == null ? "" : termLength.trim();
+        if (value.isEmpty()) {
+            return channel;
+        }
+        String param = "term-length=" + value;
+        int queryStart = channel.indexOf('?');
+        if (queryStart < 0) {
+            return channel + "?" + param;
+        }
+        String prefix = channel.substring(0, queryStart);
+        String[] parts = channel.substring(queryStart + 1).split("&");
+        StringBuilder result = new StringBuilder(prefix).append('?');
+        boolean first = true;
+        boolean replaced = false;
+        for (String part : parts) {
+            if (part.isEmpty()) {
+                continue;
+            }
+            if (part.startsWith("term-length=")) {
+                if (replaced) {
+                    continue;
+                }
+                part = param;
+                replaced = true;
+            }
+            if (!first) {
+                result.append('&');
+            }
+            result.append(part);
+            first = false;
+        }
+        if (!replaced) {
+            if (!first) {
+                result.append('&');
+            }
+            result.append(param);
+        }
+        return result.toString();
+    }
+
     /** 自建 Aeron 的便捷版本（Gateway 进程独立部署时使用）。 */
     public static AeronOrderHandler open(AeronSettings settings, long timeoutMillis) {
         return open(settings, timeoutMillis,
@@ -128,33 +194,44 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
             AeronSettings settings, long timeoutMillis, int queryStream, int replyStream) {
         Aeron aeron = AeronSupport.connect(settings.aeronDir());
         try {
-            return open(aeron, settings, timeoutMillis, queryStream, replyStream, aeron);
+            return open(aeron, settings, timeoutMillis, queryStream, replyStream,
+                    DEFAULT_ORDER_SUBMIT_WAL_TERM_LENGTH, aeron);
         } catch (RuntimeException e) {
             aeron.close();
             throw e;
         }
     }
 
+    int orderSubmitWalTermBufferLength() {
+        return orderSubmitWalPublication.termBufferLength();
+    }
+
     @Override
     public OrderResult submit(OrderRequest request) {
-        try (TraceScope ignored = Trace.rootSampled("order.gateway.submit")) {
-            OrderRequest assigned = assignOrderId(request);
-            int slot = SlotRouter.orderSlot(assigned.symbolId(), slotCount);
-            long correlationId = correlation.incrementAndGet();
-            byte[] buffer = encodeBuffer(OrderIngressCodec.newOrderLength(assigned));
-            int length;
-            try (TraceScope ignoredEncode = Trace.open("order.gateway.encode")) {
-                length = OrderIngressCodec.encodeNewOrderInto(correlationId, assigned, buffer);
+        try {
+            try (TraceScope ignored = Trace.rootSampled("order.gateway.submit")) {
+                // 请求端的 orderId 不生效：原地改为系统单调递增序列号，不再复制请求对象。
+                request.setOrderId(orderIdSequence.incrementAndGet());
+                int slot = SlotRouter.orderSlot(request.symbolId(), slotCount);
+                long correlationId = correlation.incrementAndGet();
+                byte[] buffer = encodeBuffer(OrderIngressCodec.newOrderLength(request));
+                int length;
+                try (TraceScope ignoredEncode = Trace.open("order.gateway.encode")) {
+                    length = OrderIngressCodec.encodeNewOrderInto(correlationId, request, buffer);
+                }
+                boolean sent;
+                try (TraceScope ignoredOffer = Trace.open("order.gateway.offer")) {
+                    sent = offer(orderSubmitWalPublication, buffer, length);
+                }
+                if (!sent) {
+                    LOG.log(Level.WARNING, "order {0} send failed: slot={1}", "submit", slot);
+                    return rejected(request.orderId(), request.userId(), request.symbolId());
+                }
+                return accepted(request);
             }
-            boolean sent;
-            try (TraceScope ignoredOffer = Trace.open("order.gateway.offer")) {
-                sent = offer(orderSubmitWalPublication, buffer, length);
-            }
-            if (!sent) {
-                LOG.log(Level.WARNING, "order {0} send failed: slot={1}", "submit", slot);
-                return rejected(assigned.orderId(), assigned.userId(), assigned.symbolId());
-            }
-            return accepted(assigned);
+        } finally {
+            // 编码 + offer 已完成（含失败/异常路径）：请求对象归还池；调用方不得在 submit 返回后继续读取。
+            OrderRequestPool.release(request);
         }
     }
 
@@ -165,21 +242,6 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
             encodeBuffers.set(buffer);
         }
         return buffer;
-    }
-
-    /** 请求端的 orderId 不生效，系统按单调递增序列号直接作为 orderId。 */
-    private OrderRequest assignOrderId(OrderRequest request) {
-        return new OrderRequest(
-                orderIdSequence.incrementAndGet(),
-                request.userId(),
-                request.symbolId(),
-                request.side(),
-                request.orderType(),
-                request.price(),
-                request.quantity(),
-                request.clientOrderId(),
-                request.timestamp(),
-                request.amount());
     }
 
     @Override

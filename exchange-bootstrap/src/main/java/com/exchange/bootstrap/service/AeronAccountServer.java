@@ -470,8 +470,11 @@ public final class AeronAccountServer implements AutoCloseable {
         /** Account Slot 单线程逐条 dispatch 复用：SettleFill 解码后立即消费、不跨条持有。 */
         private final AccountCommandCodec.SettleFill settleFillSlot =
                 new AccountCommandCodec.SettleFill();
-        /** 非 null 时处于启动回放：回执等 Aeron 出站只收集到本地，不直接写 Publication。 */
-        private final ThreadLocal<Consumer<AeronReplayOutput>> replayOutputs = new ThreadLocal<>();
+        /**
+         * 非 null 时处于启动回放：回执等 Aeron 出站只收集到本地，不直接写 Publication。
+         * 回放只允许在消费者启动前由恢复线程串行调用，故用普通字段避免每次 offer 查 ThreadLocal。
+         */
+        private volatile Consumer<AeronReplayOutput> replayOutputs;
         private volatile boolean running = true;
 
         volatile long handled;
@@ -546,10 +549,10 @@ public final class AeronAccountServer implements AutoCloseable {
                         "account replay batch mismatch: slot=" + batch.slotSource()
                                 + " type=" + batch.typeSource());
             }
-            if (replayOutputs.get() != null) {
+            if (replayOutputs != null) {
                 throw new IllegalStateException("nested account replay is not supported");
             }
-            replayOutputs.set(outputs);
+            replayOutputs = outputs;
             AeronFundsFlowSink capturedFundsFlow = fundsFlowSink instanceof AeronFundsFlowSink sink
                     ? sink : null;
             if (capturedFundsFlow != null) {
@@ -578,7 +581,7 @@ public final class AeronAccountServer implements AutoCloseable {
                                 slot, batch.sequence(), batch.recordCount());
                         offer(orderFreezeAckWalPublication, ack);
                     } finally {
-                        replayOutputs.remove();
+                        replayOutputs = null;
                         if (capturedFundsFlow != null) {
                             capturedFundsFlow.endReplayOutputCapture();
                         }
@@ -847,7 +850,7 @@ public final class AeronAccountServer implements AutoCloseable {
          * 发送回执：下游背压时无限重试，不能超时丢弃；只在关闭/Publication 关闭/消息过大时返回失败。
          */
         private boolean offer(Publication publication, byte[] payload) {
-            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs;
             if (replayOutput != null) {
                 replayOutput.accept(new AeronReplayOutput(slot, publication, payload, false));
                 return true;

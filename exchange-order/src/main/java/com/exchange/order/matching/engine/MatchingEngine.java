@@ -1,5 +1,6 @@
 package com.exchange.order.matching.engine;
 
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.market.OrderStatus;
 import com.exchange.common.market.OrderType;
 import com.exchange.common.market.Side;
@@ -153,6 +154,22 @@ public final class MatchingEngine {
             long price,
             long quantity,
             long amount) {
+        return submit(null, orderId, userId, side, orderType, price, quantity, amount);
+    }
+
+    /**
+     * 带 Order lane 上下文统一委托入口；上下文沿撮合回调首参透传给 {@link TradeSink}，
+     * 接入层据此定位当前 lane 的缓冲对象。
+     */
+    public byte submit(
+            OrderLaneContext context,
+            long orderId,
+            long userId,
+            byte side,
+            byte orderType,
+            long price,
+            long quantity,
+            long amount) {
         if (orderId <= 0L || userId <= 0L || quantity <= 0L
                 || (side != Side.BUY.code() && side != Side.SELL.code())
                 || (orderType != OrderType.LIMIT.code()
@@ -173,12 +190,17 @@ public final class MatchingEngine {
         } else if (price != 0L) {
             return SUBMIT_REJECTED_INVALID;
         }
-        if (index.contains(orderId)) {
-            return SUBMIT_REJECTED_DUPLICATE;
-        }
         Order order = pool.acquire();
         if (order == null) {
-            return SUBMIT_REJECTED_CAPACITY;
+            // 池满属于冷路径：保持原有优先级（重复单优先于容量拒绝）。
+            return index.contains(orderId)
+                    ? SUBMIT_REJECTED_DUPLICATE
+                    : SUBMIT_REJECTED_CAPACITY;
+        }
+        // 一次探测完成重复校验与索引插入；重复单不消耗池槽位与委托序列号。
+        if (!index.putIfAbsent(orderId, order.slot)) {
+            pool.release(order.slot);
+            return SUBMIT_REJECTED_DUPLICATE;
         }
         order.orderId = orderId;
         order.userId = userId;
@@ -188,11 +210,10 @@ public final class MatchingEngine {
         order.side = side;
         order.status = OrderStatus.NEW.code();
         order.sequence = ++orderSequence;
-        index.put(orderId, order.slot);
 
         boolean market = orderType == OrderType.MARKET.code();
         long budget = market && side == Side.BUY.code() ? amount : 0L;
-        boolean takerDust = matchTaker(order, market, budget);
+        boolean takerDust = matchTaker(context, order, market, budget);
 
         long remaining = order.remainingQuantity();
         if (remaining == 0L) {
@@ -240,7 +261,7 @@ public final class MatchingEngine {
         book.removeOrder(order);
         order.price = newPrice;
         order.quantity = newQuantity;
-        boolean takerDust = matchTaker(order, false, 0L);
+        boolean takerDust = matchTaker(null, order, false, 0L);
         long remaining = order.remainingQuantity();
         if (remaining == 0L) {
             order.status = OrderStatus.FILLED.code();
@@ -265,7 +286,8 @@ public final class MatchingEngine {
      *
      * @return taker 剩余量在该价位因金额 floor 为 0 被判定为微尘时为 true
      */
-    private boolean matchTaker(Order taker, boolean market, long budget) {
+    private boolean matchTaker(
+            OrderLaneContext context, Order taker, boolean market, long budget) {
         boolean bid = taker.side == Side.BUY.code();
         boolean budgetActive = market && bid && budget > 0L;
         long budgetRemaining = budget;
@@ -294,7 +316,7 @@ public final class MatchingEngine {
 
             // 挂单剩余在当前价位永远算不出非零金额：关闭并通知委托侧收尾退款。
             if (isDust(makerPrice, maker.remainingQuantity())) {
-                closeDustOrder(maker);
+                closeDustOrder(context, maker);
                 continue;
             }
 
@@ -325,7 +347,7 @@ public final class MatchingEngine {
             taker.filledQuantity += fillQuantity;
             book.fillOrder(maker, fillQuantity);
             tradeSink.onTrade(
-                    tradeId, symbolId, tradePrice, fillQuantity,
+                    context, tradeId, symbolId, tradePrice, fillQuantity,
                     taker.orderId, maker.orderId, taker.side);
             if (budgetActive) {
                 budgetRemaining -= amount;
@@ -339,7 +361,7 @@ public final class MatchingEngine {
                 maker.status = OrderStatus.PARTIALLY_FILLED.code();
                 if (isDust(makerPrice, maker.remainingQuantity())) {
                     // 部分成交后剩余变成微尘：立即关闭，不留在簿中等待下一次撮合。
-                    closeDustOrder(maker);
+                    closeDustOrder(context, maker);
                 }
             }
         }
@@ -347,13 +369,13 @@ public final class MatchingEngine {
     }
 
     /** 从订单簿移除微尘挂单并回调委托侧收尾。 */
-    private void closeDustOrder(Order maker) {
+    private void closeDustOrder(OrderLaneContext context, Order maker) {
         long closedOrderId = maker.orderId;
         book.removeOrder(maker);
         maker.status = OrderStatus.CANCELED.code();
         index.remove(closedOrderId);
         pool.release(maker.slot);
-        tradeSink.onOrderClosed(closedOrderId);
+        tradeSink.onOrderClosed(context, closedOrderId);
     }
 
     private long amountAt(long price, long quantity) {

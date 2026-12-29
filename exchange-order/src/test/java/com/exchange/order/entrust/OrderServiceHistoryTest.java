@@ -3,6 +3,7 @@ package com.exchange.order.entrust;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.exchange.common.api.OrderRequest;
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.history.HistorySink;
 import com.exchange.common.history.HistoryStats;
 import com.exchange.common.history.TradeHistoryRecord;
@@ -77,8 +78,9 @@ class OrderServiceHistoryTest {
             new NoopAccountPort(),
             Map.of(SYMBOL, new OrderService.EngineSpec(1_024, 1_024, 0, 1)), sink,
             OrderHistorySink.NOOP,
-            (tradeId, symbolId, price, quantity, amount, takerOrderId, makerOrderId,
-                    takerSide, executedAtMicros) ->
+            (OrderLaneContext context, long tradeId, int symbolId, long price, long quantity,
+                    long amount, long takerOrderId, long makerOrderId,
+                    byte takerSide, long executedAtMicros) ->
                     trades.add(new TradeHistoryRecord(
                             tradeId, symbolId, price, quantity, amount,
                             takerOrderId, makerOrderId, takerSide, executedAtMicros)));

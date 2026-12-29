@@ -2,6 +2,7 @@ package com.exchange.bootstrap.service;
 
 import com.exchange.common.api.OrderQueryResult;
 import com.exchange.common.api.OrderSummary;
+import com.exchange.common.context.OrderLaneContext;
 import com.exchange.common.backup.BackupModule;
 import com.exchange.common.backup.BackupRecord;
 import com.exchange.common.entity.OrderRecord;
@@ -830,6 +831,8 @@ public final class AeronOrderServer implements AutoCloseable {
          * （买方腿/卖方腿），实测约 2,000 条/批；单笔 taker 可扫多档，池满自动扩容。
          */
         private static final int SETTLE_FILL_POOL_CAPACITY = 4 * OrderSlotBatchCodec.MAX_RECORDS;
+        /** Freeze 池预建容量：入站批 ≤1000 条消息、每条最多产出 1 条 Freeze，池满自动扩容。 */
+        private static final int FREEZE_POOL_CAPACITY = OrderSlotBatchCodec.MAX_RECORDS;
 
         /** SettleFill 复用池（非线程安全；每条 lane 的 {@link LaneBuffers} 独占一个）。 */
         private static final class SettleFillPool {
@@ -854,6 +857,40 @@ public final class AeronOrderServer implements AutoCloseable {
                 }
                 used++;
                 return fill;
+            }
+
+            void reset() {
+                used = 0;
+            }
+        }
+
+        /**
+         * Freeze 复用池（非线程安全；每条 lane 的 {@link LaneBuffers} 独占一个）。
+         * insert lane 入站批 ≤{@value OrderSlotBatchCodec#MAX_RECORDS} 条，每条消息最多产出
+         * 一条 Freeze；预建容量取 {@value #FREEZE_POOL_CAPACITY}，池满自动扩容。
+         */
+        private static final class FreezePool {
+            private AccountCommandCodec.Freeze[] records;
+            private int used;
+
+            FreezePool(int capacity) {
+                records = new AccountCommandCodec.Freeze[capacity];
+                for (int i = 0; i < capacity; i++) {
+                    records[i] = new AccountCommandCodec.Freeze();
+                }
+            }
+
+            AccountCommandCodec.Freeze acquire() {
+                if (used == records.length) {
+                    records = java.util.Arrays.copyOf(records, records.length * 2);
+                }
+                AccountCommandCodec.Freeze freeze = records[used];
+                if (freeze == null) {
+                    freeze = new AccountCommandCodec.Freeze();
+                    records[used] = freeze;
+                }
+                used++;
+                return freeze;
             }
 
             void reset() {
@@ -966,7 +1003,7 @@ public final class AeronOrderServer implements AutoCloseable {
         }
 
         /** 一条执行线程在当前入站批次内的独立出站缓冲，避免两条线并发写同一列表/发送缓冲。 */
-        private final class LaneBuffers {
+        private final class LaneBuffers implements OrderLaneContext {
             final String name;
             final HistoryBatchBuffer historyBatch;
             /**
@@ -978,6 +1015,14 @@ public final class AeronOrderServer implements AutoCloseable {
             /** SettleFill 复用池（本批 encode/offer 完成、accountCommands 清空后整批归还）。 */
             final SettleFillPool settleFillPool =
                     new SettleFillPool(SETTLE_FILL_POOL_CAPACITY);
+            /** insert 线 Freeze 复用池（本批 encode/offer 完成、accountCommands 清空后整批归还）。 */
+            final FreezePool freezePool = new FreezePool(FREEZE_POOL_CAPACITY);
+            /**
+             * 入站批次 payload 复用缓冲（单 lane 线程独占，按最大批次长度按需扩容）：
+             * 复用缓冲直接解码，避免每批 new byte[length] 的整包拷贝分配。
+             */
+            static final int INBOUND_PAYLOAD_INITIAL_CAPACITY = 128 * 1024;
+            byte[] inboundPayload = new byte[INBOUND_PAYLOAD_INITIAL_CAPACITY];
             /**
              * 历史记录对象池预建容量：入站批 ≤1000 命令，实测每批约 1,500 条成交 / 930 条终态
              * （单笔 taker 可扫多档 maker，最坏可超过 2×）；池满时自动扩容。
@@ -1044,11 +1089,13 @@ public final class AeronOrderServer implements AutoCloseable {
         private final HistorySink historySink;
         private final LaneBuffers insertLane;
         private final LaneBuffers updateLane;
-        private final ThreadLocal<LaneBuffers> activeLane = new ThreadLocal<>();
         private final OrderSlotLaneExecutor lanes;
         private final OrderServiceImpl service;
-        /** 非 null 时处于启动回放：所有出站消息写入本地集合，不直接写 Aeron。 */
-        private final ThreadLocal<Consumer<AeronReplayOutput>> replayOutputs = new ThreadLocal<>();
+        /**
+         * 非 null 时处于启动回放：所有出站消息写入本地集合，不直接写 Aeron。
+         * 回放只允许在消费者启动前由恢复线程串行调用，故用普通字段避免每次 offer 查 ThreadLocal。
+         */
+        private volatile Consumer<AeronReplayOutput> replayOutputs;
         private volatile boolean running = true;
 
         final AtomicLong handled = new AtomicLong();
@@ -1144,16 +1191,14 @@ public final class AeronOrderServer implements AutoCloseable {
                     new OrderSlotBatchCodec.DecodedBatch(slot, lane, batch.sequence(), messages);
             LaneBuffers laneBuffers = lane == OrderSlotBatchCodec.Lane.INSERT
                     ? insertLane : updateLane;
-            if (activeLane.get() != null || replayOutputs.get() != null) {
+            if (replayOutputs != null) {
                 throw new IllegalStateException("nested order replay is not supported");
             }
-            activeLane.set(laneBuffers);
-            replayOutputs.set(outputs);
+            replayOutputs = outputs;
             try {
                 processLane(laneBuffers, decoded);
             } finally {
-                replayOutputs.remove();
-                activeLane.remove();
+                replayOutputs = null;
             }
         }
 
@@ -1229,17 +1274,21 @@ public final class AeronOrderServer implements AutoCloseable {
                 if (length <= 0 || !running) {
                     return;
                 }
-                byte[] payload = new byte[length];
+                byte[] payload = laneBuffers.inboundPayload;
+                if (payload.length < length) {
+                    payload = new byte[length];
+                    laneBuffers.inboundPayload = payload;
+                }
                 OrderSlotBatchCodec.DecodedBatch batch;
                 try {
-                    buffer.getBytes(offset, payload);
+                    buffer.getBytes(offset, payload, 0, length);
                 } catch (RuntimeException e) {
                     decodeErrors.incrementAndGet();
                     LOG.log(Level.ERROR, "order slot {0}: failed to copy order slot batch", slot, e);
                     return;
                 }
                 try {
-                    batch = OrderSlotBatchCodec.decodeMessages(payload);
+                    batch = OrderSlotBatchCodec.decodeMessagesForSlot(payload, 0, length);
                 } catch (RuntimeException e) {
                     decodeErrors.incrementAndGet();
                     LOG.log(Level.ERROR, "order slot {0}: failed to decode order slot batch", slot, e);
@@ -1299,19 +1348,14 @@ public final class AeronOrderServer implements AutoCloseable {
 
         private void processLane(
                 LaneBuffers lane, OrderSlotBatchCodec.DecodedBatch batch) {
-            activeLane.set(lane);
             lane.records.addAndGet(batch.recordCount());
             try {
                 for (OrderIngressCodec.Message message : batch.messages()) {
-                    processMessage(message);
+                    processMessage(lane, message);
                 }
             } finally {
-                try {
-                    flushFlowTimings(lane);
-                    finishLane(lane, batch);
-                } finally {
-                    activeLane.remove();
-                }
+                flushFlowTimings(lane);
+                finishLane(lane, batch);
             }
         }
 
@@ -1417,10 +1461,10 @@ public final class AeronOrderServer implements AutoCloseable {
             }
         }
 
-        private void processMessage(OrderIngressCodec.Message message) {
+        private void processMessage(LaneBuffers lane, OrderIngressCodec.Message message) {
             handled.incrementAndGet();
             try {
-                dispatch(message);
+                dispatch(lane, message);
             } catch (RuntimeException e) {
                 decodeErrors.incrementAndGet();
                 LOG.log(Level.ERROR,
@@ -1431,7 +1475,7 @@ public final class AeronOrderServer implements AutoCloseable {
 
         /** 把本入站批次产生的 history 事件一次性交给 history 模块的批量接收接口。 */
         private void flushHistoryBatch(LaneBuffers lane) {
-            if (replayOutputs.get() != null) {
+            if (replayOutputs != null) {
                 // 历史事件不属于 Aeron 队列产出；回放期间不能直接重复写历史库，也不能留给
                 // 正常消费后的第一批顺带刷出。普通历史数据由既有历史流按自身检查点恢复。
                 lane.historyBatch.drainBatch();
@@ -1459,8 +1503,9 @@ public final class AeronOrderServer implements AutoCloseable {
                 }
             } finally {
                 lane.accountCommands.clear();
-                // SettleFill 字段已同步编码进批次信封并完成 offer（Aeron 同步拷贝/回放 clone），整批归还池。
+                // SettleFill/Freeze 字段已同步编码进批次信封并完成 offer（Aeron 同步拷贝/回放 clone），整批归还池。
                 lane.settleFillPool.reset();
+                lane.freezePool.reset();
             }
         }
 
@@ -1540,7 +1585,7 @@ public final class AeronOrderServer implements AutoCloseable {
          */
         private boolean tryOffer(
                 Publication publication, byte[] payload, LaneBuffers lane) {
-            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs;
             if (replayOutput != null) {
                 replayOutput.accept(new AeronReplayOutput(slot, publication, payload, true));
                 return true;
@@ -1673,7 +1718,7 @@ public final class AeronOrderServer implements AutoCloseable {
          * 丢弃，普通背压则短暂重试；绝不能让 Order update 线程因为可选的进度确认阻塞。
          */
         private void tryOfferSettleAck(LaneBuffers lane, byte[] payload) {
-            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs;
             if (replayOutput != null) {
                 replayOutput.accept(new AeronReplayOutput(slot, settleAckPublication, payload, false));
                 return;
@@ -1717,15 +1762,15 @@ public final class AeronOrderServer implements AutoCloseable {
             offer(accountFreezeWalPublication, record, lane);
         }
 
-        private void dispatch(OrderIngressCodec.Message message) {
-            LaneBuffers lane = currentLane();
+        private void dispatch(LaneBuffers lane, OrderIngressCodec.Message message) {
             try {
                 long startedNanos = System.nanoTime();
                 switch (message) {
                     case OrderIngressCodec.NewOrder newOrder -> {
                         newOrders.incrementAndGet();
                         try {
-                            service.submitAsync(newOrder.request(), newOrder.correlationId());
+                            service.submitAsync(
+                                    lane, newOrder.request(), newOrder.correlationId());
                         } finally {
                             long ended = System.nanoTime();
                             lane.newOrderTiming.add(ended - startedNanos);
@@ -1735,7 +1780,7 @@ public final class AeronOrderServer implements AutoCloseable {
                         cancels.incrementAndGet();
                         try {
                             service.cancelAsync(
-                                    cancel.orderId(), cancel.userId(),
+                                    lane, cancel.orderId(), cancel.userId(),
                                     cancel.symbolId(), cancel.correlationId());
                         } finally {
                             long ended = System.nanoTime();
@@ -1746,7 +1791,7 @@ public final class AeronOrderServer implements AutoCloseable {
                         freezeAcks.incrementAndGet();
                         try {
                             service.onFreezeAck(
-                                    ack.orderId(), ack.freezeId(), ack.userId(),
+                                    lane, ack.orderId(), ack.freezeId(), ack.userId(),
                                     ack.symbolId(), ack.result());
                         } finally {
                             long ended = System.nanoTime();
@@ -1760,26 +1805,46 @@ public final class AeronOrderServer implements AutoCloseable {
             }
         }
 
-        private LaneBuffers currentLane() {
-            LaneBuffers lane = activeLane.get();
-            if (lane == null) {
-                throw new IllegalStateException(
-                        "order slot " + slot + " callback must run on an insert/update lane");
+        private LaneBuffers requireLane(OrderLaneContext context) {
+            if (context instanceof LaneBuffers lane) {
+                return lane;
             }
-            return lane;
+            throw laneContextRequired();
+        }
+
+        private IllegalStateException laneContextRequired() {
+            return new IllegalStateException(
+                    "order slot " + slot + " callback requires OrderLaneContext");
         }
 
         @Override
         public void freeze(
                 long userId, long orderId, long freezeId,
                 int symbolId, int accountId, long amount) {
-            currentLane().accountCommands.add(new AccountCommandCodec.Freeze(
-                    userId, orderId, freezeId, symbolId, accountId, amount));
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void freeze(
+                OrderLaneContext context,
+                long userId, long orderId, long freezeId,
+                int symbolId, int accountId, long amount) {
+            LaneBuffers lane = requireLane(context);
+            AccountCommandCodec.Freeze freeze = lane.freezePool.acquire();
+            freeze.set(userId, orderId, freezeId, symbolId, accountId, amount);
+            lane.accountCommands.add(freeze);
         }
 
         @Override
         public void release(long userId, long orderId, int accountId, long amount) {
-            currentLane().accountCommands.add(
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void release(
+                OrderLaneContext context,
+                long userId, long orderId, int accountId, long amount) {
+            requireLane(context).accountCommands.add(
                     new AccountCommandCodec.Release(userId, orderId, accountId, amount));
         }
 
@@ -1787,7 +1852,15 @@ public final class AeronOrderServer implements AutoCloseable {
         public void settleFill(
                 long userId, long tradeId, long orderId,
                 int debitAccountId, long debitAmount, int creditAccountId, long creditAmount) {
-            LaneBuffers lane = currentLane();
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void settleFill(
+                OrderLaneContext context,
+                long userId, long tradeId, long orderId,
+                int debitAccountId, long debitAmount, int creditAccountId, long creditAmount) {
+            LaneBuffers lane = requireLane(context);
             AccountCommandCodec.SettleFill fill = lane.settleFillPool.acquire();
             fill.set(userId, tradeId, orderId,
                     debitAccountId, debitAmount, creditAccountId, creditAmount);
@@ -1803,7 +1876,15 @@ public final class AeronOrderServer implements AutoCloseable {
         public void onTrade(
                 long tradeId, int symbolId, long price, long quantity, long amount,
                 long takerOrderId, long makerOrderId, byte takerSide, long executedAtMicros) {
-            currentLane().historyBatch.onTrade(
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void onTrade(
+                OrderLaneContext context,
+                long tradeId, int symbolId, long price, long quantity, long amount,
+                long takerOrderId, long makerOrderId, byte takerSide, long executedAtMicros) {
+            requireLane(context).historyBatch.onTrade(
                     tradeId, symbolId, price, quantity, amount,
                     takerOrderId, makerOrderId, takerSide, executedAtMicros);
         }
@@ -1813,7 +1894,16 @@ public final class AeronOrderServer implements AutoCloseable {
                 long orderId, long userId, int symbolId, byte side, byte status,
                 long price, long quantity, long filledQuantity, long remainingQuantity,
                 long createdAtMicros, long updatedAtMicros) {
-            currentLane().historyBatch.onOrder(
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void onOrder(
+                OrderLaneContext context,
+                long orderId, long userId, int symbolId, byte side, byte status,
+                long price, long quantity, long filledQuantity, long remainingQuantity,
+                long createdAtMicros, long updatedAtMicros) {
+            requireLane(context).historyBatch.onOrder(
                     orderId, userId, symbolId, side, status,
                     price, quantity, filledQuantity, remainingQuantity,
                     createdAtMicros, updatedAtMicros);
@@ -1823,7 +1913,15 @@ public final class AeronOrderServer implements AutoCloseable {
         public void onReject(
                 long orderId, long userId, int symbolId, byte side, byte reason,
                 long price, long quantity, long failedAtMicros) {
-            currentLane().historyBatch.onReject(
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void onReject(
+                OrderLaneContext context,
+                long orderId, long userId, int symbolId, byte side, byte reason,
+                long price, long quantity, long failedAtMicros) {
+            requireLane(context).historyBatch.onReject(
                     orderId, userId, symbolId, side, reason,
                     price, quantity, failedAtMicros);
         }
@@ -1832,13 +1930,22 @@ public final class AeronOrderServer implements AutoCloseable {
         public void onFundsFlow(
                 long userId, int accountId, byte op, long orderId, long tradeId,
                 long amount, long availableAfter, long frozenAfter, long occurredAtMicros) {
-            currentLane().historyBatch.onFundsFlow(
+            throw laneContextRequired();
+        }
+
+        @Override
+        public void onFundsFlow(
+                OrderLaneContext context,
+                long userId, int accountId, byte op, long orderId, long tradeId,
+                long amount, long availableAfter, long frozenAfter, long occurredAtMicros) {
+            requireLane(context).historyBatch.onFundsFlow(
                     userId, accountId, op, orderId, tradeId,
                     amount, availableAfter, frozenAfter, occurredAtMicros);
         }
 
         @Override
         public void onOrderHistory(
+                OrderLaneContext context,
                 long orderId,
                 long userId,
                 int symbolId,
@@ -1850,7 +1957,7 @@ public final class AeronOrderServer implements AutoCloseable {
                 long remainingQuantity,
                 long createdAtMicros,
                 long updatedAtMicros) {
-            LaneBuffers lane = currentLane();
+            LaneBuffers lane = requireLane(context);
             OrderHistoryRecord record = lane.orderHistoryPool.acquire();
             record.set(
                     orderId, userId, symbolId, side, status, price, quantity,
@@ -1860,6 +1967,7 @@ public final class AeronOrderServer implements AutoCloseable {
 
         @Override
         public void onTradeHistory(
+                OrderLaneContext context,
                 long tradeId,
                 int symbolId,
                 long price,
@@ -1869,7 +1977,7 @@ public final class AeronOrderServer implements AutoCloseable {
                 long makerOrderId,
                 byte takerSide,
                 long executedAtMicros) {
-            LaneBuffers lane = currentLane();
+            LaneBuffers lane = requireLane(context);
             TradeHistoryRecord record = lane.tradeHistoryPool.acquire();
             record.set(
                     tradeId, symbolId, price, quantity, amount,
@@ -1883,6 +1991,7 @@ public final class AeronOrderServer implements AutoCloseable {
          */
         @Override
         public void onRequestRejected(
+                OrderLaneContext context,
                 long orderId,
                 long userId,
                 int symbolId,
@@ -1891,7 +2000,7 @@ public final class AeronOrderServer implements AutoCloseable {
                 long submittedAtMicros,
                 long submittedAtNanos,
                 long updatedAtMicros) {
-            LaneBuffers lane = currentLane();
+            LaneBuffers lane = requireLane(context);
             lane.notifications.add(orderId).reset(
                     orderId,
                     userId,
@@ -1912,13 +2021,14 @@ public final class AeronOrderServer implements AutoCloseable {
          */
         @Override
         public void onOrderCreated(
+                OrderLaneContext context,
                 OrderRecord record,
                 byte rejectReason,
                 long updatedAtMicros) {
             if (record == null) {
                 return;
             }
-            LaneBuffers lane = currentLane();
+            LaneBuffers lane = requireLane(context);
             OrderNotificationRecord existing = lane.notifications.get(record.orderId);
             if (existing != null) {
                 existing.overwriteFromOrder(record, rejectReason, updatedAtMicros);
@@ -1942,13 +2052,14 @@ public final class AeronOrderServer implements AutoCloseable {
         /** 非成交状态更新（拒单/撤单/尘量关闭/无成交 IOC 取消）：复用已有消息原地更新。 */
         @Override
         public void onOrderStatus(
+                OrderLaneContext context,
                 OrderRecord record,
                 byte rejectReason,
                 long updatedAtMicros) {
             if (record == null) {
                 return;
             }
-            LaneBuffers lane = currentLane();
+            LaneBuffers lane = requireLane(context);
             OrderNotificationRecord existing = lane.notifications.get(record.orderId);
             if (existing != null) {
                 existing.overwriteFromOrder(record, rejectReason, updatedAtMicros);
@@ -1976,6 +2087,7 @@ public final class AeronOrderServer implements AutoCloseable {
          */
         @Override
         public void onOrderFill(
+                OrderLaneContext context,
                 OrderRecord record,
                 long fillQuantity,
                 long fillAmount,
@@ -1983,7 +2095,7 @@ public final class AeronOrderServer implements AutoCloseable {
             if (record == null) {
                 return;
             }
-            LaneBuffers lane = currentLane();
+            LaneBuffers lane = requireLane(context);
             OrderNotificationRecord existing = lane.notifications.get(record.orderId);
             if (existing != null) {
                 existing.applyFill(fillQuantity, fillAmount, record.status, updatedAtMicros);
@@ -2016,7 +2128,7 @@ public final class AeronOrderServer implements AutoCloseable {
                 return;
             }
             try {
-                if (replayOutputs.get() != null) {
+                if (replayOutputs != null) {
                     // 启动回放的旧批次不向 websocket 重放实时通知。
                     return;
                 }
@@ -2057,7 +2169,7 @@ public final class AeronOrderServer implements AutoCloseable {
          */
         private boolean offer(
                 Publication publication, byte[] payload, LaneBuffers lane) {
-            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs;
             if (replayOutput != null) {
                 replayOutput.accept(new AeronReplayOutput(slot, publication, payload, false));
                 return true;
@@ -2100,7 +2212,7 @@ public final class AeronOrderServer implements AutoCloseable {
          */
         private boolean offerDirect(
                 Publication publication, UnsafeBuffer payload, int length, LaneBuffers lane) {
-            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            Consumer<AeronReplayOutput> replayOutput = replayOutputs;
             if (replayOutput != null) {
                 byte[] copy = new byte[length];
                 payload.getBytes(0, copy, 0, length);

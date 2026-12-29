@@ -157,6 +157,70 @@ class OrderSlotBatchCodecTest {
     }
 
     @Test
+    void decodeMessagesForSlotSkipsClientOrderIdAndHonorsBufferSlice() {
+        com.exchange.common.api.OrderRequest request = new com.exchange.common.api.OrderRequest(
+                50_001L, 10_001L, 100, (byte) 1, (byte) 0,
+                100_000L, 10L, "c-50_001", 123L);
+        byte[] encoded = OrderSlotBatchCodec.encode(
+                1, OrderSlotBatchCodec.Lane.INSERT, 7L,
+                List.of(new OrderSlotBatchCodec.Record(
+                        OrderIngressCodec.encodeNewOrder(71L, request))));
+        byte[] padded = new byte[encoded.length + 9];
+        java.util.Arrays.fill(padded, (byte) 0x5A);
+        System.arraycopy(encoded, 0, padded, 4, encoded.length);
+
+        OrderSlotBatchCodec.DecodedBatch fast =
+                OrderSlotBatchCodec.decodeMessagesForSlot(padded, 4, encoded.length);
+        assertThat(fast.slot()).isEqualTo(1);
+        assertThat(fast.lane()).isEqualTo(OrderSlotBatchCodec.Lane.INSERT);
+        assertThat(fast.sequence()).isEqualTo(7L);
+        assertThat(fast.recordCount()).isEqualTo(1);
+        OrderIngressCodec.NewOrder newOrder =
+                (OrderIngressCodec.NewOrder) fast.messages().get(0);
+        assertThat(newOrder.correlationId()).isEqualTo(71L);
+        assertThat(newOrder.request().clientOrderId()).isEmpty();
+        assertThat(newOrder.request().orderId()).isEqualTo(50_001L);
+        assertThat(newOrder.request().userId()).isEqualTo(10_001L);
+        assertThat(newOrder.request().symbolId()).isEqualTo(100);
+        assertThat(newOrder.request().side()).isEqualTo((byte) 1);
+        assertThat(newOrder.request().orderType()).isEqualTo((byte) 0);
+        assertThat(newOrder.request().price()).isEqualTo(100_000L);
+        assertThat(newOrder.request().quantity()).isEqualTo(10L);
+        assertThat(newOrder.request().timestamp()).isEqualTo(123L);
+        assertThat(newOrder.request().amount()).isEqualTo(0L);
+
+        OrderIngressCodec.NewOrder full = (OrderIngressCodec.NewOrder)
+                OrderSlotBatchCodec.decodeMessages(encoded).messages().get(0);
+        assertThat(full.request().clientOrderId()).isEqualTo("c-50_001");
+
+        assertThatThrownBy(() -> OrderSlotBatchCodec.decodeMessagesForSlot(
+                padded, 4, encoded.length - 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderSlotBatchCodec.decodeMessagesForSlot(
+                padded, 5, encoded.length))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderSlotBatchCodec.decodeMessagesForSlot(
+                padded, 4, encoded.length + 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("trailing");
+        assertThatThrownBy(() -> OrderSlotBatchCodec.decodeMessagesForSlot(
+                padded, -1, encoded.length))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 跳过 clientOrderId 物化仍保留 modified-UTF8 合法性校验
+        byte[] payload = OrderIngressCodec.encodeNewOrder(71L, request);
+        int utfStart = payload.length - Long.BYTES - "c-50_001".length();
+        payload[utfStart] = (byte) 0xFF;
+        byte[] malformed = OrderSlotBatchCodec.encode(
+                1, OrderSlotBatchCodec.Lane.INSERT, 7L,
+                List.of(new OrderSlotBatchCodec.Record(payload)));
+        assertThatThrownBy(() -> OrderSlotBatchCodec.decodeMessagesForSlot(
+                malformed, 0, malformed.length))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("malformed");
+    }
+
+    @Test
     void rejectsLegacyPerRecordSequenceVersionWrongLaneTruncationAndTrailingBytes() {
         byte[] valid = OrderSlotBatchCodec.encode(
                 1, OrderSlotBatchCodec.Lane.INSERT, 1L,

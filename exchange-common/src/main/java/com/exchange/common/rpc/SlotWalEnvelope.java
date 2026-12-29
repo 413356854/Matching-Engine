@@ -1,8 +1,5 @@
 package com.exchange.common.rpc;
 
-import java.nio.BufferUnderflowException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -128,108 +125,116 @@ public final class SlotWalEnvelope {
             }
             recordCount = 0;
             sources.clear();
-            try {
-                ByteBuffer in = ByteBuffer.wrap(envelope, 0, length).order(ByteOrder.BIG_ENDIAN);
-                int magic = in.getInt();
-                short version = in.getShort();
-                int slotValue = in.getInt();
-                if (magic != MAGIC) {
+            int p = 0;
+            int magic = BigEndianBytes.getInt(envelope, p);
+            p += Integer.BYTES;
+            short version = BigEndianBytes.getShort(envelope, p);
+            p += Short.BYTES;
+            int slotValue = BigEndianBytes.getInt(envelope, p);
+            p += Integer.BYTES;
+            if (magic != MAGIC) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL envelope magic: 0x" + Integer.toHexString(magic));
+            }
+            if (version == LEGACY_SINGLE_VERSION) {
+                if (length < HEADER_LENGTH) {
                     throw new IllegalArgumentException(
-                            "invalid slot WAL envelope magic: 0x" + Integer.toHexString(magic));
+                            "slot WAL envelope too short: " + length);
                 }
-                if (version == LEGACY_SINGLE_VERSION) {
-                    if (length < HEADER_LENGTH) {
-                        throw new IllegalArgumentException(
-                                "slot WAL envelope too short: " + length);
-                    }
-                    long seq = in.getLong();
-                    if (slotValue < 0 || seq < 0L) {
-                        throw new IllegalArgumentException(
-                                "invalid slot WAL envelope fields: slot=" + slotValue
-                                        + " sequence=" + seq);
-                    }
-                    ensureRecordCapacity(1);
-                    recordOffsets[0] = in.position();
-                    recordLengths[0] = in.remaining();
-                    recordCount = 1;
-                    source = envelope;
-                    slot = slotValue;
-                    sequence = seq;
-                    return this;
-                }
-                if (version != VERSION && version != LEGACY_BATCH_VERSION) {
+                long seq = BigEndianBytes.getLong(envelope, p);
+                if (slotValue < 0 || seq < 0L) {
                     throw new IllegalArgumentException(
-                            "unsupported slot WAL envelope version: " + version);
+                            "invalid slot WAL envelope fields: slot=" + slotValue
+                                    + " sequence=" + seq);
                 }
-                if (slotValue < 0) {
-                    throw new IllegalArgumentException(
-                            "invalid slot WAL envelope slot: " + slotValue);
-                }
-                if (in.remaining() < Long.BYTES + Integer.BYTES) {
-                    throw new IllegalArgumentException(
-                            "slot WAL batch envelope missing sequence or record count");
-                }
-                long seq = in.getLong();
-                if (seq < 0L) {
-                    throw new IllegalArgumentException(
-                            "invalid slot WAL batch envelope sequence: " + seq);
-                }
-                if (version == VERSION) {
-                    if (in.remaining() < Integer.BYTES) {
-                        throw new IllegalArgumentException(
-                                "slot WAL batch envelope missing source progress count");
-                    }
-                    int sourceCount = in.getInt();
-                    if (sourceCount < 0
-                            || sourceCount > in.remaining() / SOURCE_ENTRY_LENGTH) {
-                        throw new IllegalArgumentException(
-                                "invalid slot WAL batch source progress count: " + sourceCount);
-                    }
-                    for (int i = 0; i < sourceCount; i++) {
-                        int orderSlot = in.getInt();
-                        byte laneCode = in.get();
-                        long sourceSequence = in.getLong();
-                        sources.add(new SourceProgress(
-                                orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode),
-                                sourceSequence));
-                    }
-                }
-                int count = in.getInt();
-                if (count <= 0) {
-                    throw new IllegalArgumentException(
-                            "invalid slot WAL batch record count: " + count);
-                }
-                if (count > in.remaining() / RECORD_HEADER_LENGTH) {
-                    throw new IllegalArgumentException(
-                            "invalid slot WAL batch record count: " + count);
-                }
-                ensureRecordCapacity(count);
-                for (int i = 0; i < count; i++) {
-                    if (in.remaining() < RECORD_HEADER_LENGTH) {
-                        throw new IllegalArgumentException(
-                                "slot WAL batch record header truncated");
-                    }
-                    int payloadLength = in.getInt();
-                    if (payloadLength < 0 || payloadLength > in.remaining()) {
-                        throw new IllegalArgumentException(
-                                "invalid slot WAL record payload length: " + payloadLength);
-                    }
-                    recordOffsets[i] = in.position();
-                    recordLengths[i] = payloadLength;
-                    in.position(in.position() + payloadLength);
-                }
-                if (in.hasRemaining()) {
-                    throw new IllegalArgumentException(
-                            "slot WAL batch envelope has trailing bytes: " + in.remaining());
-                }
+                ensureRecordCapacity(1);
+                recordOffsets[0] = HEADER_LENGTH;
+                recordLengths[0] = length - HEADER_LENGTH;
+                recordCount = 1;
                 source = envelope;
                 slot = slotValue;
                 sequence = seq;
-                recordCount = count;
                 return this;
-            } catch (BufferUnderflowException e) {
-                throw new IllegalArgumentException("slot WAL envelope truncated", e);
             }
+            if (version != VERSION && version != LEGACY_BATCH_VERSION) {
+                throw new IllegalArgumentException(
+                        "unsupported slot WAL envelope version: " + version);
+            }
+            if (slotValue < 0) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL envelope slot: " + slotValue);
+            }
+            if (length - p < Long.BYTES + Integer.BYTES) {
+                throw new IllegalArgumentException(
+                        "slot WAL batch envelope missing sequence or record count");
+            }
+            long seq = BigEndianBytes.getLong(envelope, p);
+            p += Long.BYTES;
+            if (seq < 0L) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL batch envelope sequence: " + seq);
+            }
+            if (version == VERSION) {
+                if (length - p < Integer.BYTES) {
+                    throw new IllegalArgumentException(
+                            "slot WAL batch envelope missing source progress count");
+                }
+                int sourceCount = BigEndianBytes.getInt(envelope, p);
+                p += Integer.BYTES;
+                if (sourceCount < 0
+                        || sourceCount > (length - p) / SOURCE_ENTRY_LENGTH) {
+                    throw new IllegalArgumentException(
+                            "invalid slot WAL batch source progress count: " + sourceCount);
+                }
+                for (int i = 0; i < sourceCount; i++) {
+                    int orderSlot = BigEndianBytes.getInt(envelope, p);
+                    p += Integer.BYTES;
+                    byte laneCode = envelope[p++];
+                    long sourceSequence = BigEndianBytes.getLong(envelope, p);
+                    p += Long.BYTES;
+                    sources.add(new SourceProgress(
+                            orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode),
+                            sourceSequence));
+                }
+            }
+            if (length - p < Integer.BYTES) {
+                throw new IllegalArgumentException("slot WAL envelope truncated");
+            }
+            int count = BigEndianBytes.getInt(envelope, p);
+            p += Integer.BYTES;
+            if (count <= 0) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL batch record count: " + count);
+            }
+            if (count > (length - p) / RECORD_HEADER_LENGTH) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL batch record count: " + count);
+            }
+            ensureRecordCapacity(count);
+            for (int i = 0; i < count; i++) {
+                if (length - p < RECORD_HEADER_LENGTH) {
+                    throw new IllegalArgumentException(
+                            "slot WAL batch record header truncated");
+                }
+                int payloadLength = BigEndianBytes.getInt(envelope, p);
+                p += RECORD_HEADER_LENGTH;
+                if (payloadLength < 0 || payloadLength > length - p) {
+                    throw new IllegalArgumentException(
+                            "invalid slot WAL record payload length: " + payloadLength);
+                }
+                recordOffsets[i] = p;
+                recordLengths[i] = payloadLength;
+                p += payloadLength;
+            }
+            if (p != length) {
+                throw new IllegalArgumentException(
+                        "slot WAL batch envelope has trailing bytes: " + (length - p));
+            }
+            source = envelope;
+            slot = slotValue;
+            sequence = seq;
+            recordCount = count;
+            return this;
         }
 
         private void ensureRecordCapacity(int count) {
@@ -424,44 +429,65 @@ public final class SlotWalEnvelope {
             byte[] target, int length, int slot, long sequence,
             byte[] payloadData, int[] payloadOffsets, int payloadCount,
             List<SourceProgress> sources) {
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(slot);
-        out.putLong(sequence);
-        out.putInt(sources.size());
+        int p = 0;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
+        BigEndianBytes.putShort(target, p, VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, slot);
+        p += Integer.BYTES;
+        BigEndianBytes.putLong(target, p, sequence);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, sources.size());
+        p += Integer.BYTES;
         for (SourceProgress source : sources) {
-            out.putInt(source.orderSlot());
-            out.put(source.lane().code());
-            out.putLong(source.sequence());
+            BigEndianBytes.putInt(target, p, source.orderSlot());
+            p += Integer.BYTES;
+            target[p++] = source.lane().code();
+            BigEndianBytes.putLong(target, p, source.sequence());
+            p += Long.BYTES;
         }
-        out.putInt(payloadCount);
+        BigEndianBytes.putInt(target, p, payloadCount);
+        p += Integer.BYTES;
         for (int i = 0; i < payloadCount; i++) {
             int start = payloadOffsets[i];
             int end = payloadOffsets[i + 1];
-            out.putInt(end - start);
-            out.put(payloadData, start, end - start);
+            int payloadLength = end - start;
+            BigEndianBytes.putInt(target, p, payloadLength);
+            p += Integer.BYTES;
+            System.arraycopy(payloadData, start, target, p, payloadLength);
+            p += payloadLength;
         }
     }
 
     private static void writeBatch(
             byte[] target, int length, int slot, long sequence,
             List<byte[]> payloads, List<SourceProgress> sources) {
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(slot);
-        out.putLong(sequence);
-        out.putInt(sources.size());
+        int p = 0;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
+        BigEndianBytes.putShort(target, p, VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, slot);
+        p += Integer.BYTES;
+        BigEndianBytes.putLong(target, p, sequence);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, sources.size());
+        p += Integer.BYTES;
         for (SourceProgress source : sources) {
-            out.putInt(source.orderSlot());
-            out.put(source.lane().code());
-            out.putLong(source.sequence());
+            BigEndianBytes.putInt(target, p, source.orderSlot());
+            p += Integer.BYTES;
+            target[p++] = source.lane().code();
+            BigEndianBytes.putLong(target, p, source.sequence());
+            p += Long.BYTES;
         }
-        out.putInt(payloads.size());
+        BigEndianBytes.putInt(target, p, payloads.size());
+        p += Integer.BYTES;
         for (byte[] payload : payloads) {
-            out.putInt(payload.length);
-            out.put(payload);
+            BigEndianBytes.putInt(target, p, payload.length);
+            p += Integer.BYTES;
+            System.arraycopy(payload, 0, target, p, payload.length);
+            p += payload.length;
         }
     }
 
@@ -470,102 +496,110 @@ public final class SlotWalEnvelope {
             throw new IllegalArgumentException(
                     "slot WAL envelope too short: " + (envelope == null ? 0 : envelope.length));
         }
-        try {
-            ByteBuffer in = ByteBuffer.wrap(envelope).order(ByteOrder.BIG_ENDIAN);
-            int magic = in.getInt();
-            short version = in.getShort();
-            int slot = in.getInt();
-            if (magic != MAGIC) {
-                throw new IllegalArgumentException(
-                        "invalid slot WAL envelope magic: 0x" + Integer.toHexString(magic));
-            }
-            if (version == LEGACY_SINGLE_VERSION) {
-                return decodeLegacySingle(in, envelope, slot);
-            }
-            if (version != VERSION && version != LEGACY_BATCH_VERSION) {
-                throw new IllegalArgumentException(
-                        "unsupported slot WAL envelope version: " + version);
-            }
-            if (slot < 0) {
-                throw new IllegalArgumentException("invalid slot WAL envelope slot: " + slot);
-            }
-            if (in.remaining() < Long.BYTES + Integer.BYTES) {
-                throw new IllegalArgumentException(
-                        "slot WAL batch envelope missing sequence or record count");
-            }
-            long sequence = in.getLong();
-            if (sequence < 0L) {
-                throw new IllegalArgumentException(
-                        "invalid slot WAL batch envelope sequence: " + sequence);
-            }
-            List<SourceProgress> sources = List.of();
-            if (version == VERSION) {
-                if (in.remaining() < Integer.BYTES) {
-                    throw new IllegalArgumentException(
-                            "slot WAL batch envelope missing source progress count");
-                }
-                int sourceCount = in.getInt();
-                if (sourceCount < 0
-                        || sourceCount > in.remaining() / SOURCE_ENTRY_LENGTH) {
-                    throw new IllegalArgumentException(
-                            "invalid slot WAL batch source progress count: " + sourceCount);
-                }
-                sources = new ArrayList<>(sourceCount);
-                for (int i = 0; i < sourceCount; i++) {
-                    int orderSlot = in.getInt();
-                    byte laneCode = in.get();
-                    long sourceSequence = in.getLong();
-                    sources.add(new SourceProgress(
-                            orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode),
-                            sourceSequence));
-                }
-            }
-            int count = in.getInt();
-            if (count <= 0) {
-                throw new IllegalArgumentException(
-                        "invalid slot WAL batch record count: " + count);
-            }
-            if (count > in.remaining() / RECORD_HEADER_LENGTH) {
-                throw new IllegalArgumentException(
-                        "invalid slot WAL batch record count: " + count);
-            }
-            List<Record> records = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                if (in.remaining() < RECORD_HEADER_LENGTH) {
-                    throw new IllegalArgumentException("slot WAL batch record header truncated");
-                }
-                int length = in.getInt();
-                if (length < 0 || length > in.remaining()) {
-                    throw new IllegalArgumentException(
-                            "invalid slot WAL record payload length: " + length);
-                }
-                byte[] payload = new byte[length];
-                in.get(payload);
-                records.add(new Record(payload));
-            }
-            if (in.hasRemaining()) {
-                throw new IllegalArgumentException(
-                        "slot WAL batch envelope has trailing bytes: " + in.remaining());
-            }
-            return new Envelope(slot, sequence, records, sources);
-        } catch (BufferUnderflowException e) {
-            throw new IllegalArgumentException("slot WAL envelope truncated", e);
+        int p = 0;
+        int magic = BigEndianBytes.getInt(envelope, p);
+        p += Integer.BYTES;
+        short version = BigEndianBytes.getShort(envelope, p);
+        p += Short.BYTES;
+        int slot = BigEndianBytes.getInt(envelope, p);
+        p += Integer.BYTES;
+        if (magic != MAGIC) {
+            throw new IllegalArgumentException(
+                    "invalid slot WAL envelope magic: 0x" + Integer.toHexString(magic));
         }
+        if (version == LEGACY_SINGLE_VERSION) {
+            return decodeLegacySingle(envelope, slot);
+        }
+        if (version != VERSION && version != LEGACY_BATCH_VERSION) {
+            throw new IllegalArgumentException(
+                    "unsupported slot WAL envelope version: " + version);
+        }
+        if (slot < 0) {
+            throw new IllegalArgumentException("invalid slot WAL envelope slot: " + slot);
+        }
+        if (envelope.length - p < Long.BYTES + Integer.BYTES) {
+            throw new IllegalArgumentException(
+                    "slot WAL batch envelope missing sequence or record count");
+        }
+        long sequence = BigEndianBytes.getLong(envelope, p);
+        p += Long.BYTES;
+        if (sequence < 0L) {
+            throw new IllegalArgumentException(
+                    "invalid slot WAL batch envelope sequence: " + sequence);
+        }
+        List<SourceProgress> sources = List.of();
+        if (version == VERSION) {
+            if (envelope.length - p < Integer.BYTES) {
+                throw new IllegalArgumentException(
+                        "slot WAL batch envelope missing source progress count");
+            }
+            int sourceCount = BigEndianBytes.getInt(envelope, p);
+            p += Integer.BYTES;
+            if (sourceCount < 0
+                    || sourceCount > (envelope.length - p) / SOURCE_ENTRY_LENGTH) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL batch source progress count: " + sourceCount);
+            }
+            sources = new ArrayList<>(sourceCount);
+            for (int i = 0; i < sourceCount; i++) {
+                int orderSlot = BigEndianBytes.getInt(envelope, p);
+                p += Integer.BYTES;
+                byte laneCode = envelope[p++];
+                long sourceSequence = BigEndianBytes.getLong(envelope, p);
+                p += Long.BYTES;
+                sources.add(new SourceProgress(
+                        orderSlot, OrderSlotBatchCodec.Lane.fromCode(laneCode),
+                        sourceSequence));
+            }
+        }
+        if (envelope.length - p < Integer.BYTES) {
+            throw new IllegalArgumentException("slot WAL envelope truncated");
+        }
+        int count = BigEndianBytes.getInt(envelope, p);
+        p += Integer.BYTES;
+        if (count <= 0) {
+            throw new IllegalArgumentException(
+                    "invalid slot WAL batch record count: " + count);
+        }
+        if (count > (envelope.length - p) / RECORD_HEADER_LENGTH) {
+            throw new IllegalArgumentException(
+                    "invalid slot WAL batch record count: " + count);
+        }
+        List<Record> records = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            if (envelope.length - p < RECORD_HEADER_LENGTH) {
+                throw new IllegalArgumentException("slot WAL batch record header truncated");
+            }
+            int length = BigEndianBytes.getInt(envelope, p);
+            p += RECORD_HEADER_LENGTH;
+            if (length < 0 || length > envelope.length - p) {
+                throw new IllegalArgumentException(
+                        "invalid slot WAL record payload length: " + length);
+            }
+            byte[] payload = new byte[length];
+            System.arraycopy(envelope, p, payload, 0, length);
+            p += length;
+            records.add(new Record(payload));
+        }
+        if (p != envelope.length) {
+            throw new IllegalArgumentException(
+                    "slot WAL batch envelope has trailing bytes: " + (envelope.length - p));
+        }
+        return new Envelope(slot, sequence, records, sources);
     }
 
-    private static Envelope decodeLegacySingle(
-            ByteBuffer in, byte[] envelope, int slot) {
+    private static Envelope decodeLegacySingle(byte[] envelope, int slot) {
         if (envelope.length < HEADER_LENGTH) {
             throw new IllegalArgumentException(
                     "slot WAL envelope too short: " + envelope.length);
         }
-        long sequence = in.getLong();
+        long sequence = BigEndianBytes.getLong(envelope, 4 + 2 + 4);
         if (slot < 0 || sequence < 0L) {
             throw new IllegalArgumentException(
                     "invalid slot WAL envelope fields: slot=" + slot + " sequence=" + sequence);
         }
-        byte[] payload = new byte[in.remaining()];
-        in.get(payload);
+        byte[] payload = new byte[envelope.length - HEADER_LENGTH];
+        System.arraycopy(envelope, HEADER_LENGTH, payload, 0, payload.length);
         return new Envelope(slot, sequence, List.of(new Record(payload)), List.of());
     }
 

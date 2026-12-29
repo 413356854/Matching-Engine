@@ -27,8 +27,9 @@ import java.nio.charset.StandardCharsets;
  * 偏移 {@value #ROUTING_TYPE_OFFSET} 为类型字节；偏移 {@value #ROUTING_SYMBOL_ID_OFFSET}
  * 起的 4 字节大端 int 为 symbolId（pairId）。WAL 分发只需要这两个字段，可用
  * {@link #type(byte[])} / {@link #symbolId(byte[])} 读取，无需解析后续字段、构造消息对象或
- * 解码 clientOrderId；Order Slot 批次入口由 {@link OrderSlotBatchCodec#decodeMessages(byte[])}
- * 按批次一次性调用 {@link #decode(byte[], int, int)} 解码全部入口消息对象。
+ * 解码 clientOrderId；Order Slot 批次入口由 {@link OrderSlotBatchCodec#decodeMessagesForSlot(byte[], int, int)}
+ * （或 {@link OrderSlotBatchCodec#decodeMessages(byte[])}）按批次一次性调用
+ * {@link #decodeForOrderSlot(byte[], int, int)} / {@link #decode(byte[], int, int)} 解码全部入口消息对象。
  * 若调整字段顺序或改用可变长字段，必须同步修改这些偏移并更新编码测试。</p>
  */
 public final class OrderIngressCodec {
@@ -309,6 +310,23 @@ public final class OrderIngressCodec {
      * 也不拷贝 payload。供 Order Slot 批次信封在 batch decode 时一次性解出消息对象集。
      */
     public static Message decode(byte[] payload, int offset, int length) {
+        return decodeMessage(payload, offset, length, true);
+    }
+
+    /**
+     * Order Slot 入站批次热路径专用：与 {@link #decode(byte[], int, int)} 使用同一线格式和
+     * 字段校验，但 **不物化 {@code clientOrderId} 字符串**（Order 侧不读取该字段；解码出的
+     * {@code OrderRequest.clientOrderId()} 固定为空字符串，仍校验其 modified-UTF8 格式/长度
+     * 不越界、并按其长度跳过以定位 timestamp/amount）。用于避免每单一个 String + 内部
+     * byte[] 拷贝。RPC / WAL 回放等需要完整 clientOrderId 的调用方仍使用
+     * {@link #decode(byte[])}。
+     */
+    public static Message decodeForOrderSlot(byte[] payload, int offset, int length) {
+        return decodeMessage(payload, offset, length, false);
+    }
+
+    private static Message decodeMessage(
+            byte[] payload, int offset, int length, boolean decodeClientOrderId) {
         if (payload == null || offset < 0 || length < 0
                 || offset > payload.length - length) {
             throw new IllegalArgumentException(
@@ -320,7 +338,7 @@ public final class OrderIngressCodec {
         }
         byte type = payload[offset];
         return switch (type) {
-            case TYPE_NEW_ORDER -> decodeNewOrder(payload, offset, length);
+            case TYPE_NEW_ORDER -> decodeNewOrder(payload, offset, length, decodeClientOrderId);
             case TYPE_CANCEL -> decodeCancel(payload, offset, length);
             case TYPE_FREEZE_ACK -> decodeFreezeAck(payload, offset, length);
             default -> throw new IllegalArgumentException("unknown order ingress type: " + type);
@@ -340,7 +358,8 @@ public final class OrderIngressCodec {
     public static final int FREEZE_ACK_LENGTH =
             1 + Long.BYTES * 3 + Integer.BYTES + 1 + Integer.BYTES;
 
-    private static Message decodeNewOrder(byte[] payload, int offset, int length) {
+    private static Message decodeNewOrder(
+            byte[] payload, int offset, int length, boolean decodeClientOrderId) {
         if (length < NEW_ORDER_MIN_LENGTH) {
             throw new IllegalArgumentException(
                     "order ingress NEW_ORDER too short: length=" + length
@@ -368,7 +387,13 @@ public final class OrderIngressCodec {
             throw new IllegalArgumentException(
                     "order ingress NEW_ORDER truncated clientOrderId: utfLength=" + utfLength);
         }
-        String clientOrderId = decodeModifiedUtf8(payload, p, utfLength);
+        String clientOrderId;
+        if (decodeClientOrderId) {
+            clientOrderId = decodeModifiedUtf8(payload, p, utfLength);
+        } else {
+            validateModifiedUtf8(payload, p, utfLength);
+            clientOrderId = "";
+        }
         p += utfLength;
         long timestamp = readLong(payload, p);
         p += Long.BYTES;
@@ -494,6 +519,42 @@ public final class OrderIngressCodec {
             }
         }
         return new String(chars, 0, count);
+    }
+
+    /**
+     * 不分配内存地校验 modified UTF-8 字节合法性（接受范围与 {@link #decodeModifiedUtf8} 一致）；
+     * 供 Order Slot 跳过 clientOrderId 物化时保留原格式校验语义。
+     */
+    private static void validateModifiedUtf8(byte[] payload, int offset, int length) {
+        int p = offset;
+        int end = offset + length;
+        while (p < end) {
+            int b1 = payload[p++] & 0xFF;
+            switch (b1 >> 4) {
+                case 0, 1, 2, 3, 4, 5, 6, 7 -> {
+                }
+                case 12, 13 -> {
+                    if (p >= end) {
+                        throw malformedUtf8();
+                    }
+                    int b2 = payload[p++] & 0xFF;
+                    if ((b2 & 0xC0) != 0x80) {
+                        throw malformedUtf8();
+                    }
+                }
+                case 14 -> {
+                    if (end - p < 2) {
+                        throw malformedUtf8();
+                    }
+                    int b2 = payload[p++] & 0xFF;
+                    int b3 = payload[p++] & 0xFF;
+                    if ((b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                        throw malformedUtf8();
+                    }
+                }
+                default -> throw malformedUtf8();
+            }
+        }
     }
 
     private static IllegalArgumentException malformedUtf8() {

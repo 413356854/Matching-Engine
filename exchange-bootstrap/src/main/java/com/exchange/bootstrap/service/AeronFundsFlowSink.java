@@ -53,7 +53,7 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
     private long sentRecords;
     private long droppedRecords;
     /** 启动回放模式：把本应发往 Aeron 的资金流水批次改为暂存，完成通知后再写出。 */
-    private final ThreadLocal<Consumer<AeronReplayOutput>> replayOutputs = new ThreadLocal<>();
+    private volatile Consumer<AeronReplayOutput> replayOutput;
 
     public AeronFundsFlowSink(Publication publication, int slot) {
         if (publication == null) {
@@ -96,7 +96,7 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
             return;
         }
         try {
-            Consumer<AeronReplayOutput> replayOutput = replayOutputs.get();
+            Consumer<AeronReplayOutput> replayOutput = this.replayOutput;
             if (replayOutput != null) {
                 for (int from = 0; from < pending.size();
                         from += FundsFlowBatchCodec.MAX_RECORDS) {
@@ -126,13 +126,13 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
         }
     }
 
-    /** 只在当前启动恢复线程进入回放捕获模式；正常消费线程保持 null。 */
+    /** 只在消费者启动前的恢复阶段进入回放捕获模式；正常消费线程保持 null。 */
     void beginReplayOutputCapture(Consumer<AeronReplayOutput> outputs) {
-        replayOutputs.set(outputs);
+        replayOutput = outputs;
     }
 
     void endReplayOutputCapture() {
-        replayOutputs.remove();
+        replayOutput = null;
     }
 
     @Override

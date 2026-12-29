@@ -1,8 +1,5 @@
 package com.exchange.common.rpc;
 
-import java.nio.BufferUnderflowException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -156,18 +153,32 @@ public final class OrderSlotBatchCodec {
             throw new IllegalArgumentException("order slot batch too large: " + encodedBytes);
         }
         byte[] bytes = new byte[(int) encodedBytes];
-        ByteBuffer out = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(batch.slot());
-        out.put(batch.lane().code());
-        out.putLong(batch.sequence());
-        out.putInt(batch.records().size());
+        int p = writeHeader(bytes, batch.slot(), batch.lane(), batch.sequence(),
+                batch.records().size());
         for (Record record : batch.records()) {
-            out.putInt(record.payload().length);
-            out.put(record.payload());
+            byte[] payload = record.payload();
+            BigEndianBytes.putInt(bytes, p, payload.length);
+            p += RECORD_HEADER_LENGTH;
+            System.arraycopy(payload, 0, bytes, p, payload.length);
+            p += payload.length;
         }
         return bytes;
+    }
+
+    private static int writeHeader(
+            byte[] target, int slot, Lane lane, long sequence, int count) {
+        int p = 0;
+        BigEndianBytes.putInt(target, p, MAGIC);
+        p += Integer.BYTES;
+        BigEndianBytes.putShort(target, p, VERSION);
+        p += Short.BYTES;
+        BigEndianBytes.putInt(target, p, slot);
+        p += Integer.BYTES;
+        target[p++] = lane.code();
+        BigEndianBytes.putLong(target, p, sequence);
+        p += Long.BYTES;
+        BigEndianBytes.putInt(target, p, count);
+        return p + Integer.BYTES;
     }
 
     public static byte[] encode(
@@ -180,30 +191,52 @@ public final class OrderSlotBatchCodec {
             throw new IllegalArgumentException(
                     "order slot batch too short: " + (batch == null ? 0 : batch.length));
         }
-        try {
-            ByteBuffer in = ByteBuffer.wrap(batch).order(ByteOrder.BIG_ENDIAN);
-            int magic = in.getInt();
-            short version = in.getShort();
-            if (magic != MAGIC) {
-                throw new IllegalArgumentException(
-                        "invalid order slot batch magic: 0x" + Integer.toHexString(magic));
-            }
-            if (version != VERSION) {
-                throw new IllegalArgumentException(
-                        "unsupported order slot batch version: " + version);
-            }
-            int slot = in.getInt();
-            Lane lane = Lane.fromCode(in.get());
-            long sequence = in.getLong();
-            List<Record> records = readRecords(in);
-            if (in.hasRemaining()) {
-                throw new IllegalArgumentException(
-                        "order slot batch has trailing bytes: " + in.remaining());
-            }
-            return new Batch(slot, lane, sequence, records);
-        } catch (BufferUnderflowException e) {
-            throw new IllegalArgumentException("order slot batch truncated", e);
+        int p = 0;
+        int magic = BigEndianBytes.getInt(batch, p);
+        p += Integer.BYTES;
+        short version = BigEndianBytes.getShort(batch, p);
+        p += Short.BYTES;
+        if (magic != MAGIC) {
+            throw new IllegalArgumentException(
+                    "invalid order slot batch magic: 0x" + Integer.toHexString(magic));
         }
+        if (version != VERSION) {
+            throw new IllegalArgumentException(
+                    "unsupported order slot batch version: " + version);
+        }
+        int slot = BigEndianBytes.getInt(batch, p);
+        p += Integer.BYTES;
+        Lane lane = Lane.fromCode(batch[p++]);
+        long sequence = BigEndianBytes.getLong(batch, p);
+        p += Long.BYTES;
+        int count = BigEndianBytes.getInt(batch, p);
+        p += Integer.BYTES;
+        if (count < 1 || count > MAX_RECORDS
+                || count > (batch.length - p) / RECORD_HEADER_LENGTH) {
+            throw new IllegalArgumentException(
+                    "invalid order slot batch record count: " + count);
+        }
+        List<Record> records = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            if (batch.length - p < RECORD_HEADER_LENGTH) {
+                throw new IllegalArgumentException("order slot batch record header truncated");
+            }
+            int length = BigEndianBytes.getInt(batch, p);
+            p += RECORD_HEADER_LENGTH;
+            if (length < 0 || length > batch.length - p) {
+                throw new IllegalArgumentException(
+                        "invalid order slot batch payload length: " + length);
+            }
+            byte[] payload = new byte[length];
+            System.arraycopy(batch, p, payload, 0, length);
+            p += length;
+            records.add(new Record(payload));
+        }
+        if (p != batch.length) {
+            throw new IllegalArgumentException(
+                    "order slot batch has trailing bytes: " + (batch.length - p));
+        }
+        return new Batch(slot, lane, sequence, records);
     }
 
     /**
@@ -213,12 +246,30 @@ public final class OrderSlotBatchCodec {
      * 任一记录格式非法会使整个批次解码失败。
      */
     public static DecodedBatch decodeMessages(byte[] batch) {
-        if (batch == null || batch.length < HEADER_LENGTH) {
+        return decodeMessagesRange(batch, 0, batch == null ? 0 : batch.length, true);
+    }
+
+    /**
+     * Order Slot 入站热路径：从复用的入站缓冲切片 {@code batch[offset, offset + length)} 解码，
+     * 并跳过 Order 侧不读取的 {@code clientOrderId} 字符串解码（
+     * {@code OrderRequest.clientOrderId()} 固定为 ""，见
+     * {@link OrderIngressCodec#decodeForOrderSlot(byte[], int, int)}）。
+     * 信封线格式、字段校验与 {@link #decodeMessages(byte[])} 一致（含截断/尾随字节检查）。
+     */
+    public static DecodedBatch decodeMessagesForSlot(byte[] batch, int offset, int length) {
+        return decodeMessagesRange(batch, offset, length, false);
+    }
+
+    private static DecodedBatch decodeMessagesRange(
+            byte[] batch, int offset, int length, boolean decodeClientOrderId) {
+        if (batch == null || length < HEADER_LENGTH
+                || offset < 0 || offset > batch.length - length) {
             throw new IllegalArgumentException(
-                    "order slot batch too short: " + (batch == null ? 0 : batch.length));
+                    "order slot batch too short: " + (batch == null ? 0 : length));
         }
-        int magic = readInt(batch, 0);
-        short version = readShort(batch, 4);
+        int end = offset + length;
+        int magic = readInt(batch, offset);
+        short version = readShort(batch, offset + 4);
         if (magic != MAGIC) {
             throw new IllegalArgumentException(
                     "invalid order slot batch magic: 0x" + Integer.toHexString(magic));
@@ -227,33 +278,35 @@ public final class OrderSlotBatchCodec {
             throw new IllegalArgumentException(
                     "unsupported order slot batch version: " + version);
         }
-        int slot = readInt(batch, 6);
-        Lane lane = Lane.fromCode(batch[10]);
-        long sequence = readLong(batch, 11);
-        int count = readInt(batch, 19);
+        int slot = readInt(batch, offset + 6);
+        Lane lane = Lane.fromCode(batch[offset + 10]);
+        long sequence = readLong(batch, offset + 11);
+        int count = readInt(batch, offset + 19);
         if (count < 1 || count > MAX_RECORDS) {
             throw new IllegalArgumentException(
                     "invalid order slot batch record count: " + count);
         }
-        int pos = HEADER_LENGTH;
+        int pos = offset + HEADER_LENGTH;
         List<OrderIngressCodec.Message> messages = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            if (batch.length - pos < RECORD_HEADER_LENGTH) {
+            if (end - pos < RECORD_HEADER_LENGTH) {
                 throw new IllegalArgumentException(
                         "order slot batch record header truncated");
             }
-            int length = readInt(batch, pos);
+            int recordLength = readInt(batch, pos);
             pos += RECORD_HEADER_LENGTH;
-            if (length < 0 || length > batch.length - pos) {
+            if (recordLength < 0 || recordLength > end - pos) {
                 throw new IllegalArgumentException(
-                        "invalid order slot batch payload length: " + length);
+                        "invalid order slot batch payload length: " + recordLength);
             }
-            messages.add(OrderIngressCodec.decode(batch, pos, length));
-            pos += length;
+            messages.add(decodeClientOrderId
+                    ? OrderIngressCodec.decode(batch, pos, recordLength)
+                    : OrderIngressCodec.decodeForOrderSlot(batch, pos, recordLength));
+            pos += recordLength;
         }
-        if (pos != batch.length) {
+        if (pos != end) {
             throw new IllegalArgumentException(
-                    "order slot batch has trailing bytes: " + (batch.length - pos));
+                    "order slot batch has trailing bytes: " + (end - pos));
         }
         return new DecodedBatch(slot, lane, sequence, messages);
     }
@@ -326,17 +379,13 @@ public final class OrderSlotBatchCodec {
             byte[] target, int length, int slot, Lane lane, long sequence,
             List<byte[]> payloads) {
         int count = payloads.size();
-        ByteBuffer out = ByteBuffer.wrap(target, 0, length).order(ByteOrder.BIG_ENDIAN);
-        out.putInt(MAGIC);
-        out.putShort(VERSION);
-        out.putInt(slot);
-        out.put(lane.code());
-        out.putLong(sequence);
-        out.putInt(count);
+        int p = writeHeader(target, slot, lane, sequence, count);
         for (int i = 0; i < count; i++) {
             byte[] payload = payloads.get(i);
-            out.putInt(payload.length);
-            out.put(payload);
+            BigEndianBytes.putInt(target, p, payload.length);
+            p += RECORD_HEADER_LENGTH;
+            System.arraycopy(payload, 0, target, p, payload.length);
+            p += payload.length;
         }
     }
 
@@ -383,31 +432,4 @@ public final class OrderSlotBatchCodec {
                 | (bytes[offset + 7] & 0xFF);
     }
 
-    private static List<Record> readRecords(ByteBuffer in) {
-        int count = in.getInt();
-        if (count < 1 || count > MAX_RECORDS) {
-            throw new IllegalArgumentException(
-                    "invalid order slot batch record count: " + count);
-        }
-        if (count > in.remaining() / RECORD_HEADER_LENGTH) {
-            throw new IllegalArgumentException(
-                    "invalid order slot batch record count: " + count);
-        }
-        List<Record> records = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            if (in.remaining() < RECORD_HEADER_LENGTH) {
-                throw new IllegalArgumentException(
-                        "order slot batch record header truncated");
-            }
-            int length = in.getInt();
-            if (length < 0 || length > in.remaining()) {
-                throw new IllegalArgumentException(
-                        "invalid order slot batch payload length: " + length);
-            }
-            byte[] payload = new byte[length];
-            in.get(payload);
-            records.add(new Record(payload));
-        }
-        return records;
-    }
 }
