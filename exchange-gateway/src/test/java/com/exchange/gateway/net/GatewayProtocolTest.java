@@ -15,6 +15,7 @@ import com.exchange.gateway.order.GatewayOrderHandler;
 import com.exchange.transport.sbe.MessageHeaderDecoder;
 import com.exchange.transport.sbe.NewOrderDecoder;
 import com.exchange.transport.sbe.OrderAcceptedDecoder;
+import com.exchange.transport.sbe.OrderRejectedDecoder;
 import com.exchange.transport.sbe.OrderType;
 import com.exchange.transport.sbe.OrderListQueryDecoder;
 import com.exchange.transport.sbe.OrderListResponseDecoder;
@@ -39,18 +40,23 @@ class GatewayProtocolTest {
         int submits;
         int cancels;
         int queries;
+        boolean rejectNext;
         OrderQueryRequest lastQuery;
-        private final java.util.concurrent.atomic.AtomicLong orderIdSequence =
-                new java.util.concurrent.atomic.AtomicLong();
         private final List<OrderRequest> requests = new ArrayList<>();
 
         @Override
         public OrderResult submit(OrderRequest request) {
             submits++;
             requests.add(request);
-            long orderId = orderIdSequence.incrementAndGet();
+            if (rejectNext) {
+                rejectNext = false;
+                return new OrderResult(
+                        false, RejectReason.QUEUE_FULL.code(), 0L, request.userId(),
+                        request.symbolId(), request.side(), 0L, 0L, 0L, 0L, (byte) 4, List.of());
+            }
+            // 与真实 WAL 链路一致：Gateway 不再生成 orderId，固定返回 0 占位。
             return new OrderResult(
-                    true, RejectReason.NONE.code(), orderId, request.userId(),
+                    true, RejectReason.NONE.code(), 0L, request.userId(),
                     request.symbolId(), request.side(), request.price(), request.quantity(),
                     0L, request.quantity(), OrderStatus.NEW.code(), List.of());
         }
@@ -100,16 +106,43 @@ class GatewayProtocolTest {
         channel.writeInbound(combined);
         assertThat(handler.submits).isEqualTo(2);
 
-        List<Short> responseTypes = new ArrayList<>();
+        List<DecodedFrame> responses = new ArrayList<>();
         ByteBuf outbound;
         while ((outbound = channel.readOutbound()) != null) {
-            responseTypes.add(parseFrame(outbound));
+            responses.add(parseFrame(outbound));
         }
-        assertThat(responseTypes).containsExactly(
+        assertThat(responses).extracting(DecodedFrame::type).containsExactly(
                 GatewayFrames.TYPE_ORDER_ACCEPTED, GatewayFrames.TYPE_ORDER_ACCEPTED);
-        // 请求端传入的 orderId 不生效，进入 GatewayOrderHandler 时被清零，由系统分配。
+        // Gateway 不再返回 orderId（固定占位 0），同步帧原样回传用户 clientOrderId。
+        assertThat(responses).extracting(DecodedFrame::orderId).containsExactly(0L, 0L);
+        assertThat(responses).extracting(DecodedFrame::clientOrderId)
+                .containsExactly("c-1", "c-2");
+        // 请求端传入的 orderId 不生效，进入 GatewayOrderHandler 时被清零，由 WAL 分配。
         assertThat(handler.requests).hasSize(2);
         assertThat(handler.requests).allMatch(request -> request.orderId() == 0L);
+        channel.finish();
+    }
+
+    @Test
+    void rejectedResponseEchoesClientOrderIdAndKeepsOrderIdZero() {
+        StubHandler handler = new StubHandler();
+        handler.rejectNext = true;
+        EmbeddedChannel channel = channel(handler, 100);
+        channel.writeInbound(newOrderFrame(42L));
+        ByteBuf outbound = channel.readOutbound();
+        assertThat(outbound).isNotNull();
+        int length = outbound.readInt();
+        assertThat(outbound.readShort()).isEqualTo(GatewayFrames.TYPE_ORDER_REJECTED);
+        byte[] payload = new byte[length - 2];
+        outbound.readBytes(payload);
+        UnsafeBuffer buffer = new UnsafeBuffer(payload);
+        MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+        OrderRejectedDecoder rejected = new OrderRejectedDecoder().wrap(
+                buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                header.blockLength(), header.version());
+        assertThat(rejected.orderId()).isZero();
+        assertThat(rejected.reason()).isEqualTo(com.exchange.transport.sbe.RejectReason.QUEUE_FULL);
+        assertThat(rejected.clientOrderId()).isEqualTo("c-42");
         channel.finish();
     }
 
@@ -140,6 +173,8 @@ class GatewayProtocolTest {
                 responseBuffer, MessageHeaderDecoder.ENCODED_LENGTH,
                 header.blockLength(), header.version());
         assertThat(accepted.orderType()).isEqualTo(OrderType.MARKET);
+        assertThat(accepted.orderId()).isZero();
+        assertThat(accepted.clientOrderId()).isEqualTo("m-1");
         channel.finish();
     }
 
@@ -174,12 +209,15 @@ class GatewayProtocolTest {
         channel.writeInbound(newOrderFrame(10L));
         channel.writeInbound(newOrderFrame(11L));
         assertThat(handler.submits).isEqualTo(1);
-        List<Short> responseTypes = new ArrayList<>();
+        List<DecodedFrame> responses = new ArrayList<>();
         ByteBuf outbound;
         while ((outbound = channel.readOutbound()) != null) {
-            responseTypes.add(parseFrame(outbound));
+            responses.add(parseFrame(outbound));
         }
-        assertThat(responseTypes).contains(GatewayFrames.TYPE_ORDER_REJECTED);
+        assertThat(responses).extracting(DecodedFrame::type).containsExactly(
+                GatewayFrames.TYPE_ORDER_ACCEPTED, GatewayFrames.TYPE_ORDER_REJECTED);
+        assertThat(responses.get(1).orderId()).isZero();
+        assertThat(responses.get(1).clientOrderId()).isEqualTo("c-11");
         channel.finish();
     }
 
@@ -316,7 +354,10 @@ class GatewayProtocolTest {
         channel.finish();
     }
 
-    private static short parseFrame(ByteBuf frame) {
+    private record DecodedFrame(short type, long orderId, String clientOrderId) {
+    }
+
+    private static DecodedFrame parseFrame(ByteBuf frame) {
         int length = frame.readInt();
         short type = frame.readShort();
         byte[] payload = new byte[length - 2];
@@ -326,8 +367,13 @@ class GatewayProtocolTest {
         if (type == GatewayFrames.TYPE_ORDER_ACCEPTED) {
             OrderAcceptedDecoder decoder = new OrderAcceptedDecoder().wrap(
                     buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
-            assertThat(decoder.orderId()).isPositive();
+            return new DecodedFrame(type, decoder.orderId(), decoder.clientOrderId());
         }
-        return type;
+        if (type == GatewayFrames.TYPE_ORDER_REJECTED) {
+            OrderRejectedDecoder decoder = new OrderRejectedDecoder().wrap(
+                    buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
+            return new DecodedFrame(type, decoder.orderId(), decoder.clientOrderId());
+        }
+        return new DecodedFrame(type, 0L, "");
     }
 }

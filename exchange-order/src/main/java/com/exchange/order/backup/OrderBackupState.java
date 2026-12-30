@@ -37,6 +37,11 @@ public record OrderBackupState(
             long createdAtMicros,
             long submittedAtMicros,
             long updatedAtMicros,
-            boolean archived) {
+            boolean archived,
+            String clientOrderId) {
+
+        public OrderEntry {
+            clientOrderId = clientOrderId == null ? "" : clientOrderId;
+        }
     }
 }

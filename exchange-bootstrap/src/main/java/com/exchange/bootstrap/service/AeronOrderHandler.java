@@ -39,6 +39,11 @@ import org.agrona.concurrent.UnsafeBuffer;
  * <p>受理结果的 {@code accepted=true} 只表示请求成功进入 Aeron 队列，不代表订单已撮合/成交；
  * Gateway 对此只回 OrderAccepted/OrderRejected，不再立即发送 Trade/OrderUpdate。</p>
  *
+ * <p><b>orderId 分配：</b>Gateway 不再生成系统订单号，请求里的 orderId 一律清零占位；
+ * 系统 orderId 由 WAL（{@code wal-order-consumer}）在写盘/分发前随 WAL 序列自增分配，
+ * 用户可通过同步 OrderAccepted 帧里的 {@code clientOrderId}（原样回传）和后续委托通知
+ * （同时携带 orderId 与 clientOrderId）对标订单。因此受理结果里的 {@code orderId} 固定为 0。</p>
+ *
  * <p>此路径不再等待订单结果；但 Aeron {@code offer} 在发布端背压时仍会在配置的
  * {@code rpc.timeout-ms} 内重试，入队失败返回 {@code QUEUE_FULL}。</p>
  */
@@ -55,8 +60,6 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
     private final Publication orderSubmitWalPublication;
     private final AtomicLong correlation =
             new AtomicLong(ThreadLocalRandom.current().nextLong(1L << 32, 1L << 62));
-    /** 系统内部订单号序列：请求端传入的 orderId 一律忽略，由 Gateway 按序分配。 */
-    private final AtomicLong orderIdSequence = new AtomicLong();
     /** 每请求线程复用的编码缓冲（submit/cancel 编码后立即 offer；Aeron offer 同步拷贝后可覆盖）。 */
     private final ThreadLocal<byte[]> encodeBuffers =
             ThreadLocal.withInitial(() -> new byte[INITIAL_ENCODE_BUFFER_BYTES]);
@@ -210,8 +213,8 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
     public OrderResult submit(OrderRequest request) {
         try {
             try (TraceScope ignored = Trace.rootSampled("order.gateway.submit")) {
-                // 请求端的 orderId 不生效：原地改为系统单调递增序列号，不再复制请求对象。
-                request.setOrderId(orderIdSequence.incrementAndGet());
+                // orderId 不再由 Gateway 生成：清零占位，由 WAL 随序列号自增赋号并持久化。
+                request.setOrderId(0L);
                 int slot = SlotRouter.orderSlot(request.symbolId(), slotCount);
                 long correlationId = correlation.incrementAndGet();
                 byte[] buffer = encodeBuffer(OrderIngressCodec.newOrderLength(request));
@@ -273,8 +276,9 @@ public final class AeronOrderHandler implements GatewayOrderHandler, AutoCloseab
     }
 
     private static OrderResult accepted(OrderRequest request) {
+        // orderId 固定 0 占位：真实系统订单号由 WAL 分配，后续经委托通知返回。
         return new OrderResult(
-                true, RejectReason.NONE.code(), request.orderId(), request.userId(),
+                true, RejectReason.NONE.code(), 0L, request.userId(),
                 request.symbolId(), request.side(), request.price(), request.quantity(),
                 0L, request.quantity(), OrderStatus.NEW.code(), List.of());
     }

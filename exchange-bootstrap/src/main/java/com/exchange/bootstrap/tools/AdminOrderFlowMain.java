@@ -135,29 +135,30 @@ public final class AdminOrderFlowMain {
                 0L, seller.id(), symbolId, Side.SELL.code(), (byte) 0,
                 pair.price(), pair.quantity(), "e2e-sell", System.currentTimeMillis()));
         List<Response> resting = readFrames(in, 1);
-        require(resting.get(0).type == GatewayFrames.TYPE_ORDER_ACCEPTED, "sell accepted");
-        long sellOrderId = acceptedOrderId(resting.get(0));
+        requireAccepted(resting.get(0), "e2e-sell");
 
         submit(out, new OrderRequest(
                 0L, buyer.id(), symbolId, Side.BUY.code(), (byte) 0,
                 pair.price(), pair.quantity(), "e2e-buy", System.currentTimeMillis()));
         List<Response> taker = readFrames(in, 1);
-        require(taker.get(0).type == GatewayFrames.TYPE_ORDER_ACCEPTED, "buy accepted");
-        long buyOrderId = acceptedOrderId(taker.get(0));
+        requireAccepted(taker.get(0), "e2e-buy");
         System.out.printf(
-                "ORDER_FLOW pair=%s symbolId=%d price=%d qty=%d sellOrderId=%d buyOrderId=%d "
-                        + "accepted=2 (order status pending push)%n",
-                pair.symbol(), symbolId, pair.price(), pair.quantity(), sellOrderId, buyOrderId);
+                "ORDER_FLOW pair=%s symbolId=%d price=%d qty=%d sellClientOrderId=%s "
+                        + "buyClientOrderId=%s accepted=2 (orderId/status pushed asynchronously)%n",
+                pair.symbol(), symbolId, pair.price(), pair.quantity(), "e2e-sell", "e2e-buy");
     }
 
-    private static long acceptedOrderId(Response response) {
+    private static void requireAccepted(Response response, String expectedClientOrderId) {
+        require(response.type == GatewayFrames.TYPE_ORDER_ACCEPTED,
+                expectedClientOrderId + " accepted");
         UnsafeBuffer buffer = new UnsafeBuffer(response.payload());
         MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
         OrderAcceptedDecoder decoder = new OrderAcceptedDecoder().wrap(
                 buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
-        long orderId = decoder.orderId();
-        require(orderId > 0L, "system generated orderId positive");
-        return orderId;
+        require(decoder.clientOrderId().equals(expectedClientOrderId),
+                "gateway accepted echoes clientOrderId " + expectedClientOrderId);
+        require(decoder.orderId() == 0L,
+                "gateway accepted orderId placeholder 0 (assigned by WAL)");
     }
 
     private User createUser(String username, String displayName) throws Exception {

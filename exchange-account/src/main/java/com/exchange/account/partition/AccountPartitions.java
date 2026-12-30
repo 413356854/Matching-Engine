@@ -45,8 +45,9 @@ public final class AccountPartitions {
         for (int slot = 0; slot < slotCount; slot++) {
             FundsFlowSink sink = fundsFlowSinks == null ? null : fundsFlowSinks.apply(slot);
             this.fundsFlowSinks[slot] = sink;
-            // 每个 Slot 的引擎内部只有一个归属组（slotCount=1），slotIndex 不再参与路由
-            engines[slot] = new AccountEngine(accountCount, 1, sink);
+            // 每个 Slot 的引擎内部只有一个归属组（slotCount=1），slotIndex 不再参与路由；
+            // eventSlot 传入真实 Account Slot，用于生成高 16 位为 Slot 的持久化 eventId。
+            engines[slot] = new AccountEngine(accountCount, 1, slot, sink);
             locks[slot] = new ReentrantLock();
         }
     }

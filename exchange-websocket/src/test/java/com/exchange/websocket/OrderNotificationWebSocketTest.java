@@ -61,13 +61,14 @@ class OrderNotificationWebSocketTest {
             OrderNotificationRecord filled = new OrderNotificationRecord(
                     900L, 7L, 1, OrderStatus.FILLED.code(), RejectReason.NONE.code(),
                     10L, 10L, 1_000L,
-                    submittedMicros, submittedNanos, updatedMicros);
+                    submittedMicros, submittedNanos, updatedMicros, "client-filled-900");
             server.onOrderNotification(1, 42L, filled);
 
             String notification = awaitMessage(listener, "\"type\":\"orderNotification\"");
             assertThat(notification)
                     .contains("\"type\":\"orderNotification\"")
                     .contains("\"orderId\":900")
+                    .contains("\"clientOrderId\":\"client-filled-900\"")
                     .contains("\"symbol\":\"BTC-USDT\"")
                     .contains("\"status\":\"FILLED\"")
                     .contains("\"quantity\":10")
@@ -106,11 +107,12 @@ class OrderNotificationWebSocketTest {
                     902L, 7L, 2, OrderStatus.REJECTED.code(),
                     RejectReason.INSUFFICIENT_FUNDS.code(),
                     5L, 0L, 0L,
-                    1_700_000_000_150_000L, 0L, 1_700_000_000_200_000L);
+                    1_700_000_000_150_000L, 0L, 1_700_000_000_200_000L, "client-rej-902");
             server.onOrderNotification(1, 44L, rejected);
             String rejectedJson = awaitMessage(listener, "\"orderId\":902");
             assertThat(rejectedJson)
                     .contains("\"type\":\"orderNotification\"")
+                    .contains("\"clientOrderId\":\"client-rej-902\"")
                     .contains("\"symbol\":\"ETH-USDT\"")
                     .contains("\"status\":\"REJECTED\"")
                     .contains("\"reason\":\"INSUFFICIENT_FUNDS\"")

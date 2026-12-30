@@ -27,10 +27,17 @@ public final class AccountEngine {
 
     private static final int INITIAL_ACCOUNTS = 16;
 
+    /** eventId 低 48 位流水序号掩码；高 16 位编码 Account Slot（与 FundsFlowRecord.eventId 一致）。 */
+    public static final long EVENT_ID_SEQUENCE_MASK = 0x0000FFFFFFFFFFFFL;
+
     private final int accountCount;
     private final int slotCount;
+    /** eventId 高 16 位编码的 Account Slot（独立引擎默认 0；AccountPartitions 按 Slot 传入）。 */
+    private final int eventSlot;
     private AccountSlot[] accounts = new AccountSlot[INITIAL_ACCOUNTS];
     private final FundsFlowSink fundsFlow;
+    /** 已分配的流水序号（低 48 位）；随 Account 备份 JSON / 二进制快照持久化，重启续号。 */
+    private long eventSequence;
     private LongIntMap accountToIndex;
     private int userCount;
     /**
@@ -42,7 +49,7 @@ public final class AccountEngine {
     private final ConcurrentHashMap<Long, AccountSlot> accountView = new ConcurrentHashMap<>();
 
     public AccountEngine(int accountCount, int slotCount) {
-        this(accountCount, slotCount, FundsFlowSink.NOOP);
+        this(accountCount, slotCount, 0, FundsFlowSink.NOOP);
     }
 
     /**
@@ -50,11 +57,25 @@ public final class AccountEngine {
      */
     public AccountEngine(
             int accountCount, int slotCount, FundsFlowSink fundsFlow) {
+        this(accountCount, slotCount, 0, fundsFlow);
+    }
+
+    /**
+     * @param eventSlot eventId 高 16 位编码的 Account Slot（0..65535）；生产由
+     *                  {@code AccountPartitions} 按所属 Slot 传入
+     */
+    public AccountEngine(
+            int accountCount, int slotCount, int eventSlot, FundsFlowSink fundsFlow) {
         if (accountCount <= 0 || slotCount <= 0) {
             throw new IllegalArgumentException("accountCount/slotCount must be > 0");
         }
+        if (eventSlot < 0 || eventSlot > 0xFFFF) {
+            throw new IllegalArgumentException(
+                    "eventSlot must be in [0, 65535]: " + eventSlot);
+        }
         this.accountCount = accountCount;
         this.slotCount = slotCount;
+        this.eventSlot = eventSlot;
         this.accountToIndex = new LongIntMap(INITIAL_ACCOUNTS);
         this.fundsFlow = fundsFlow == null ? FundsFlowSink.NOOP : fundsFlow;
     }
@@ -98,11 +119,17 @@ public final class AccountEngine {
     public void deposit(long userId, int accountId, long amount) {
         AccountSlot slot = account(userId);
         slot.deposit(accountId, amount);
-        if (amount > 0L && fundsFlow.enabled()) {
-            // 每个账户事件只取一次时间并传给资金流水出口。
-            long occurredAtMicros = nowMicros();
-            fundsFlow.onFundsFlow(userId, accountId, FundsOp.DEPOSIT, 0L, 0L, amount,
-                    slot.available(accountId), slot.frozen(accountId), occurredAtMicros);
+        if (amount > 0L) {
+            // 流水序号是账户状态的确定性计数：无论出口是否启用（备份/回放 NOOP）都推进，
+            // 与真实流水一一对应；eventId 由引擎生成并交给出口。
+            long eventId = nextEventId();
+            if (fundsFlow.enabled()) {
+                // 每个账户事件只取一次时间并传给资金流水出口。
+                long occurredAtMicros = nowMicros();
+                fundsFlow.onFundsFlow(eventId, userId, accountId, FundsOp.DEPOSIT, 0L, 0L,
+                        amount, slot.available(accountId), slot.frozen(accountId),
+                        occurredAtMicros);
+            }
         }
     }
 
@@ -114,11 +141,15 @@ public final class AccountEngine {
     public byte freeze(long userId, long orderId, int accountId, long amount) {
         AccountSlot slot = account(userId);
         byte result = slot.freeze(accountId, amount);
-        if (result == AccountResult.OK && fundsFlow.enabled()) {
-            // 每条冻结命令只取一次时间并传入流水出口。
-            long occurredAtMicros = nowMicros();
-            fundsFlow.onFundsFlow(userId, accountId, FundsOp.FREEZE, orderId, 0L, amount,
-                    slot.available(accountId), slot.frozen(accountId), occurredAtMicros);
+        if (result == AccountResult.OK) {
+            // 每条冻结命令只取一次时间并传入流水出口；序号不受出口 enabled 影响。
+            long eventId = nextEventId();
+            if (fundsFlow.enabled()) {
+                long occurredAtMicros = nowMicros();
+                fundsFlow.onFundsFlow(eventId, userId, accountId, FundsOp.FREEZE, orderId, 0L,
+                        amount, slot.available(accountId), slot.frozen(accountId),
+                        occurredAtMicros);
+            }
         }
         return result;
     }
@@ -131,11 +162,15 @@ public final class AccountEngine {
     public byte release(long userId, long orderId, int accountId, long amount) {
         AccountSlot slot = account(userId);
         byte result = slot.release(accountId, amount);
-        if (result == AccountResult.OK && fundsFlow.enabled()) {
-            // 每条解冻命令只取一次时间并传入流水出口。
-            long occurredAtMicros = nowMicros();
-            fundsFlow.onFundsFlow(userId, accountId, FundsOp.RELEASE, orderId, 0L, amount,
-                    slot.available(accountId), slot.frozen(accountId), occurredAtMicros);
+        if (result == AccountResult.OK) {
+            // 每条解冻命令只取一次时间并传入流水出口；序号不受出口 enabled 影响。
+            long eventId = nextEventId();
+            if (fundsFlow.enabled()) {
+                long occurredAtMicros = nowMicros();
+                fundsFlow.onFundsFlow(eventId, userId, accountId, FundsOp.RELEASE, orderId, 0L,
+                        amount, slot.available(accountId), slot.frozen(accountId),
+                        occurredAtMicros);
+            }
         }
         return result;
     }
@@ -163,19 +198,43 @@ public final class AccountEngine {
         boolean flowEnabled = fundsFlow.enabled();
         // 一条结算命令产生扣冻结/入账两条流水，共用同一次时钟读取，避免每腿重复 nowMicros()。
         long occurredAtMicros = flowEnabled ? nowMicros() : 0L;
+        long debitEventId = nextEventId();
         if (flowEnabled) {
-            fundsFlow.onFundsFlow(userId, debitAccountId, FundsOp.SETTLE, orderId, tradeId,
-                    debitAmount, slot.available(debitAccountId), slot.frozen(debitAccountId),
+            fundsFlow.onFundsFlow(debitEventId, userId, debitAccountId, FundsOp.SETTLE,
+                    orderId, tradeId, debitAmount,
+                    slot.available(debitAccountId), slot.frozen(debitAccountId),
                     occurredAtMicros);
         }
         slot.credit(creditAccountId, creditAmount);
+        long creditEventId = nextEventId();
         if (flowEnabled) {
-            fundsFlow.onFundsFlow(userId, creditAccountId, FundsOp.SETTLE, orderId, tradeId,
-                    creditAmount, slot.available(creditAccountId), slot.frozen(creditAccountId),
+            fundsFlow.onFundsFlow(creditEventId, userId, creditAccountId, FundsOp.SETTLE,
+                    orderId, tradeId, creditAmount,
+                    slot.available(creditAccountId), slot.frozen(creditAccountId),
                     occurredAtMicros);
         }
         CoreMetrics.accountSettlement();
         return AccountResult.OK;
+    }
+
+    /**
+     * 生成下一个资金流水 eventId：高 16 位 Account Slot + 低 48 位自增序号。
+     * 序号是账户状态的一部分（与 {@code MatchingEngine.tradeSequence} 同理），
+     * 备份/回放时即使流水出口为 NOOP 也必须推进，保证备份 JSON 中记录的水位与生产一致。
+     */
+    private long nextEventId() {
+        if (eventSequence >= EVENT_ID_SEQUENCE_MASK) {
+            throw new IllegalStateException(
+                    "account eventId sequence exhausted for slot " + eventSlot);
+        }
+        eventSequence++;
+        return ((long) (eventSlot & 0xFFFF) << 48)
+                | (eventSequence & EVENT_ID_SEQUENCE_MASK);
+    }
+
+    /** 已分配的流水低 48 位序号（随 Account 备份 JSON / 二进制快照持久化）。 */
+    public long eventSequence() {
+        return eventSequence;
     }
 
     /** 把当前入站批次产生的资金流水刷出到下游出口（由 Account Slot 在线程批次边界调用）。 */
@@ -197,7 +256,9 @@ public final class AccountEngine {
         try {
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
             try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
-                out.writeInt(2); // snapshot version: balances-only account state
+                // v3: 增加持久化的 eventSequence（低 48 位流水序号）；v2 为纯余额快照。
+                out.writeInt(3);
+                out.writeLong(eventSequence);
                 out.writeInt(userCount);
                 for (int i = 0; i < userCount; i++) {
                     accounts[i].writeSnapshot(out);
@@ -214,9 +275,16 @@ public final class AccountEngine {
         try (java.io.DataInputStream in =
                 new java.io.DataInputStream(new java.io.ByteArrayInputStream(payload))) {
             int version = in.readInt();
-            if (version != 2) {
+            if (version != 2 && version != 3) {
                 throw new com.exchange.wal.WalCorruptionException(
                         "unsupported account snapshot version: " + version);
+            }
+            // v2 快照没有流水序号，按旧语义从 0 重新开始；v3 恢复持久化水位。
+            long snapshotEventSequence = version == 3 ? in.readLong() : 0L;
+            if (snapshotEventSequence < 0L
+                    || snapshotEventSequence > EVENT_ID_SEQUENCE_MASK) {
+                throw new com.exchange.wal.WalCorruptionException(
+                        "invalid account eventSequence in snapshot: " + snapshotEventSequence);
             }
             int snapshotAccounts = in.readInt();
             if (snapshotAccounts < 0) {
@@ -227,6 +295,7 @@ public final class AccountEngine {
             accountToIndex = new LongIntMap(Math.max(INITIAL_ACCOUNTS, snapshotAccounts));
             accountView.clear();
             userCount = 0;
+            eventSequence = snapshotEventSequence;
             for (int i = 0; i < snapshotAccounts; i++) {
                 AccountSlot slot = AccountSlot.restore(in, accountCount);
                 accounts[i] = slot;
@@ -271,11 +340,22 @@ public final class AccountEngine {
     }
 
     /**
-     * 从备份余额记录恢复全部账户状态：先完整校验，校验通过后重置并恢复内存。
+     * 从备份余额记录恢复全部账户状态（保留当前引擎内存中的 eventSequence；旧备份 JSON 兼容路径）。
      */
     public void restoreStates(List<AccountState> states) {
+        restoreStates(states, eventSequence);
+    }
+
+    /**
+     * 从备份余额记录恢复全部账户状态及持久化流水序号：先完整校验，校验通过后重置并恢复内存。
+     */
+    public void restoreStates(List<AccountState> states, long eventSequence) {
         if (states == null) {
             throw new WalCorruptionException("account backup state must not be null");
+        }
+        if (eventSequence < 0L || eventSequence > EVENT_ID_SEQUENCE_MASK) {
+            throw new WalCorruptionException(
+                    "invalid eventSequence in account backup state: " + eventSequence);
         }
         Set<Long> seenUsers = new HashSet<>();
         for (AccountState state : states) {
@@ -309,6 +389,7 @@ public final class AccountEngine {
         accountToIndex = new LongIntMap(Math.max(INITIAL_ACCOUNTS, states.size()));
         accountView.clear();
         userCount = 0;
+        this.eventSequence = eventSequence;
         for (AccountState state : states) {
             AccountSlot slot = new AccountSlot(state.userId(), accountCount);
             for (BalanceState balance : state.balances()) {

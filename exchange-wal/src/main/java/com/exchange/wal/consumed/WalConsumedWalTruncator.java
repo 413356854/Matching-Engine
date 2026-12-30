@@ -1,5 +1,6 @@
 package com.exchange.wal.consumed;
 
+import com.exchange.common.rpc.OrderIngressCodec;
 import com.exchange.wal.MessageWalFiles;
 import com.exchange.wal.MessageWalKind;
 import com.exchange.wal.MessageWalReader;
@@ -32,9 +33,12 @@ public final class WalConsumedWalTruncator {
     }
 
     /**
+     * 截断到全局提交边界，并返回已提交前缀中 ORDER_INSERT 帧里 NEW_ORDER 的最大 orderId
+     * （用于重启后订单号自增生成器继续取号；ACCOUNT 或无新单时返回 0）。
+     *
      * @param committed 该 Slot 所有普通 WAL 通道的已提交值（未出现的通道按 0）
      */
-    public static void truncateToCommitted(
+    public static long truncateToCommitted(
             Path root,
             MessageWalKind kind,
             int slot,
@@ -70,7 +74,7 @@ public final class WalConsumedWalTruncator {
         List<MessageWalFiles.FileRange> files = MessageWalFiles.files(root, kind, slot);
         if (committedSeq == 0L) {
             deleteAll(files);
-            return;
+            return 0L;
         }
         if (files.isEmpty()) {
             throw new WalCorruptionException(
@@ -78,6 +82,7 @@ public final class WalConsumedWalTruncator {
                             + " committedSeq=" + committedSeq);
         }
 
+        final long[] maxOrderId = {0L};
         MessageWalReader reader = new MessageWalReader(root, kind, slot);
         Map<WalConsumedMsgType, Long> observed = new EnumMap<>(WalConsumedMsgType.class);
         long[] expectedSeq = {1L};
@@ -119,6 +124,11 @@ public final class WalConsumedWalTruncator {
                                                     + " msgType=" + batch.typeSource());
                                 }
                                 observed.merge(channel, sequence, Math::max);
+                                if (kind == MessageWalKind.ORDER
+                                        && batch.typeSource()
+                                                == WalBatchRecord.TypeSource.ORDER_INSERT) {
+                                    scanMaxNewOrderId(batch, maxOrderId);
+                                }
                             }
                             if (sequence == committedBoundary) {
                                 throw new FoundBoundary(range.path(), end);
@@ -156,6 +166,21 @@ public final class WalConsumedWalTruncator {
         WalFiles.truncate(boundaryFile, boundaryEnd);
         for (int index = boundaryIndex + 1; index < files.size(); index++) {
             deleteQuietly(files.get(index).path());
+        }
+        return maxOrderId[0];
+    }
+
+    private static void scanMaxNewOrderId(WalBatchRecord batch, long[] maxOrderId) {
+        for (byte[] payload : batch.records()) {
+            if (payload != null
+                    && payload.length >= OrderIngressCodec.NEW_ORDER_ORDER_ID_OFFSET + Long.BYTES
+                    && payload[OrderIngressCodec.ROUTING_TYPE_OFFSET]
+                            == OrderIngressCodec.TYPE_NEW_ORDER) {
+                long orderId = OrderIngressCodec.newOrderOrderId(payload);
+                if (orderId > maxOrderId[0]) {
+                    maxOrderId[0] = orderId;
+                }
+            }
         }
     }
 

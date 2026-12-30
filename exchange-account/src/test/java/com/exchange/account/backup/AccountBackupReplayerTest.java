@@ -2,6 +2,7 @@ package com.exchange.account.backup;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.exchange.account.partition.AccountEngine;
 import com.exchange.account.partition.AccountPartitions;
 import com.exchange.account.partition.AccountSlot;
 import com.exchange.common.backup.BackupModule;
@@ -85,6 +86,11 @@ class AccountBackupReplayerTest {
             assertThat(document.get("module").asText()).isEqualTo("ACCOUNT");
             assertThat(document.get("slot").asInt()).isEqualTo(1);
             assertThat(document.get("walSequence").asLong()).isEqualTo(2L);
+            // 持久化资金流水序号：成功流水 3（seq1）+ 2（seq2 settleFill 两腿）= 5；
+            // 失败冻结与非法充值不推进序号。
+            assertThat(document.get("eventSequence").asLong()).isEqualTo(5L);
+            assertThat(partitions.engine(1).eventSequence()).isEqualTo(5L);
+            assertThat(partitions.engine(0).eventSequence()).isEqualTo(2L);
             assertThat(document.get("accounts").size()).isEqualTo(1);
             assertThat(document.get("accounts").get(0).get("userId").asLong()).isEqualTo(101L);
             assertThat(document.get("accounts").get(0).get("balances").size())
@@ -105,6 +111,9 @@ class AccountBackupReplayerTest {
             assertThat(restarted.restoredRecords(1)).isEqualTo(ACCOUNT_COUNT);
             assertThat(restarted.restoredRecords(0)).isEqualTo(ACCOUNT_COUNT);
             assertBalances(restoredPartitions);
+            // 备份 JSON 恢复持久化流水序号，重启后从该水位继续编号。
+            assertThat(restoredPartitions.engine(1).eventSequence()).isEqualTo(5L);
+            assertThat(restoredPartitions.engine(0).eventSequence()).isEqualTo(2L);
 
             assertThat(restarted.replayAvailable()).isZero();
             assertThat(restarted.appliedRecords(1)).isZero();
@@ -112,9 +121,43 @@ class AccountBackupReplayerTest {
             assertThat(restarted.duplicateRecords(0)).isZero();
             assertThat(restarted.savedRecords(1)).isZero();
             assertBalances(restoredPartitions);
+
+            restoredPartitions.engine(1).deposit(101L, 1, 1L);
+            assertThat(restoredPartitions.engine(1).eventSequence()).isEqualTo(6L);
         } finally {
             restarted.close();
         }
+    }
+
+    @Test
+    void legacyBackupJsonWithoutEventSequenceRestoresBalancesAndKeepsCurrentSequence() throws Exception {
+        Path walRoot = tempDir.resolve("wal-legacy");
+        writeSlot0(walRoot);
+        rollToEmptyLatestFile(walRoot, 0, 1);
+        InMemoryBackupAdminPort admin = new InMemoryBackupAdminPort();
+        Path backupDir = tempDir.resolve("backup-legacy");
+        AccountPartitions partitions = new AccountPartitions(SLOT_COUNT, ACCOUNT_COUNT);
+        AccountBackupReplayer replayer =
+                new AccountBackupReplayer(walRoot, partitions, admin, backupDir, 5_000_000L);
+        try {
+            assertThat(replayer.replayAvailable()).isPositive();
+        } finally {
+            replayer.close();
+        }
+        BackupRecord latest = admin.findLatest(BackupModule.ACCOUNT, 0).orElseThrow();
+        String json = Files.readString(Path.of(latest.backupPath()), StandardCharsets.UTF_8);
+        JsonMapper mapper = new JsonMapper();
+        tools.jackson.databind.node.ObjectNode legacy =
+                (tools.jackson.databind.node.ObjectNode) mapper.readTree(json);
+        assertThat(legacy.remove("eventSequence")).isNotNull();
+        String legacyJson = mapper.writeValueAsString(legacy);
+
+        AccountEngine engine = new AccountEngine(ACCOUNT_COUNT, 1, 0, null);
+        assertThat(new AccountBackupCodec(engine).decodeAndRestore(legacyJson, latest))
+                .isEqualTo(ACCOUNT_COUNT);
+        assertThat(engine.eventSequence()).isZero();
+        assertThat(engine.account(202L).available(0)).isEqualTo(30L);
+        assertThat(engine.account(202L).frozen(0)).isEqualTo(20L);
     }
 
     @Test

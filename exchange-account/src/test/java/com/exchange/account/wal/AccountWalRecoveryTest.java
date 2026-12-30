@@ -8,6 +8,7 @@ import com.exchange.wal.WalConfig;
 import com.exchange.wal.WalRecovery;
 import com.exchange.wal.WalRecord;
 import com.exchange.wal.WalWriter;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -72,6 +73,32 @@ class AccountWalRecoveryTest {
         assertThat(recovered.account(202L).available(0)).isEqualTo(90L);
         assertThat(recovered.account(202L).available(1)).isEqualTo(1_000L);
         assertThat(recovered.totalFrozen(0)).isZero();
+        // 快照恢复持久化流水序号，WAL 重放从该水位继续推进。
+        assertThat(original.eventSequence()).isEqualTo(9L);
+        assertThat(recovered.eventSequence()).isEqualTo(original.eventSequence());
         recovered.assertInvariants();
+    }
+
+    @Test
+    void legacyV2EngineSnapshotRestoresBalancesAndStartsEventSequenceAtZero() {
+        AccountEngine original = new AccountEngine(2, 2);
+        original.deposit(101L, 1, 1_000L);
+        original.freeze(101L, 1L, 1, 400L);
+        assertThat(original.eventSequence()).isEqualTo(2L);
+
+        byte[] v3 = original.snapshotPayload();
+        // 去掉 v3 新增的 8 字节 eventSequence 并把版本号改回 2，模拟旧快照。
+        ByteBuffer source = ByteBuffer.wrap(v3);
+        byte[] v2 = new byte[v3.length - Long.BYTES];
+        ByteBuffer target = ByteBuffer.wrap(v2);
+        target.putInt(2);
+        source.position(Integer.BYTES + Long.BYTES);
+        target.put(source);
+
+        AccountEngine restored = new AccountEngine(2, 2);
+        restored.restoreSnapshot(v2);
+        assertThat(restored.eventSequence()).isZero();
+        assertThat(restored.account(101L).available(1)).isEqualTo(600L);
+        assertThat(restored.account(101L).frozen(1)).isEqualTo(400L);
     }
 }

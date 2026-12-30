@@ -453,6 +453,8 @@ public final class AeronAccountServer implements AutoCloseable {
         private final FundsFlowSink fundsFlowSink;
         /** 创建 Server 时的账户基线（含演示初始余额），作为没有可用备份时的创世状态。 */
         private final List<AccountEngine.AccountState> genesisState;
+        /** 创世基线对应的持久化流水序号（演示初始余额充值已推进的 eventSequence）。 */
+        private final long genesisEventSequence;
         private final MarketRegistry market;
         private final long[] orderInsertApplied;
         private final long[] orderUpdateApplied;
@@ -513,6 +515,7 @@ public final class AeronAccountServer implements AutoCloseable {
             this.engine = engine;
             this.fundsFlowSink = fundsFlowSink;
             this.genesisState = List.copyOf(engine.exportStates());
+            this.genesisEventSequence = engine.eventSequence();
             this.market = market;
             this.orderInsertApplied = new long[orderSlotCount];
             this.orderUpdateApplied = new long[orderSlotCount];
@@ -525,7 +528,7 @@ public final class AeronAccountServer implements AutoCloseable {
         }
 
         void restoreGenesis() {
-            engine.restoreStates(genesisState);
+            engine.restoreStates(genesisState, genesisEventSequence);
         }
 
         void restoreBackup(BackupRecord record, String backupJson) {

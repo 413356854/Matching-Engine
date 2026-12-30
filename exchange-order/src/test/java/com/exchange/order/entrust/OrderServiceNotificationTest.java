@@ -73,6 +73,7 @@ class OrderServiceNotificationTest {
 
         OrderNotificationRecord accepted = notifications.get(1L);
         assertThat(accepted).isNotNull();
+        assertThat(accepted.clientOrderId()).isEqualTo("c-1");
         assertThat(accepted.userId()).isEqualTo(10L);
         assertThat(accepted.symbolId()).isEqualTo(SYMBOL);
         assertThat(accepted.status()).isEqualTo(OrderStatus.NEW.code());
@@ -108,6 +109,7 @@ class OrderServiceNotificationTest {
 
         OrderNotificationRecord rejected = notifications.get(50L);
         assertThat(rejected).isNotNull();
+        assertThat(rejected.clientOrderId()).isEqualTo("bad-50");
         assertThat(rejected.status()).isEqualTo(OrderStatus.REJECTED.code());
         assertThat(rejected.rejectReason()).isEqualTo(RejectReason.INVALID_ORDER.code());
         assertThat(rejected.quantity()).isZero();
@@ -266,7 +268,8 @@ class OrderServiceNotificationTest {
                             ? record.submittedAtMicros
                             : record.createdAtMicros,
                     record.submittedAtNanos,
-                    updatedAtMicros));
+                    updatedAtMicros,
+                    record.clientOrderId));
         }
 
         @Override
@@ -295,7 +298,8 @@ class OrderServiceNotificationTest {
         public void onRequestRejected(
                 OrderLaneContext context,
                 long orderId, long userId, int symbolId, byte rejectReason, long quantity,
-                long submittedAtMicros, long submittedAtNanos, long updatedAtMicros) {
+                long submittedAtMicros, long submittedAtNanos, long updatedAtMicros,
+                String clientOrderId) {
             target.put(orderId, new OrderNotificationRecord(
                     orderId,
                     userId,
@@ -307,7 +311,8 @@ class OrderServiceNotificationTest {
                     0L,
                     submittedAtMicros,
                     submittedAtNanos,
-                    updatedAtMicros));
+                    updatedAtMicros,
+                    clientOrderId));
         }
     }
 }

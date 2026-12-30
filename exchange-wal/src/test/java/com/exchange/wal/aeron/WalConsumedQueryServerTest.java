@@ -113,7 +113,8 @@ class WalConsumedQueryServerTest {
                         WalConsumedQueryResult.ORDER_UPDATE_CONSUMED_SEQ,
                         WalConsumedQueryResult.ORDER_CANCEL_CONSUMED_SEQ,
                         WalConsumedQueryResult.ORDER_FREEZE_ACK_CONSUMED_SEQ,
-                        WalConsumedQueryResult.ORDER_DISTRIBUTED_SEQ);
+                        WalConsumedQueryResult.ORDER_DISTRIBUTED_SEQ,
+                        WalConsumedQueryResult.WAL_COMMITTED_SEQ);
                 assertThat(orderApply.sequences().values()).containsOnly(0L);
                 assertThat(orderApply.distributedSequence()).isZero();
                 assertThat(service.distributedSequence(

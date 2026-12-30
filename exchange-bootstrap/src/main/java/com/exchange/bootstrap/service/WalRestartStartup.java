@@ -14,7 +14,7 @@ import java.util.List;
  *
  * <p>调用前服务已经创建 Aeron 资源但还没有启动消费线程；调用完成后调用方才能
  * {@code startAgents()}。每个 Slot 都严格走
- * {@link WalRestartReplayer}：申请重启 → 选备份/恢复状态 → 回放到 distributed →
+ * {@link WalRestartReplayer}：申请重启 → 选备份/恢复状态 → 回放到 WAL committed progress →
  * 清空入口旧消息 → 通知 WAL 完成 → 写出本地暂存的 Aeron 消息。只有暂存消息全部写成功，
  * 本方法才返回。</p>
  */
@@ -87,11 +87,12 @@ public final class WalRestartStartup {
                 WalRestartReplayer.Result result = replayer.replay();
                 LOG.log(System.Logger.Level.INFO,
                         "order startup replay completed: slot={0} applied={1} "
-                                + "distributed={2} backup={3} replayedBatches={4} "
-                                + "bufferedOutputs={5} flushedOutputs={6}",
+                                + "distributed={2} committed={3} backup={4} replayedBatches={5} "
+                                + "bufferedOutputs={6} flushedOutputs={7}",
                         Integer.toString(slot),
                         Long.toString(result.consumedSeq()),
                         Long.toString(result.distributedSeq()),
+                        Long.toString(result.committedSeq()),
                         Long.toString(result.backupSeq()),
                         Integer.toString(result.replayedBatches()),
                         Integer.toString(result.bufferedOutputs()),
@@ -128,11 +129,12 @@ public final class WalRestartStartup {
                 WalRestartReplayer.Result result = replayer.replay();
                 LOG.log(System.Logger.Level.INFO,
                         "account startup replay completed: slot={0} applied={1} "
-                                + "distributed={2} backup={3} replayedBatches={4} "
-                                + "bufferedOutputs={5} flushedOutputs={6}",
+                                + "distributed={2} committed={3} backup={4} replayedBatches={5} "
+                                + "bufferedOutputs={6} flushedOutputs={7}",
                         Integer.toString(slot),
                         Long.toString(result.consumedSeq()),
                         Long.toString(result.distributedSeq()),
+                        Long.toString(result.committedSeq()),
                         Long.toString(result.backupSeq()),
                         Integer.toString(result.replayedBatches()),
                         Integer.toString(result.bufferedOutputs()),

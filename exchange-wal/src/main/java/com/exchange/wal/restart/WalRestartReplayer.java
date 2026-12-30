@@ -27,10 +27,13 @@ import java.util.function.Consumer;
  * 执行整个重启过程：</p>
  *
  * <ol>
- *   <li>向 WAL 发重启申请，取得业务完成（applied）序列号与已分发序列号；</li>
- *   <li>取两者较小值作为安全上界，到备份表查询 {@code walSequence <= 安全上界} 的最新备份；</li>
+ *   <li>向 WAL 发重启申请，取得业务完成（applied）序列号、已分发序列号与 WAL committed
+ *       progress（该 Slot WAL 文件已提交的最高批次序列号）；</li>
+ *   <li>取 applied、已分发、committed 三者的较小值作为安全上界，到备份表查询
+ *       {@code walSequence <= 安全上界} 的最新备份；</li>
  *   <li>读取该备份文件，把内存状态恢复到备份位点；没有备份记录时由目标恢复创世状态；</li>
- *   <li>从备份位点之后读取 WAL，逐批执行状态回放，直到返回的已分发序列号（含）。批次小于
+ *   <li>从备份位点之后读取 WAL 文件，逐批执行状态回放，直到返回的 WAL committed progress
+ *       （含）——备份序列号与 committed progress 之间的批次全部从 WAL 文件读取；批次小于
  *       等于其通道 applied 水位的，回放产出丢弃；大于 applied 水位的产出不立即写 Aeron，而是收集到
  *       本类的本地待投递集合；</li>
  *   <li>调用清空队列回调，再发 WAL 重启完成通知重新开放上游消费；</li>
@@ -47,10 +50,11 @@ import java.util.function.Consumer;
  * byte[] 写出回调（或自行规范化）。普通业务流量里的控制记录仍必须携带真实消费消息数，
  * 不得全局置 0。</p>
  *
- * <p><b>状态回放与产出回放分离：</b>{@link Target#replay} 对 (备份位点, 已分发序列号] 的
- * 全部批次都执行，因此内存状态完整追到已分发位点；只有大于该批次通道 applied 水位的产出才
- * 进入待投递集合。{@link Target#replay} 必须在返回前同步调用传入的产出回调，不得把回调
- * 保存到其它线程异步执行。产出对象及其编码字节由目标负责保持不可变。</p>
+ * <p><b>状态回放与产出回放分离：</b>{@link Target#replay} 对 (备份位点, WAL committed
+ * progress] 的全部批次都执行，因此内存状态完整追到 WAL 已提交上界（覆盖已提交但尚未分发
+ * 的批次）；只有大于该批次通道 applied 水位的产出才进入待投递集合。{@link Target#replay}
+ * 必须在返回前同步调用传入的产出回调，不得把回调保存到其它线程异步执行。产出对象及其编码
+ * 字节由目标负责保持不可变。</p>
  *
  * <p>备份查询只使用 {@link BackupAdminPort#listRecords} 的 {@code toSequence} 上界，
  * 按升序分页取最后一页的最后一条（即不超过安全上界的最大序列号）。本类不写备份表、不
@@ -116,6 +120,7 @@ public final class WalRestartReplayer<O> {
             WalConsumedQueryResult completionSnapshot,
             long consumedSeq,
             long distributedSeq,
+            long committedSeq,
             long backupSeq,
             boolean restoredFromBackup,
             int replayedBatches,
@@ -211,7 +216,7 @@ public final class WalRestartReplayer<O> {
     }
 
     /**
-     * 完整执行一次“重启申请 → 选备份 → 恢复/回放到已分发位点 → 清空下游入口 →
+     * 完整执行一次“重启申请 → 选备份 → 恢复/回放到 WAL committed progress → 清空下游入口 →
      * 通知重启完成 → 投递暂存产出”。只有本地集合清空后才返回。
      */
     public synchronized Result replay() {
@@ -224,6 +229,14 @@ public final class WalRestartReplayer<O> {
                 "requestRestart", control.requestRestart(model, slot));
         long consumedSeq = snapshot.replayConsumedSequence();
         long distributedSeq = snapshot.distributedSequence();
+        long committedSeq = snapshot.walCommittedSequence();
+        if (committedSeq < consumedSeq || committedSeq < distributedSeq) {
+            throw new IllegalStateException(
+                    "WAL committed progress is behind replay watermarks: committed="
+                            + committedSeq + " applied=" + consumedSeq
+                            + " distributed=" + distributedSeq
+                            + " for " + model.apiName() + " slot=" + slot);
+        }
         if (distributedSeq == 0L && consumedSeq > 0L) {
             // 不能把 0 当作“没有已分发记录”去重建一个空状态：这通常是 WAL 实例重启后
             // 内存已分发水位丢失，继续会静默丢掉已消费状态。保持 WAL 关闸并失败。
@@ -232,16 +245,16 @@ public final class WalRestartReplayer<O> {
                             + consumedSeq + ": distributed watermark is unavailable for "
                             + model.apiName() + " slot=" + slot);
         }
-        if (consumedSeq == 0L && distributedSeq == 0L && hasDurableReplayHistory()) {
-            // applied 可从 Account Slot 独立 WCCP 恢复，但 distributed 只在 WAL 内存。若
-            // 两者均为 0 且已有 WAL/备份，说明进度仍不可用，不能用“从创世空状态回放”蒙混。
+        if (committedSeq == 0L && consumedSeq == 0L && distributedSeq == 0L
+                && hasDurableReplayHistory()) {
+            // 三者均为 0 且已有 WAL/备份，说明进度仍不可用，不能用“从创世空状态回放”蒙混。
             throw new IllegalStateException(
-                    "WAL applied/distributed sequences are both 0 but durable WAL or backup "
-                            + "exists: replay watermarks are unavailable for "
+                    "WAL applied/distributed/committed sequences are all 0 but durable WAL or "
+                            + "backup exists: replay watermarks are unavailable for "
                             + model.apiName() + " slot=" + slot);
         }
 
-        long safeSeq = Math.min(consumedSeq, distributedSeq);
+        long safeSeq = Math.min(consumedSeq, Math.min(distributedSeq, committedSeq));
         BackupRecord backup = findLatestBackupAtOrBefore(safeSeq);
         long baseSeq;
         boolean restoredFromBackup = backup != null;
@@ -253,7 +266,9 @@ public final class WalRestartReplayer<O> {
             target.restoreGenesis();
         }
 
-        long[] counts = replayWal(baseSeq, distributedSeq, snapshot);
+        // 备份位点到 WAL committed progress 之间的批次全部从 WAL 文件读取回放；
+        // 即使 distributed / applied 落后于 committed，也能补齐已提交未分发的批次。
+        long[] counts = replayWal(baseSeq, committedSeq, snapshot);
 
         clearQueues.run();
         WalConsumedQueryResult completed = requireResponse(
@@ -266,6 +281,7 @@ public final class WalRestartReplayer<O> {
                 completed,
                 consumedSeq,
                 distributedSeq,
+                committedSeq,
                 baseSeq,
                 restoredFromBackup,
                 Math.toIntExact(counts[0]),
@@ -402,23 +418,24 @@ public final class WalRestartReplayer<O> {
     }
 
     /**
-     * 从 {@code baseSeq} 后开始扫描 WAL 到 {@code distributedSeq} 闭区间；返回
-     * {@code [回放批次数, 回放业务记录数]}。
+     * 从 {@code baseSeq} 后开始读取 WAL 文件到 {@code committedSeq} 闭区间；返回
+     * {@code [回放批次数, 回放业务记录数]}。备份位点与 WAL committed progress 之间的
+     * 批次全部从 WAL 文件读取。
      */
     private long[] replayWal(
-            long baseSeq, long distributedSeq, WalConsumedQueryResult snapshot) {
+            long baseSeq, long committedSeq, WalConsumedQueryResult snapshot) {
         long[] counts = new long[2];
-        if (distributedSeq <= baseSeq) {
+        if (committedSeq <= baseSeq) {
             return counts;
         }
         long[] next = {baseSeq + 1L};
         List<MessageWalFiles.FileRange> files = MessageWalFiles.files(walRoot, kind, slot);
-        for (int index = 0; index < files.size() && next[0] <= distributedSeq; index++) {
+        for (int index = 0; index < files.size() && next[0] <= committedSeq; index++) {
             MessageWalFiles.FileRange file = files.get(index);
             if (file.to() < next[0]) {
                 continue;
             }
-            if (file.from() > distributedSeq) {
+            if (file.from() > committedSeq) {
                 break;
             }
             boolean lastFile = index == files.size() - 1;
@@ -429,7 +446,7 @@ public final class WalRestartReplayer<O> {
                         if (sequence <= baseSeq) {
                             return;
                         }
-                        if (sequence > distributedSeq) {
+                        if (sequence > committedSeq) {
                             return;
                         }
                         if (sequence < next[0]) {
@@ -455,10 +472,10 @@ public final class WalRestartReplayer<O> {
                         next[0] = sequence + 1L;
                     });
         }
-        if (next[0] != distributedSeq + 1L) {
+        if (next[0] != committedSeq + 1L) {
             throw new IllegalStateException(
-                    "WAL restart replay did not reach distributed sequence: target="
-                            + distributedSeq + " reached=" + (next[0] - 1L));
+                    "WAL restart replay did not reach committed sequence: target="
+                            + committedSeq + " reached=" + (next[0] - 1L));
         }
         return counts;
     }

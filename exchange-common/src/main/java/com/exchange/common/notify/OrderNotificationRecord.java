@@ -13,10 +13,14 @@ import java.util.Objects;
  * 侧按 lane 复用本类实例（{@link #reset} 覆盖字段），消费端解码得到独立实例，只读使用。</p>
  *
  * <p>字段只保留委托通知所需的最小集合：委托标识/归属、状态、下单数量、成交数量、
- * 成交金额、下单失败原因与时间戳。{@code filledAmount} 为累计成交金额（均价由前端按
+ * 成交金额、下单失败原因、用户下单时指定的 {@code clientOrderId} 与时间戳。
+ * {@code filledAmount} 为累计成交金额（均价由前端按
  * {@code filledAmount / filledQuantity} 与交易对精度自行换算，不在通知消息中下发）；
  * {@code rejectReason} 仅在 {@code status=REJECTED} 时非 {@code NONE}。通知为 best-effort
  * 实时消息，不持久化，不进入 WAL / history 链路。</p>
+ *
+ * <p>{@code clientOrderId} 为下单请求中用户指定的客户端订单号（未指定为空串），
+ * 与系统分配的 {@code orderId} 一起下发，供用户对标同步响应与异步通知。</p>
  *
  * <p>{@code submittedAtMicros} 为用户下单到达 Gateway 的高精度 epoch 微秒时间戳（随请求
  * 贯穿 WAL → Order → 通知）；{@code submittedAtNanos} 为 Gateway 入口捕获的单调
@@ -37,6 +41,7 @@ public final class OrderNotificationRecord {
     private long submittedAtMicros;
     private long submittedAtNanos;
     private long updatedAtMicros;
+    private String clientOrderId = "";
 
     /** 供 Order 侧按 lane 池化复用的空实例；使用前必须调用 {@link #reset}。 */
     public OrderNotificationRecord() {
@@ -55,7 +60,44 @@ public final class OrderNotificationRecord {
             long submittedAtNanos,
             long updatedAtMicros) {
         reset(orderId, userId, symbolId, status, rejectReason, quantity,
-                filledQuantity, filledAmount, submittedAtMicros, submittedAtNanos, updatedAtMicros);
+                filledQuantity, filledAmount, submittedAtMicros, submittedAtNanos, updatedAtMicros,
+                "");
+    }
+
+    public OrderNotificationRecord(
+            long orderId,
+            long userId,
+            int symbolId,
+            byte status,
+            byte rejectReason,
+            long quantity,
+            long filledQuantity,
+            long filledAmount,
+            long submittedAtMicros,
+            long submittedAtNanos,
+            long updatedAtMicros,
+            String clientOrderId) {
+        reset(orderId, userId, symbolId, status, rejectReason, quantity,
+                filledQuantity, filledAmount, submittedAtMicros, submittedAtNanos, updatedAtMicros,
+                clientOrderId);
+    }
+
+    /** 覆盖全部字段（Order 侧池化复用；编码完成后即可在下一批复用）；clientOrderId 置空串。 */
+    public OrderNotificationRecord reset(
+            long orderId,
+            long userId,
+            int symbolId,
+            byte status,
+            byte rejectReason,
+            long quantity,
+            long filledQuantity,
+            long filledAmount,
+            long submittedAtMicros,
+            long submittedAtNanos,
+            long updatedAtMicros) {
+        return reset(orderId, userId, symbolId, status, rejectReason, quantity,
+                filledQuantity, filledAmount, submittedAtMicros, submittedAtNanos, updatedAtMicros,
+                "");
     }
 
     /** 覆盖全部字段（Order 侧池化复用；编码完成后即可在下一批复用）。 */
@@ -70,7 +112,8 @@ public final class OrderNotificationRecord {
             long filledAmount,
             long submittedAtMicros,
             long submittedAtNanos,
-            long updatedAtMicros) {
+            long updatedAtMicros,
+            String clientOrderId) {
         this.orderId = orderId;
         this.userId = userId;
         this.symbolId = symbolId;
@@ -82,6 +125,7 @@ public final class OrderNotificationRecord {
         this.submittedAtMicros = submittedAtMicros;
         this.submittedAtNanos = submittedAtNanos;
         this.updatedAtMicros = updatedAtMicros;
+        this.clientOrderId = clientOrderId == null ? "" : clientOrderId;
         return this;
     }
 
@@ -108,6 +152,9 @@ public final class OrderNotificationRecord {
         this.filledQuantity = record.filledQuantity;
         this.filledAmount = record.filledAmount;
         this.updatedAtMicros = updatedAtMicros;
+        if (record.clientOrderId != null) {
+            this.clientOrderId = record.clientOrderId;
+        }
     }
 
     public long orderId() {
@@ -154,6 +201,10 @@ public final class OrderNotificationRecord {
         return updatedAtMicros;
     }
 
+    public String clientOrderId() {
+        return clientOrderId;
+    }
+
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -172,14 +223,15 @@ public final class OrderNotificationRecord {
                 && filledAmount == that.filledAmount
                 && submittedAtMicros == that.submittedAtMicros
                 && submittedAtNanos == that.submittedAtNanos
-                && updatedAtMicros == that.updatedAtMicros;
+                && updatedAtMicros == that.updatedAtMicros
+                && Objects.equals(clientOrderId, that.clientOrderId);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(orderId, userId, symbolId, status, rejectReason, quantity,
                 filledQuantity, filledAmount, submittedAtMicros,
-                submittedAtNanos, updatedAtMicros);
+                submittedAtNanos, updatedAtMicros, clientOrderId);
     }
 
     @Override
@@ -196,6 +248,7 @@ public final class OrderNotificationRecord {
                 + ", submittedAtMicros=" + submittedAtMicros
                 + ", submittedAtNanos=" + submittedAtNanos
                 + ", updatedAtMicros=" + updatedAtMicros
+                + ", clientOrderId='" + clientOrderId + '\''
                 + '}';
     }
 }

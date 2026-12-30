@@ -89,11 +89,14 @@ class WalAppliedWatermarkTest {
                 assertThat(orderBefore.sequence(
                         WalConsumedQueryResult.ORDER_INSERT_CONSUMED_SEQ)).isZero();
                 assertThat(orderBefore.distributedSequence()).isEqualTo(1L);
+                // WAL committed progress 独立于 applied：已消费/已分发但尚无业务完成确认。
+                assertThat(orderBefore.walCommittedSequence()).isEqualTo(1L);
                 WalConsumedQueryResult accountBefore =
                         service.requestRestart(WalConsumedModel.ACCOUNT_SLOT, accountSlot);
                 assertThat(accountBefore.sequence(
                         WalConsumedQueryResult.ACCOUNT_CONSUMED_SEQ)).isZero();
                 assertThat(accountBefore.distributedSequence()).isEqualTo(1L);
+                assertThat(accountBefore.walCommittedSequence()).isEqualTo(1L);
                 assertThat(service.consumedSequence(
                         orderSlot, WalBatchRecord.TypeSource.ORDER_INSERT)).isEqualTo(1L);
                 assertThat(service.consumedSequence(
@@ -130,11 +133,13 @@ class WalAppliedWatermarkTest {
                 assertThat(orderAfter.sequence(
                         WalConsumedQueryResult.ORDER_INSERT_CONSUMED_SEQ)).isEqualTo(1L);
                 assertThat(orderAfter.distributedSequence()).isEqualTo(1L);
+                assertThat(orderAfter.walCommittedSequence()).isEqualTo(1L);
                 WalConsumedQueryResult accountAfter =
                         service.requestRestart(WalConsumedModel.ACCOUNT_SLOT, accountSlot);
                 assertThat(accountAfter.sequence(
                         WalConsumedQueryResult.ACCOUNT_CONSUMED_SEQ)).isEqualTo(1L);
                 assertThat(accountAfter.distributedSequence()).isEqualTo(1L);
+                assertThat(accountAfter.walCommittedSequence()).isEqualTo(1L);
                 service.completeRestart(WalConsumedModel.ORDER_SLOT, orderSlot);
                 service.completeRestart(WalConsumedModel.ACCOUNT_SLOT, accountSlot);
             } finally {

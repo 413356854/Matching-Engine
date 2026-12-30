@@ -20,14 +20,22 @@ public interface GatewayOrderClient {
 
     Ack cancelOrder(long orderId, long userId, int symbolId, String clientOrderId);
 
-    record Ack(boolean accepted, String reason, long orderId) {
+    record Ack(boolean accepted, String reason, long orderId, String clientOrderId) {
 
         public static Ack accepted(long orderId) {
-            return new Ack(true, null, orderId);
+            return new Ack(true, null, orderId, "");
+        }
+
+        public static Ack accepted(long orderId, String clientOrderId) {
+            return new Ack(true, null, orderId, clientOrderId == null ? "" : clientOrderId);
         }
 
         public static Ack rejected(String reason, long orderId) {
-            return new Ack(false, reason, orderId);
+            return new Ack(false, reason, orderId, "");
+        }
+
+        public static Ack rejected(String reason, long orderId, String clientOrderId) {
+            return new Ack(false, reason, orderId, clientOrderId == null ? "" : clientOrderId);
         }
     }
 }

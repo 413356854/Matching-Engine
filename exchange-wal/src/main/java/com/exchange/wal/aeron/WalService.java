@@ -373,6 +373,12 @@ public final class WalService implements AutoCloseable {
     private final WalSlotWorker[] accountSlotWorkers;
     private final AtomicLong[] orderSequences;
     private final AtomicLong[] accountSequences;
+    /**
+     * 系统订单号自增生成器（仅 wal-order-consumer 单线程取号）：Gateway 以 0 占位，
+     * WAL 在写盘/分发前把 NEW_ORDER 固定偏移处的 orderId 原地设为该序列的下一个值。
+     * 启动时以已提交 WAL 前缀中最大 orderId 初始化，与各 Slot 批次序列号同源持久化。
+     */
+    private final AtomicLong orderIdSequence;
     private final AtomicInteger freezeAckWatermark;
     private final AtomicInteger freezeWatermark;
     private final AtomicInteger settleWatermark;
@@ -424,7 +430,8 @@ public final class WalService implements AutoCloseable {
             long orderBatchMaxWaitMillis,
             int freezeAckWatermark,
             int freezeWatermark,
-            int settleWatermark) {
+            int settleWatermark,
+            long recoveredMaxOrderId) {
         this.channel = channel;
         this.topology = topology;
         this.orderInsertPublications = orderInsertPublications;
@@ -444,6 +451,11 @@ public final class WalService implements AutoCloseable {
                 Math.max(0L, orderBatchMaxWaitMillis) * 1_000_000L;
         int orderSlots = topology.orderSlotCount();
         int accountSlots = topology.accountSlotCount();
+        if (recoveredMaxOrderId < 0L) {
+            throw new IllegalArgumentException(
+                    "recoveredMaxOrderId must be >= 0: " + recoveredMaxOrderId);
+        }
+        this.orderIdSequence = new AtomicLong(recoveredMaxOrderId);
         this.orderSequences = new AtomicLong[orderSlots];
         for (int slot = 0; slot < orderSlots; slot++) {
             this.orderSequences[slot] = new AtomicLong(orderWriters[slot].lastSequence());
@@ -681,7 +693,7 @@ public final class WalService implements AutoCloseable {
             // 旧版 *.consumed/consumed.latest 只由 loadOrBootstrap 在首次升级时生成基线。
             WalConsumedCommit restoredCommit = WalConsumedStartup.loadOrBootstrap(
                     walRoot, orderSlots, accountSlots);
-            WalConsumedStartup.truncateToCommitted(
+            long recoveredMaxOrderId = WalConsumedStartup.truncateToCommitted(
                     walRoot, restoredCommit, orderSlots, accountSlots);
             for (int slot = 0; slot < orderSlots; slot++) {
                 orderWriters[slot] = new MessageWalWriter(
@@ -726,7 +738,8 @@ public final class WalService implements AutoCloseable {
                     orderWriters, accountWriters, consumedTracker,
                     commitIntervalMillis, ringCapacity, batchRecords, batchMaxWaitMillis,
                     orderBatchMaxWaitMillis,
-                    freezeAckWatermark, freezeWatermark, settleWatermark);
+                    freezeAckWatermark, freezeWatermark, settleWatermark,
+                    recoveredMaxOrderId);
             service.registerQueueMetrics();
             service.startThreads();
             service.openUpstreamMessagesAfterInitialization();
@@ -939,6 +952,15 @@ public final class WalService implements AutoCloseable {
         return accountSequences[slot].get();
     }
 
+    /** 取下一个系统订单号（仅 wal-order-consumer 线程调用）；溢出保护避免回绕成 0/负数。 */
+    private long nextOrderId() {
+        long next = orderIdSequence.incrementAndGet();
+        if (next <= 0L) {
+            throw new IllegalStateException("WAL orderId sequence exhausted");
+        }
+        return next;
+    }
+
     /**
      * 某条上游通道最后已提交的批次序列号（来自全局 consumed.commit 内存态）。
      * {@code msgType} 即 WAL 批次记录的 typeSource（ORDER_INSERT/ORDER_UPDATE/ACCOUNT）；
@@ -981,20 +1003,28 @@ public final class WalService implements AutoCloseable {
         return switch (model) {
             case ORDER_SLOT -> {
                 requireConsumedSlot(model, slot, topology.orderSlotCount());
+                long insert = committedSequence(
+                        committed, slot, WalConsumedMsgType.ORDER_INSERT);
+                long update = committedSequence(
+                        committed, slot, WalConsumedMsgType.ORDER_UPDATE);
                 yield WalConsumedQueryResult.orderSlot(
                         slot,
-                        committedSequence(committed, slot, WalConsumedMsgType.ORDER_INSERT),
-                        committedSequence(committed, slot, WalConsumedMsgType.ORDER_UPDATE),
+                        insert,
+                        update,
                         committedSequence(committed, slot, WalConsumedMsgType.ORDER_CANCEL),
                         committedSequence(committed, slot, WalConsumedMsgType.ORDER_FREEZE_ACK),
-                        consumedTracker.orderDistributed(slot));
+                        consumedTracker.orderDistributed(slot),
+                        Math.max(insert, update));
             }
             case ACCOUNT_SLOT -> {
                 requireConsumedSlot(model, slot, topology.accountSlotCount());
+                long account = committedSequence(
+                        committed, slot, WalConsumedMsgType.ACCOUNT);
                 yield WalConsumedQueryResult.accountSlot(
                         slot,
-                        committedSequence(committed, slot, WalConsumedMsgType.ACCOUNT),
-                        consumedTracker.accountDistributed(slot));
+                        account,
+                        consumedTracker.accountDistributed(slot),
+                        account);
             }
         };
     }
@@ -1003,9 +1033,11 @@ public final class WalService implements AutoCloseable {
      * 重启申请/完成响应的应用水位快照。Order 的 insert/update 取各 Account Slot 自己
      * 上报的独立 applied 的最大值；Account 取该 Slot 自己上报的 account applied。
      * cancel/freezeAck 仍是 settle ack 确认的已消费通道；distributed 保持为 WAL 成功
-     * offer 下游后的最高批次序列号。
+     * offer 下游后的最高批次序列号；walCommittedSeq 为 WAL 文件已提交的最高批次序列号
+     * （Order 取 insert/update 已提交通道最大值），作为重启回放上界。
      *
-     * <p>应用水位可能落后于 distributed：此时回放区间内高于应用水位的批次需要重发产出。
+     * <p>应用/已分发水位可能落后于 WAL committed progress（例如提交后尚未分发即崩溃）：
+     * 重启回放会覆盖到 walCommittedSeq，回放区间内高于 applied 水位的批次需要重发产出。
      * 控制记录尚未被 WAL 对侧消费时水位保持原值，属于保守偏低，不会跳过待补发输出。</p>
      *
      * <p>本方法只读，不关闭消费闸门。{@link #requestRestart} 与
@@ -1013,6 +1045,7 @@ public final class WalService implements AutoCloseable {
      */
     public WalConsumedQueryResult appliedSequences(WalConsumedModel model, int slot) {
         validateConsumedTarget(model, slot);
+        long walCommittedSeq = walCommittedProgress(model, slot);
         return switch (model) {
             case ORDER_SLOT -> WalConsumedQueryResult.orderSlot(
                     slot,
@@ -1020,11 +1053,28 @@ public final class WalService implements AutoCloseable {
                     consumedTracker.maxOrderUpdateApplied(slot),
                     consumedTracker.lastConsumed(slot, WalConsumedMsgType.ORDER_CANCEL),
                     consumedTracker.lastConsumed(slot, WalConsumedMsgType.ORDER_FREEZE_ACK),
-                    consumedTracker.orderDistributed(slot));
+                    consumedTracker.orderDistributed(slot),
+                    walCommittedSeq);
             case ACCOUNT_SLOT -> WalConsumedQueryResult.accountSlot(
                     slot,
                     consumedTracker.accountApplied(slot),
-                    consumedTracker.accountDistributed(slot));
+                    consumedTracker.accountDistributed(slot),
+                    walCommittedSeq);
+        };
+    }
+
+    /**
+     * 该 Slot WAL 已提交进度（WAL 文件可恢复的提交上界）：Order 为 insert/update 两个
+     * 文件型通道进度的最大值（与 {@code WalConsumedWalTruncator} 的提交边界一致），
+     * Account 为 ACCOUNT 通道进度。
+     */
+    private long walCommittedProgress(WalConsumedModel model, int slot) {
+        return switch (model) {
+            case ORDER_SLOT -> Math.max(
+                    consumedTracker.lastConsumed(slot, WalConsumedMsgType.ORDER_INSERT),
+                    consumedTracker.lastConsumed(slot, WalConsumedMsgType.ORDER_UPDATE));
+            case ACCOUNT_SLOT ->
+                    consumedTracker.lastConsumed(slot, WalConsumedMsgType.ACCOUNT);
         };
     }
 
@@ -1055,14 +1105,17 @@ public final class WalService implements AutoCloseable {
      * 持写锁关闭上游消费闸门并等待在途消费收口，然后返回该模型 Slot 的稳定 applied
      * 快照（接口参数与响应结构保持原 consumed 查询约定）。其中 order insert/update 取
      * 各 Account Slot 自己上报的独立 applied 的最大值，account 取该槽独立 applied；
-     * distributed 是 tracker 已处理并持久化到 consumed.commit 的最高已分发批次号。
+     * distributed 是 tracker 已处理并持久化到 consumed.commit 的最高已分发批次号；
+     * walCommittedSeq 是 WAL 已提交进度（Order 取 insert/update 已提交通道最大值，
+     * Account 取 ACCOUNT 通道），作为重启回放上界。
      *
      * <p>申请先登记 {@code model+slot} 再关闸；重复申请同一目标幂等。关闭期间
      * Order、Account、Order freeze-ack 与 settle-ack 上游输入都不再 poll，已在途的一轮
      * 消费/poll 完成并返回后才释放写锁，且等待 consumed tracker 处理完已经发布的事件，
      * 因此返回后不会再有上游读取或 consumed 进度推进。未满批的 WAL 内存待提交消息留在
      * 原缓冲，待重启完成重新开闸后继续 flush；已写 Ring/WAL 的批次由 Slot writer 正常
-     * 落盘，不受本闸门影响。</p>
+     * 落盘，且返回前会等待 writer 将 WAL committed progress 覆盖的批次写入并提交 WAL 文件，
+     * 保证恢复方可以从备份位点读到 committed 上界的全部 WAL 帧。</p>
      *
      * @throws IllegalArgumentException model 为空或 slot 超出当前 WAL 拓扑
      * @throws IllegalStateException    WAL 已关闭，或等待 consumed tracker 收口超时
@@ -1082,9 +1135,9 @@ public final class WalService implements AutoCloseable {
                         "timed out draining WAL consumed tracker after restart request: "
                                 + "model=" + model.apiName() + " slot=" + slot);
             }
-            if (!awaitDistributedPersisted(model, slot)) {
+            if (!awaitReplayUpperPersisted(model, slot)) {
                 throw new IllegalStateException(
-                        "timed out persisting WAL batches through distributed sequence after "
+                        "timed out persisting WAL batches through committed progress after "
                                 + "restart request: model=" + model.apiName()
                                 + " slot=" + slot);
             }
@@ -1131,12 +1184,13 @@ public final class WalService implements AutoCloseable {
     }
 
     /**
-     * 等待本 Slot 已分发到的批次全部经 Slot writer 写入 WAL 文件，再提交已写缓冲，
-     * 使重启回放进程能按返回的 distributedSeq 完整读取 WAL。调用方已持有上游写锁，
-     * 不会再有新批次分配序列号；Slot writer 仍可继续落盘已进入 Ring 的批次。
+     * 等待本 Slot 已分发与 WAL committed progress 覆盖的批次全部经 Slot writer 写入 WAL 文件，
+     * 再提交已写缓冲，使重启回放进程能按返回的 committed progress 完整读取
+     * {@code (backupSeq, committedSeq]} 的 WAL 帧。调用方已持有上游写锁，不会再有新批次
+     * 分配序列号；Slot writer 仍可继续落盘已进入 Ring 的批次。
      */
-    private boolean awaitDistributedPersisted(WalConsumedModel model, int slot) {
-        long target = distributedSequence(model, slot);
+    private boolean awaitReplayUpperPersisted(WalConsumedModel model, int slot) {
+        long target = Math.max(distributedSequence(model, slot), walCommittedProgress(model, slot));
         if (target <= 0L) {
             return true;
         }
@@ -1812,6 +1866,8 @@ public final class WalService implements AutoCloseable {
             if (!freezeAckStream && type == OrderIngressCodec.TYPE_NEW_ORDER) {
                 // 从 order-submit-wal 消费一条新单：由 submit 前的 freeze 水位占位净扣 1 条。
                 pollSubmitNewOrderRecords++;
+                // 订单号随 WAL 序列自增分配：Gateway 只写 0 占位，这里在写盘/分发前原地赋号。
+                OrderIngressCodec.writeNewOrderOrderId(payload, nextOrderId());
             }
             if (!freezeAckStream && type == OrderIngressCodec.TYPE_CANCEL) {
                 // 消费的 cancel order 会进入 update 线程并产出到 account-settle-wal，占用 settle 水位。

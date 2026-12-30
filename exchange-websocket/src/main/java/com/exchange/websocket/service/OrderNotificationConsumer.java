@@ -9,6 +9,7 @@ import io.aeron.Subscription;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongPredicate;
@@ -31,11 +32,16 @@ public final class OrderNotificationConsumer implements AutoCloseable {
             System.getLogger(OrderNotificationConsumer.class.getName());
     private static final int POLL_FRAGMENTS = 256;
     private static final ByteOrder WIRE_ORDER = ByteOrder.BIG_ENDIAN;
-    private static final int RECORD_LENGTH = OrderNotificationBatchCodec.RECORD_LENGTH;
+    private static final int FIXED_RECORD_LENGTH =
+            OrderNotificationBatchCodec.FIXED_RECORD_LENGTH;
+    private static final int MIN_RECORD_LENGTH = OrderNotificationBatchCodec.MIN_RECORD_LENGTH;
+    private static final int MAX_CLIENT_ORDER_ID_BYTES =
+            OrderNotificationBatchCodec.MAX_CLIENT_ORDER_ID_BYTES;
     private static final int HEADER_LENGTH = OrderNotificationBatchCodec.HEADER_LENGTH;
-    // record 布局（大端）：orderId:8 | userId:8 | symbolId:4 | status:1 | rejectReason:1 |
+    // record 固定部分布局（大端）：orderId:8 | userId:8 | symbolId:4 | status:1 | rejectReason:1 |
     //                    quantity:8 | filledQuantity:8 | filledAmount:8 |
     //                    submittedAtMicros:8 | submittedAtNanos:8 | updatedAtMicros:8
+    // 固定部分之后是变长 clientOrderId：uint16 长度 + UTF-8 字节（v4）。
     private static final int OFF_USER_ID = 8;
     private static final int OFF_SYMBOL_ID = 16;
     private static final int OFF_STATUS = 20;
@@ -153,40 +159,73 @@ public final class OrderNotificationConsumer implements AutoCloseable {
         lastPosition = position;
         int filteredInBatch = 0;
         int index = offset + HEADER_LENGTH;
+        int end = offset + length;
         LongPredicate filter = userIdFilter;
-        for (int i = 0; i < count; i++, index += RECORD_LENGTH) {
-            long orderId = buffer.getLong(index, WIRE_ORDER);
-            long userId = buffer.getLong(index + OFF_USER_ID, WIRE_ORDER);
-            if (filter != null && !filter.test(userId)) {
-                filteredInBatch++;
-                continue;
+        try {
+            for (int i = 0; i < count; i++) {
+                if (end - index < MIN_RECORD_LENGTH) {
+                    throw new IllegalArgumentException(
+                            "order notification record truncated at index " + i);
+                }
+                long orderId = buffer.getLong(index, WIRE_ORDER);
+                long userId = buffer.getLong(index + OFF_USER_ID, WIRE_ORDER);
+                int clientOrderIdLength =
+                        buffer.getShort(index + FIXED_RECORD_LENGTH, WIRE_ORDER) & 0xFFFF;
+                if (clientOrderIdLength > MAX_CLIENT_ORDER_ID_BYTES
+                        || clientOrderIdLength > end - index - MIN_RECORD_LENGTH) {
+                    throw new IllegalArgumentException(
+                            "invalid order notification clientOrderId length: "
+                                    + clientOrderIdLength);
+                }
+                int recordLength = MIN_RECORD_LENGTH + clientOrderIdLength;
+                if (filter != null && !filter.test(userId)) {
+                    filteredInBatch++;
+                    index += recordLength;
+                    continue;
+                }
+                String clientOrderId = "";
+                if (clientOrderIdLength > 0) {
+                    byte[] bytes = new byte[clientOrderIdLength];
+                    buffer.getBytes(index + MIN_RECORD_LENGTH, bytes);
+                    clientOrderId = new String(bytes, StandardCharsets.UTF_8);
+                }
+                OrderNotificationRecord record = new OrderNotificationRecord(
+                        orderId,
+                        userId,
+                        buffer.getInt(index + OFF_SYMBOL_ID, WIRE_ORDER),
+                        buffer.getByte(index + OFF_STATUS),
+                        buffer.getByte(index + OFF_REJECT_REASON),
+                        buffer.getLong(index + OFF_QUANTITY, WIRE_ORDER),
+                        buffer.getLong(index + OFF_FILLED_QUANTITY, WIRE_ORDER),
+                        buffer.getLong(index + OFF_FILLED_AMOUNT, WIRE_ORDER),
+                        buffer.getLong(index + OFF_SUBMITTED_AT_MICROS, WIRE_ORDER),
+                        buffer.getLong(index + OFF_SUBMITTED_AT_NANOS, WIRE_ORDER),
+                        buffer.getLong(index + OFF_UPDATED_AT_MICROS, WIRE_ORDER),
+                        clientOrderId);
+                notifications.incrementAndGet();
+                lastOrderId = orderId;
+                lastUserId = userId;
+                lastUpdatedAtMicros = record.updatedAtMicros();
+                try {
+                    handler.onNotification(slot, position, record);
+                } catch (RuntimeException e) {
+                    handlerErrors.incrementAndGet();
+                    LOG.log(Level.ERROR,
+                            "order notification handler failed: slot=" + slot
+                                    + " position=" + position
+                                    + " orderId=" + orderId
+                                    + " userId=" + userId, e);
+                }
+                index += recordLength;
             }
-            OrderNotificationRecord record = new OrderNotificationRecord(
-                    orderId,
-                    userId,
-                    buffer.getInt(index + OFF_SYMBOL_ID, WIRE_ORDER),
-                    buffer.getByte(index + OFF_STATUS),
-                    buffer.getByte(index + OFF_REJECT_REASON),
-                    buffer.getLong(index + OFF_QUANTITY, WIRE_ORDER),
-                    buffer.getLong(index + OFF_FILLED_QUANTITY, WIRE_ORDER),
-                    buffer.getLong(index + OFF_FILLED_AMOUNT, WIRE_ORDER),
-                    buffer.getLong(index + OFF_SUBMITTED_AT_MICROS, WIRE_ORDER),
-                    buffer.getLong(index + OFF_SUBMITTED_AT_NANOS, WIRE_ORDER),
-                    buffer.getLong(index + OFF_UPDATED_AT_MICROS, WIRE_ORDER));
-            notifications.incrementAndGet();
-            lastOrderId = orderId;
-            lastUserId = userId;
-            lastUpdatedAtMicros = record.updatedAtMicros();
-            try {
-                handler.onNotification(slot, position, record);
-            } catch (RuntimeException e) {
-                handlerErrors.incrementAndGet();
-                LOG.log(Level.ERROR,
-                        "order notification handler failed: slot=" + slot
-                                + " position=" + position
-                                + " orderId=" + orderId
-                                + " userId=" + userId, e);
+            if (index != end) {
+                throw new IllegalArgumentException(
+                        "order notification batch has trailing bytes: " + (end - index));
             }
+        } catch (RuntimeException e) {
+            decodeErrors.incrementAndGet();
+            LOG.log(Level.ERROR, "order notification consumer: invalid notification batch", e);
+            return;
         }
         if (filteredInBatch > 0) {
             filtered.addAndGet(filteredInBatch);

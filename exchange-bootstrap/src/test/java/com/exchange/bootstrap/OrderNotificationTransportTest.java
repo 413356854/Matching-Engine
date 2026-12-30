@@ -139,6 +139,7 @@ class OrderNotificationTransportTest {
             }, 5_000L, "accepted notification for 101");
             OrderNotificationRecord accepted = findLatest(received, 101L);
             assertThat(accepted.userId()).isEqualTo(50_001L);
+            assertThat(accepted.clientOrderId()).isEqualTo("c-101");
             assertThat(accepted.symbolId()).isEqualTo(SYMBOL);
             assertThat(accepted.status()).isEqualTo(OrderStatus.NEW.code());
             assertThat(accepted.rejectReason()).isEqualTo(RejectReason.NONE.code());
@@ -162,6 +163,7 @@ class OrderNotificationTransportTest {
                 return findLatest(received, 102L) != null;
             }, 5_000L, "rejected notification for 102");
             OrderNotificationRecord rejected = findLatest(received, 102L);
+            assertThat(rejected.clientOrderId()).isEqualTo("c-102");
             assertThat(rejected.status()).isEqualTo(OrderStatus.REJECTED.code());
             assertThat(rejected.rejectReason())
                     .isEqualTo(RejectReason.INSUFFICIENT_FUNDS.code());
@@ -188,6 +190,7 @@ class OrderNotificationTransportTest {
                     .filter(r -> r.orderId() == 201L).toList();
             assertThat(buyNotifications).hasSize(1);
             OrderNotificationRecord taker = buyNotifications.get(0);
+            assertThat(taker.clientOrderId()).isEqualTo("c-201");
             assertThat(taker.status()).isEqualTo(OrderStatus.FILLED.code());
             assertThat(taker.quantity()).isEqualTo(4L);
             assertThat(taker.filledQuantity()).isEqualTo(4L);
@@ -198,6 +201,7 @@ class OrderNotificationTransportTest {
             assertThat(makerNotifications).hasSize(1);
             OrderNotificationRecord maker = makerNotifications.get(0);
             assertThat(maker.userId()).isEqualTo(50_001L);
+            assertThat(maker.clientOrderId()).isEqualTo("c-101");
             assertThat(maker.status()).isEqualTo(OrderStatus.PARTIALLY_FILLED.code());
             assertThat(maker.quantity()).isEqualTo(5L);
             assertThat(maker.filledQuantity()).isEqualTo(4L);

@@ -135,7 +135,7 @@ class AccountFundsFlowTransportTest {
             assertThat(first.records().get(1).orderId()).isEqualTo(9L);
             assertThat(first.records().get(2).tradeId()).isEqualTo(5L);
             assertThat(first.records()).extracting(FundsFlowRecord::eventId)
-                    .doesNotHaveDuplicates();
+                    .containsExactly(1L, 2L, 3L, 4L);
             assertThat(first.records()).allSatisfy(record -> {
                 assertThat(record.eventId() >>> 48).isZero(); // slot 0 编码在高 16 位
                 assertThat(record.occurredAtMicros()).isPositive();
@@ -159,6 +159,7 @@ class AccountFundsFlowTransportTest {
             assertThat(slot1Record.op()).isEqualTo(FundsOp.DEPOSIT);
             assertThat(slot1Record.userId()).isEqualTo(3L);
             assertThat(slot1Record.eventId() >>> 48).isEqualTo(1L);
+            assertThat(slot1Record.eventId()).isEqualTo((1L << 48) | 1L);
             assertThat(slot1Record.eventId()).isNotEqualTo(first.records().get(0).eventId());
 
             // 带 Order 来源进度的 v4 信封：Account Slot 完成本批后通过 v2 FARC 回传本槽

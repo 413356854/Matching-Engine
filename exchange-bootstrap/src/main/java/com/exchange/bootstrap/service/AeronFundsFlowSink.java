@@ -47,7 +47,6 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
     /** 复用编码缓冲：单帧最大（69,014 B），编码后直接 offer；Aeron offer 同步拷贝，返回后可复用。 */
     private final byte[] encodeBytes = new byte[FundsFlowBatchCodec.MAX_ENVELOPE_LENGTH];
     private final UnsafeBuffer encodeBuffer = new UnsafeBuffer(encodeBytes);
-    private long sequence;
     private volatile boolean running = true;
     private long sentBatches;
     private long sentRecords;
@@ -68,6 +67,7 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
 
     @Override
     public void onFundsFlow(
+            long eventId,
             long userId,
             int accountId,
             byte op,
@@ -81,8 +81,7 @@ public final class AeronFundsFlowSink implements FundsFlowSink, AutoCloseable {
             droppedRecords++;
             return;
         }
-        sequence++;
-        long eventId = ((long) slot << 48) | (sequence & 0x0000_FFFF_FFFF_FFFFL);
+        // eventId 由 AccountEngine 生成并随账户状态持久化；出口只负责记录/发送。
         FundsFlowRecord record = recordPool.acquire();
         record.set(
                 eventId, userId, accountId, op, orderId, tradeId,

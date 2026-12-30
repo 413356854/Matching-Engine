@@ -127,7 +127,9 @@ public class GatewayTcpClient implements GatewayOrderClient {
             OrderAcceptedDecoder decoder = new OrderAcceptedDecoder().wrap(
                     buffer, MessageHeaderDecoder.ENCODED_LENGTH,
                     header.blockLength(), header.version());
-            return Ack.accepted(decoder.orderId());
+            String clientOrderId = readClientOrderId(
+                    payload, header.blockLength(), decoder::clientOrderId);
+            return Ack.accepted(decoder.orderId(), clientOrderId);
         }
         if (type == TYPE_ORDER_REJECTED) {
             if (header.templateId() != OrderRejectedDecoder.TEMPLATE_ID) {
@@ -139,10 +141,25 @@ public class GatewayTcpClient implements GatewayOrderClient {
                     header.blockLength(), header.version());
             RejectReason reason = RejectReason.get((short) decoder.reason().value());
             String reasonName = reason == RejectReason.NULL_VAL ? "INVALID_ORDER" : reason.name();
-            return Ack.rejected(reasonName, decoder.orderId());
+            String clientOrderId = readClientOrderId(
+                    payload, header.blockLength(), decoder::clientOrderId);
+            return Ack.rejected(reasonName, decoder.orderId(), clientOrderId);
         }
         throw new TradeGatewayUnavailableException(
                 "GATEWAY_PROTOCOL_ERROR", "Gateway 返回未知帧类型: " + type);
+    }
+
+    /**
+     * 兼容旧版 Gateway 帧（固定字段后无 varData）：仅当定长块之后存在 uint16 长度前缀时读取
+     * clientOrderId，否则返回空串。
+     */
+    private static String readClientOrderId(
+            byte[] payload, int blockLength, java.util.function.Supplier<String> reader) {
+        int varDataOffset = MessageHeaderDecoder.ENCODED_LENGTH + blockLength;
+        if (payload.length < varDataOffset + Short.BYTES) {
+            return "";
+        }
+        return reader.get();
     }
 
     static byte[] encodeNewOrder(

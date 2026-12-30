@@ -38,8 +38,9 @@ import tools.jackson.databind.json.JsonMapper;
  * 委托通知端到端延迟测试探针：
  * <ul>
  *   <li>通过 WebSocket {@code /ws/orderbook} 发送 {@code subscribeUser} 订阅用户委托通知；</li>
- *   <li>通过 Gateway TCP 逐笔串行发送 NewOrder 帧，等待 {@code ORDER_ACCEPTED} 后按
- *       {@code orderId} 等待 WebSocket 推送的 {@code orderNotification}；</li>
+ *   <li>通过 Gateway TCP 逐笔串行发送 NewOrder 帧，等待 {@code ORDER_ACCEPTED} 后按用户
+ *       {@code clientOrderId} 对标等待 WebSocket 推送的 {@code orderNotification}
+ *       （通知同时携带系统 {@code orderId} 与 {@code clientOrderId}）；</li>
  *   <li>报告“下单（TCP 发帧）→ 收到委托成功/成交/撤消/订单失败通知”的客户端延迟，
  *       并同时输出服务端通知里的 {@code latencyMicros/updateLatencyMicros/notifyLatencyMicros}
  *       与高精度时间戳。</li>
@@ -140,6 +141,7 @@ public final class OrderNotificationLatencyProbe {
     private record Notification(
             long receivedNanos,
             long orderId,
+            String clientOrderId,
             String status,
             String reason,
             long latencyMicros,
@@ -310,8 +312,9 @@ public final class OrderNotificationLatencyProbe {
         OrderAcceptedDecoder accepted = decodeAccepted(response.payload());
         long orderId = accepted.orderId();
 
+        // Gateway 不再返回系统 orderId；按用户 clientOrderId 对标异步委托通知。
         Notification notification = listener.awaitNotification(
-                orderId, options.expectStatus(), options.timeoutMillis());
+                clientOrderId, options.expectStatus(), options.timeoutMillis());
         if (notification == null) {
             return new Sample(
                     seq, phase, orderId, "TIMEOUT", "",
@@ -319,6 +322,7 @@ public final class OrderNotificationLatencyProbe {
                     sendNanos, tcpAcceptAtNanos, -1L, Map.of(),
                     "no orderNotification within " + options.timeoutMillis() + "ms");
         }
+        orderId = notification.orderId();
         long latencyNanos = Math.max(0L, notification.receivedNanos() - sendNanos);
         return new Sample(
                 seq, phase, orderId, notification.status(), notification.reason(),
@@ -630,11 +634,12 @@ public final class OrderNotificationLatencyProbe {
         }
     }
 
-    /** WebSocket 用户委托通知订阅监听器：按 orderId 缓存通知并支持按期望状态等待。 */
+    /** WebSocket 用户委托通知订阅监听器：按 clientOrderId/orderId 缓存通知并支持按期望状态等待。 */
     private static final class NotificationListener implements WebSocket.Listener {
 
         private final Object lock = new Object();
         private final Map<Long, List<Notification>> byOrder = new ConcurrentHashMap<>();
+        private final Map<String, List<Notification>> byClientOrder = new ConcurrentHashMap<>();
         private final AtomicReference<Throwable> subscribeError = new AtomicReference<>();
         private final java.util.concurrent.CompletableFuture<Void> subscribed =
                 new java.util.concurrent.CompletableFuture<>();
@@ -679,12 +684,13 @@ public final class OrderNotificationLatencyProbe {
             subscribed.get(timeoutMillis, TimeUnit.MILLISECONDS);
         }
 
-        Notification awaitNotification(long orderId, String expectStatus, long timeoutMillis)
+        Notification awaitNotification(
+                String clientOrderId, String expectStatus, long timeoutMillis)
                 throws InterruptedException {
             long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
             synchronized (lock) {
                 while (true) {
-                    List<Notification> list = byOrder.get(orderId);
+                    List<Notification> list = byClientOrder.get(clientOrderId);
                     if (list != null) {
                         for (Notification notification : list) {
                             if ("ANY".equals(expectStatus)
@@ -736,6 +742,7 @@ public final class OrderNotificationLatencyProbe {
             Notification notification = new Notification(
                     receivedNanos,
                     orderIdNode.asLong(),
+                    text(node, "clientOrderId"),
                     text(node, "status"),
                     text(node, "reason"),
                     number(node, "latencyMicros"),
@@ -751,6 +758,12 @@ public final class OrderNotificationLatencyProbe {
             synchronized (lock) {
                 byOrder.computeIfAbsent(notification.orderId(), ignored -> new ArrayList<>())
                         .add(notification);
+                if (notification.clientOrderId() != null
+                        && !notification.clientOrderId().isEmpty()) {
+                    byClientOrder.computeIfAbsent(
+                                    notification.clientOrderId(), ignored -> new ArrayList<>())
+                            .add(notification);
+                }
                 lock.notifyAll();
             }
         }

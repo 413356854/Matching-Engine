@@ -6,8 +6,12 @@ import com.exchange.transport.SlotStreamTopology;
 import com.exchange.transport.aeron.AeronSupport;
 import com.exchange.common.api.OrderRequest;
 import com.exchange.common.api.WalConsumedModel;
+import com.exchange.common.backup.BackupModule;
+import com.exchange.common.backup.BackupRecord;
+import com.exchange.common.backup.InMemoryBackupAdminPort;
 import com.exchange.common.market.Side;
 import com.exchange.common.rpc.OrderIngressCodec;
+import com.exchange.common.rpc.WalConsumedQueryCodec;
 import com.exchange.wal.MessageWalFiles;
 import com.exchange.wal.MessageWalKind;
 import com.exchange.wal.MessageWalReader;
@@ -19,14 +23,19 @@ import com.exchange.wal.consumed.WalConsumedCommitLog;
 import com.exchange.wal.consumed.WalConsumedMsgType;
 import com.exchange.wal.consumed.WalConsumedProgress;
 import com.exchange.wal.consumed.WalConsumedStartup;
+import com.exchange.wal.restart.AeronWalRestartControl;
+import com.exchange.wal.restart.WalRestartReplayer;
 import io.aeron.driver.MediaDriver;
 import io.aeron.Aeron;
 import io.aeron.Publication;
 import io.aeron.Subscription;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 import org.agrona.concurrent.UnsafeBuffer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -195,6 +204,137 @@ class WalServiceRestartRecoveryTest {
             }
         } finally {
             driver.close();
+        }
+    }
+
+    @Test
+    void restartReplaysFromBackupToWalCommittedProgressWhenDistributedAndAppliedLag()
+            throws Exception {
+        Path aeronDir = tempDir.resolve("aeron-committed-replay");
+        Files.createDirectories(aeronDir);
+        MediaDriver driver = MediaDriver.launch(new MediaDriver.Context()
+                .aeronDirectoryName(aeronDir.toAbsolutePath().toString())
+                .dirDeleteOnStart(true)
+                .dirDeleteOnShutdown(true)
+                .warnIfDirectoryExists(false));
+        Path walRoot = tempDir.resolve("wal-committed-replay");
+        SlotStreamTopology topology = SlotStreamTopology.defaults();
+        int slot = 0;
+        try (Aeron aeron = AeronSupport.connect(aeronDir)) {
+            // 四个 Account 批次已提交到 WAL：committed progress=4；
+            // 生产侧 applied=2、distributed=2（提交后尚未分发/执行 3、4 即崩溃）。
+            writeAccountBatches(walRoot, 4);
+            WalConsumedCommitLog.append(walRoot, new WalConsumedCommit(
+                    1L,
+                    List.of(new WalConsumedProgress(
+                            slot, WalConsumedMsgType.ACCOUNT, 4L)),
+                    List.of(
+                            new WalAccountAppliedSnapshot(2L, List.of()),
+                            WalAccountAppliedSnapshot.EMPTY),
+                    List.of(0L, 0L),
+                    List.of(2L, 0L)));
+            InMemoryBackupAdminPort admin = new InMemoryBackupAdminPort();
+            Path backupDir = tempDir.resolve("backup-committed-replay");
+            Files.createDirectories(backupDir);
+            Path backupFile = backupDir.resolve("account-0-backup-2.json");
+            Files.writeString(backupFile, "state-2", StandardCharsets.UTF_8);
+            admin.saveRecords(List.of(new BackupRecord(
+                    BackupModule.ACCOUNT,
+                    slot,
+                    backupFile.toAbsolutePath().toString(),
+                    "account-0-wal-1-1000.bin",
+                    0L,
+                    2L)));
+
+            WalService service = WalService.start(
+                    aeron, CHANNEL, topology, walRoot, 4);
+            WalConsumedQueryServer applyServer = WalConsumedQueryServer.start(
+                    aeron, CHANNEL,
+                    WalConsumedQueryCodec.DEFAULT_QUERY_STREAM,
+                    WalConsumedQueryCodec.DEFAULT_REPLY_STREAM,
+                    service);
+            WalConsumedQueryServer completeServer =
+                    WalConsumedQueryServer.startForRestartCompletion(
+                            aeron, CHANNEL,
+                            WalConsumedQueryServer.DEFAULT_RESTART_COMPLETE_QUERY_STREAM,
+                            WalConsumedQueryServer.DEFAULT_RESTART_COMPLETE_REPLY_STREAM,
+                            service);
+            try (AeronWalRestartControl control =
+                         AeronWalRestartControl.open(aeron, CHANNEL, 3_000L)) {
+                List<String> events = new ArrayList<>();
+                List<String> flushed = new ArrayList<>();
+                WalRestartReplayer.Target<String> target =
+                        new WalRestartReplayer.Target<>() {
+                            @Override
+                            public void restoreGenesis() {
+                                events.add("genesis");
+                            }
+
+                            @Override
+                            public void restoreBackup(BackupRecord record, String backupJson) {
+                                events.add("restore:" + backupJson);
+                            }
+
+                            @Override
+                            public void replay(WalBatchRecord batch, Consumer<String> outputs) {
+                                events.add("replay:" + batch.sequence());
+                                for (byte[] record : batch.records()) {
+                                    outputs.accept(new String(record, StandardCharsets.UTF_8));
+                                }
+                            }
+                        };
+                WalRestartReplayer<String> replayer = new WalRestartReplayer<>(
+                        control,
+                        admin,
+                        BackupModule.ACCOUNT,
+                        slot,
+                        walRoot,
+                        target,
+                        () -> events.add("clear"),
+                        output -> {
+                            events.add("flush:" + output);
+                            flushed.add(output);
+                        });
+
+                WalRestartReplayer.Result result = replayer.replay();
+
+                assertThat(result.consumedSeq()).isEqualTo(2L);
+                assertThat(result.distributedSeq()).isEqualTo(2L);
+                assertThat(result.committedSeq()).isEqualTo(4L);
+                assertThat(result.backupSeq()).isEqualTo(2L);
+                assertThat(result.restoredFromBackup()).isTrue();
+                // 备份位点 2 与 committed progress 4 之间的 3、4 从 WAL 文件读取回放。
+                assertThat(result.replayedBatches()).isEqualTo(2);
+                assertThat(result.replayedRecords()).isEqualTo(2);
+                assertThat(result.bufferedOutputs()).isEqualTo(2);
+                assertThat(result.flushedOutputs()).isEqualTo(2);
+                assertThat(flushed).containsExactly("a3", "a4");
+                assertThat(events).containsExactly(
+                        "restore:state-2",
+                        "replay:3",
+                        "replay:4",
+                        "clear",
+                        "flush:a3",
+                        "flush:a4");
+            } finally {
+                applyServer.close();
+                completeServer.close();
+                service.close();
+            }
+        } finally {
+            driver.close();
+        }
+    }
+
+    private static void writeAccountBatches(Path walRoot, int count) throws Exception {
+        try (MessageWalWriter writer =
+                new MessageWalWriter(walRoot, MessageWalKind.ACCOUNT, 0, 16)) {
+            for (int i = 1; i <= count; i++) {
+                writer.appendBatch(WalBatchRecord.of(
+                        i, 0, WalBatchRecord.TypeSource.ACCOUNT,
+                        List.of(("a" + i).getBytes(StandardCharsets.UTF_8))));
+            }
+            writer.commit();
         }
     }
 

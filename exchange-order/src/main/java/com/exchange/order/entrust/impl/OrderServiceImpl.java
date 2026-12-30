@@ -209,9 +209,9 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
      * {@link #onFreezeAck}，再由委托通知出口推送状态变更。
      *
      * <p>不另设 pending 订单表：{@code orders} 同时保存冻结中与已生效订单，靠订单状态区分。
-     * insert 线程不检查订单是否重复，每一笔 newOrder 都按新订单处理（orderId 由 Gateway 系统
-     * 内部序列号生成，全局唯一；重复请求由外部接入模块拦截）：只要能冻结成功就进入撮合；
-     * 校验失败或冻结失败才拒绝。</p>
+     * insert 线程不检查订单是否重复，每一笔 newOrder 都按新订单处理（orderId 由 WAL 消费线程
+     * 随 WAL 序列号自增分配并落盘持久化，全局唯一且重启不回绕；重复请求由外部接入模块拦截）：
+     * 只要能冻结成功就进入撮合；校验失败或冻结失败才拒绝。</p>
      */
     @Override
     public void submitAsync(OrderLaneContext context, OrderRequest request, long correlationId) {
@@ -628,7 +628,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         notificationSink.onRequestRejected(
                 context,
                 orderId, userId, symbolId, RejectReason.UNKNOWN_ORDER.code(),
-                0L, now, 0L, now);
+                0L, now, 0L, now, "");
     }
 
     private static long nowMicros() {
@@ -713,7 +713,8 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
                 Math.max(0L, request.quantity()),
                 submittedAt,
                 submittedNanos,
-                eventMicros);
+                eventMicros,
+                request.clientOrderId() == null ? "" : request.clientOrderId());
     }
 
     /**
@@ -953,6 +954,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
         record.price = request.price();
         record.quantity = request.quantity();
         record.requestedAmount = request.amount();
+        record.clientOrderId = request.clientOrderId() == null ? "" : request.clientOrderId();
         record.status = OrderStatus.NEW.code();
         long now = nowMicros();
         record.createdAtMicros = now;
@@ -1084,7 +1086,8 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
                     record.createdAtMicros,
                     record.submittedAtMicros,
                     record.updatedAtMicros,
-                    record.archived));
+                    record.archived,
+                    record.clientOrderId));
         }
         List<Integer> symbols = new ArrayList<>(engines.keySet());
         symbols.sort(Integer::compare);
@@ -1183,6 +1186,7 @@ public final class OrderServiceImpl implements OrderService, TradeSink {
             record.submittedAtNanos = 0L;
             record.updatedAtMicros = entry.updatedAtMicros();
             record.archived = entry.archived();
+            record.clientOrderId = entry.clientOrderId();
             if (restoredOrders.putIfAbsent(record.orderIdKey, record) != null) {
                 throw new WalCorruptionException(
                         "duplicate order in order backup state: " + record.orderId);

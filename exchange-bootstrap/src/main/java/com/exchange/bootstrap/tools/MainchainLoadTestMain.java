@@ -7,6 +7,7 @@ import com.exchange.common.market.Side;
 import com.exchange.gateway.net.GatewayFrames;
 import com.exchange.transport.sbe.MessageHeaderDecoder;
 import com.exchange.transport.sbe.OrderAcceptedDecoder;
+import com.exchange.transport.sbe.OrderListResponseDecoder;
 import com.exchange.transport.sbe.OrderRejectedDecoder;
 import java.io.DataInputStream;
 import java.io.OutputStream;
@@ -364,7 +365,8 @@ public final class MainchainLoadTestMain {
             throw new IllegalStateException("order rejected: reason=" + rejected.reason());
         }
         OrderAcceptedDecoder accepted = accepted(first);
-        check(accepted.orderId() > 0L, "accepted orderId positive");
+        // Gateway 不再返回系统 orderId，由 WAL 分配后经委托通知下发；同步帧回传 clientOrderId。
+        check(accepted.orderId() == 0L, "accepted orderId placeholder 0");
         check(accepted.symbolId() == (btc ? BTC_SYMBOL : ETH_SYMBOL), "accepted symbolId");
     }
 
@@ -376,14 +378,19 @@ public final class MainchainLoadTestMain {
         try (Session session = new Session()) {
             session.submit(order(btcMaker.id(), BTC_SYMBOL, Side.SELL,
                     options.btcPrice(), "lt-btc-maker", btcMakerQty));
-            long btcMakerOrderId = expectMakerAccepted(session, BTC_SYMBOL, "BTC");
+            expectMakerAccepted(session, BTC_SYMBOL, "BTC", "lt-btc-maker");
+            // Gateway 不再返回 orderId：通过当前委托查询拿到 WAL 分配的系统 orderId 供收尾撤单。
+            long btcMakerOrderId = session.queryActiveOrderId(
+                    btcMaker.id(), BTC_SYMBOL, 15_000L);
             System.out.printf(Locale.ROOT,
                     "LOADTEST_MAKER symbol=BTC-USDT orderId=%d side=SELL price=%d qty=%d%n",
                     btcMakerOrderId, options.btcPrice(), btcMakerQty);
 
             session.submit(order(ethMaker.id(), ETH_SYMBOL, Side.BUY,
                     options.ethPrice(), "lt-eth-maker", ethMakerQty));
-            long ethMakerOrderId = expectMakerAccepted(session, ETH_SYMBOL, "ETH");
+            expectMakerAccepted(session, ETH_SYMBOL, "ETH", "lt-eth-maker");
+            long ethMakerOrderId = session.queryActiveOrderId(
+                    ethMaker.id(), ETH_SYMBOL, 15_000L);
             System.out.printf(Locale.ROOT,
                     "LOADTEST_MAKER symbol=ETH-USDT orderId=%d side=BUY price=%d qty=%d%n",
                     ethMakerOrderId, options.ethPrice(), ethMakerQty);
@@ -391,14 +398,17 @@ public final class MainchainLoadTestMain {
         }
     }
 
-    private long expectMakerAccepted(Session session, int symbolId, String label)
+    private long expectMakerAccepted(
+            Session session, int symbolId, String label, String clientOrderId)
             throws Exception {
         Frame acceptedFrame = session.readFrame();
         if (acceptedFrame.type() == GatewayFrames.TYPE_ORDER_REJECTED) {
             throw new IllegalStateException(label + " maker rejected: " + rejected(acceptedFrame).reason());
         }
         OrderAcceptedDecoder accepted = accepted(acceptedFrame);
-        check(accepted.orderId() > 0L, label + " maker accepted orderId positive");
+        check(accepted.orderId() == 0L, label + " maker accepted orderId placeholder 0");
+        check(accepted.clientOrderId().equals(clientOrderId),
+                label + " maker accepted echoes clientOrderId");
         check(accepted.symbolId() == symbolId, label + " maker accepted symbolId");
         return accepted.orderId();
     }
@@ -657,6 +667,45 @@ public final class MainchainLoadTestMain {
                     GatewayFrames.encodeCancel(
                             orderId, userId, symbolId, "lt-cancel", System.currentTimeMillis())));
             out.flush();
+        }
+
+        /** 轮询当前委托查询，等待 maker 委托冻结生效并返回 WAL 分配的系统 orderId。 */
+        long queryActiveOrderId(long userId, int symbolId, long timeoutMillis) throws Exception {
+            long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+            while (true) {
+                out.write(GatewayFrames.frame(
+                        GatewayFrames.TYPE_ORDER_LIST_QUERY,
+                        GatewayFrames.encodeOrderListQuery(
+                                userId, symbolId, 0, 0, 10, System.currentTimeMillis())));
+                out.flush();
+                Frame frame = readFrame();
+                if (frame.type() == GatewayFrames.TYPE_ORDER_LIST_RESPONSE) {
+                    long orderId = firstOrderId(frame.payload());
+                    if (orderId > 0L) {
+                        return orderId;
+                    }
+                }
+                if (System.nanoTime() >= deadline) {
+                    throw new IllegalStateException(
+                            "active maker order not found: userId=" + userId
+                                    + " symbolId=" + symbolId);
+                }
+                LockSupport.parkNanos(100_000_000L);
+            }
+        }
+
+        private static long firstOrderId(byte[] payload) {
+            UnsafeBuffer buffer = new UnsafeBuffer(payload);
+            MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+            OrderListResponseDecoder decoder = new OrderListResponseDecoder().wrap(
+                    buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                    header.blockLength(), header.version());
+            OrderListResponseDecoder.OrdersDecoder orders = decoder.orders();
+            if (orders.count() <= 0) {
+                return 0L;
+            }
+            orders.next();
+            return orders.orderId();
         }
 
         Frame readFrame() throws Exception {

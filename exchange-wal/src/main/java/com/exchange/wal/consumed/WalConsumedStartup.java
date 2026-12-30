@@ -95,20 +95,24 @@ public final class WalConsumedStartup {
     /**
      * 按全局提交快照截断所有 WAL：超过已提交边界的尾部删除；已提交边界内缺失或不匹配直接
      * 抛异常，不能把 commit 回退去迁就损坏的 WAL。
+     *
+     * @return 已提交前缀中所有 Order Slot 的 NEW_ORDER 最大 orderId（没有新单返回 0），
+     *         供 WAL 订单号生成器重启后从该值继续自增
      */
-    public static void truncateToCommitted(
+    public static long truncateToCommitted(
             Path walRoot,
             WalConsumedCommit commit,
             int orderSlots,
             int accountSlots) {
+        long maxOrderId = 0L;
         for (int slot = 0; slot < orderSlots; slot++) {
             Map<WalConsumedMsgType, Long> committed = new EnumMap<>(WalConsumedMsgType.class);
             committed.put(WalConsumedMsgType.ORDER_INSERT,
                     sequenceOf(commit, slot, WalConsumedMsgType.ORDER_INSERT));
             committed.put(WalConsumedMsgType.ORDER_UPDATE,
                     sequenceOf(commit, slot, WalConsumedMsgType.ORDER_UPDATE));
-            WalConsumedWalTruncator.truncateToCommitted(
-                    walRoot, MessageWalKind.ORDER, slot, committed);
+            maxOrderId = Math.max(maxOrderId, WalConsumedWalTruncator.truncateToCommitted(
+                    walRoot, MessageWalKind.ORDER, slot, committed));
         }
         for (int slot = 0; slot < accountSlots; slot++) {
             Map<WalConsumedMsgType, Long> committed = new EnumMap<>(WalConsumedMsgType.class);
@@ -117,6 +121,7 @@ public final class WalConsumedStartup {
             WalConsumedWalTruncator.truncateToCommitted(
                     walRoot, MessageWalKind.ACCOUNT, slot, committed);
         }
+        return maxOrderId;
     }
 
     private static long sequenceOf(

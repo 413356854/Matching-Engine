@@ -15,8 +15,8 @@ import org.agrona.concurrent.UnsafeBuffer;
  * Local TCP gateway smoke client: sends a resting sell then a crossing buy and verifies
  * that both requests are accepted into the Gateway→Aeron queue.
  *
- * <p>OrderAccepted 只代表请求已受理；真实成交/订单状态后续由订单状态回推链路发送。
- * orderId 由系统内部生成并在 ORDER_ACCEPTED 帧中返回。</p>
+ * <p>OrderAccepted 只代表请求已受理；Gateway 不再返回系统 orderId（由 WAL 分配），
+ * 同步响应回传用户 clientOrderId，真实 orderId 与成交/订单状态由后续委托通知下发。</p>
  *
  * <pre>
  * 用法：GatewaySmokeClientMain [host] [port] [symbolId]
@@ -48,27 +48,29 @@ public final class GatewaySmokeClientMain {
                     price, quantity, "smoke-sell", now)));
             List<Response> sell = read(in, 1);
             require(sell.get(0).type == GatewayFrames.TYPE_ORDER_ACCEPTED, "sell accepted");
-            long sellOrderId = acceptedOrderId(sell.get(0));
+            requireAccepted(sell.get(0), "smoke-sell");
 
             write(out, GatewayFrames.TYPE_NEW_ORDER, GatewayFrames.encodeNewOrder(new OrderRequest(
                     0L, buyerAccount, symbolId, Side.BUY.code(), (byte) 0,
                     price, quantity, "smoke-buy", now + 1)));
             List<Response> buy = read(in, 1);
             require(buy.get(0).type == GatewayFrames.TYPE_ORDER_ACCEPTED, "buy accepted");
-            long buyOrderId = acceptedOrderId(buy.get(0));
+            requireAccepted(buy.get(0), "smoke-buy");
             System.out.printf(
-                    "SMOKE_OK symbolId=%d sellOrderId=%d buyOrderId=%d accepted=2 "
-                            + "(order status will be pushed later)%n",
-                    symbolId, sellOrderId, buyOrderId);
+                    "SMOKE_OK symbolId=%d sellClientOrderId=smoke-sell buyClientOrderId=smoke-buy "
+                            + "accepted=2 (orderId/status will be pushed later)%n",
+                    symbolId);
         }
     }
 
-    private static long acceptedOrderId(Response response) {
+    private static void requireAccepted(Response response, String expectedClientOrderId) {
         UnsafeBuffer buffer = new UnsafeBuffer(response.payload());
         MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
         OrderAcceptedDecoder decoder = new OrderAcceptedDecoder().wrap(
                 buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
-        return decoder.orderId();
+        require(decoder.clientOrderId().equals(expectedClientOrderId),
+                "accepted echoes clientOrderId " + expectedClientOrderId);
+        require(decoder.orderId() == 0L, "accepted orderId placeholder 0");
     }
 
     private record Response(short type, byte[] payload) {

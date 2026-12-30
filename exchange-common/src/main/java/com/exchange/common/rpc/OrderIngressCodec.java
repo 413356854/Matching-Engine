@@ -26,8 +26,11 @@ import java.nio.charset.StandardCharsets;
  * <p><b>轻量路由头：</b>三种消息的前 {@value #ROUTING_HEADER_LENGTH} 字节布局一致：
  * 偏移 {@value #ROUTING_TYPE_OFFSET} 为类型字节；偏移 {@value #ROUTING_SYMBOL_ID_OFFSET}
  * 起的 4 字节大端 int 为 symbolId（pairId）。WAL 分发只需要这两个字段，可用
- * {@link #type(byte[])} / {@link #symbolId(byte[])} 读取，无需解析后续字段、构造消息对象或
- * 解码 clientOrderId；Order Slot 批次入口由 {@link OrderSlotBatchCodec#decodeMessagesForSlot(byte[], int, int)}
+ * {@link #type(byte[])} / {@link #symbolId(byte[])} 读取，无需解析后续字段或构造消息对象。
+ * NEW_ORDER 的 orderId 固定在偏移 {@value #NEW_ORDER_ORDER_ID_OFFSET}（大端 long），
+ * Gateway 以 0 占位，WAL 在写盘/分发前用 {@link #writeNewOrderOrderId(byte[], long)} 原地赋号，
+ * 启动恢复用 {@link #newOrderOrderId(byte[])} 扫描已提交前缀取最大订单号。
+ * Order Slot 批次入口由 {@link OrderSlotBatchCodec#decodeMessagesForSlot(byte[], int, int)}
  * （或 {@link OrderSlotBatchCodec#decodeMessages(byte[])}）按批次一次性调用
  * {@link #decodeForOrderSlot(byte[], int, int)} / {@link #decode(byte[], int, int)} 解码全部入口消息对象。
  * 若调整字段顺序或改用可变长字段，必须同步修改这些偏移并更新编码测试。</p>
@@ -44,6 +47,11 @@ public final class OrderIngressCodec {
 
     /** 路由头中类型字节的偏移。 */
     public static final int ROUTING_TYPE_OFFSET = 0;
+    /**
+     * NEW_ORDER 中 orderId 的固定偏移：类型(1) + correlationId(8) = 9；8 字节大端 long。
+     * Gateway 写 0 占位，WAL 消费线程落盘前原地写入系统自增 orderId。
+     */
+    public static final int NEW_ORDER_ORDER_ID_OFFSET = 1 + Long.BYTES;
     /**
      * 路由头中 symbolId（pairId）的偏移：类型(1) + correlationId/orderId/freezeId 等
      * 三个 long(24) = 25。三种消息的 symbolId 恰好都位于该固定偏移（大端 int）。
@@ -122,6 +130,41 @@ public final class OrderIngressCodec {
             throw new IllegalArgumentException(
                     "order ingress message too short for routing header: "
                             + (payload == null ? 0 : payload.length));
+        }
+    }
+
+    /**
+     * 读取 NEW_ORDER 固定偏移处的 orderId（大端 long）；不解析其余字段、不分配对象。
+     * 供 WAL 启动恢复扫描已提交 WAL 前缀计算最大已用订单号。
+     */
+    public static long newOrderOrderId(byte[] payload) {
+        requireNewOrderOrderIdField(payload);
+        return readLong(payload, NEW_ORDER_ORDER_ID_OFFSET);
+    }
+
+    /**
+     * WAL 赋号：原地写入 NEW_ORDER 固定偏移处的 orderId（大端 long）。仅 WAL 单线程消费入口调用，
+     * 写入后该 payload 才进入 WAL 批次与下游 Order Slot 批次。
+     */
+    public static void writeNewOrderOrderId(byte[] payload, long orderId) {
+        requireNewOrderOrderIdField(payload);
+        if (orderId <= 0L) {
+            throw new IllegalArgumentException("orderId must be > 0: " + orderId);
+        }
+        putLong(payload, NEW_ORDER_ORDER_ID_OFFSET, orderId);
+    }
+
+    private static void requireNewOrderOrderIdField(byte[] payload) {
+        if (payload == null
+                || payload.length < NEW_ORDER_ORDER_ID_OFFSET + Long.BYTES) {
+            throw new IllegalArgumentException(
+                    "order ingress NEW_ORDER too short for orderId: "
+                            + (payload == null ? 0 : payload.length));
+        }
+        if (payload[ROUTING_TYPE_OFFSET] != TYPE_NEW_ORDER) {
+            throw new IllegalArgumentException(
+                    "order ingress message is not NEW_ORDER: type="
+                            + payload[ROUTING_TYPE_OFFSET]);
         }
     }
 
@@ -310,23 +353,19 @@ public final class OrderIngressCodec {
      * 也不拷贝 payload。供 Order Slot 批次信封在 batch decode 时一次性解出消息对象集。
      */
     public static Message decode(byte[] payload, int offset, int length) {
-        return decodeMessage(payload, offset, length, true);
+        return decodeMessage(payload, offset, length);
     }
 
     /**
-     * Order Slot 入站批次热路径专用：与 {@link #decode(byte[], int, int)} 使用同一线格式和
-     * 字段校验，但 **不物化 {@code clientOrderId} 字符串**（Order 侧不读取该字段；解码出的
-     * {@code OrderRequest.clientOrderId()} 固定为空字符串，仍校验其 modified-UTF8 格式/长度
-     * 不越界、并按其长度跳过以定位 timestamp/amount）。用于避免每单一个 String + 内部
-     * byte[] 拷贝。RPC / WAL 回放等需要完整 clientOrderId 的调用方仍使用
-     * {@link #decode(byte[])}。
+     * Order Slot 入站批次热路径入口：与 {@link #decode(byte[], int, int)} 使用同一线格式和
+     * 字段校验，并物化 {@code clientOrderId}（委托通知需要把它回传给用户做下单对标）。
+     * 保留独立方法名便于后续按需做 clientOrderId 的零拷贝解码优化。
      */
     public static Message decodeForOrderSlot(byte[] payload, int offset, int length) {
-        return decodeMessage(payload, offset, length, false);
+        return decodeMessage(payload, offset, length);
     }
 
-    private static Message decodeMessage(
-            byte[] payload, int offset, int length, boolean decodeClientOrderId) {
+    private static Message decodeMessage(byte[] payload, int offset, int length) {
         if (payload == null || offset < 0 || length < 0
                 || offset > payload.length - length) {
             throw new IllegalArgumentException(
@@ -338,7 +377,7 @@ public final class OrderIngressCodec {
         }
         byte type = payload[offset];
         return switch (type) {
-            case TYPE_NEW_ORDER -> decodeNewOrder(payload, offset, length, decodeClientOrderId);
+            case TYPE_NEW_ORDER -> decodeNewOrder(payload, offset, length);
             case TYPE_CANCEL -> decodeCancel(payload, offset, length);
             case TYPE_FREEZE_ACK -> decodeFreezeAck(payload, offset, length);
             default -> throw new IllegalArgumentException("unknown order ingress type: " + type);
@@ -358,8 +397,7 @@ public final class OrderIngressCodec {
     public static final int FREEZE_ACK_LENGTH =
             1 + Long.BYTES * 3 + Integer.BYTES + 1 + Integer.BYTES;
 
-    private static Message decodeNewOrder(
-            byte[] payload, int offset, int length, boolean decodeClientOrderId) {
+    private static Message decodeNewOrder(byte[] payload, int offset, int length) {
         if (length < NEW_ORDER_MIN_LENGTH) {
             throw new IllegalArgumentException(
                     "order ingress NEW_ORDER too short: length=" + length
@@ -387,13 +425,7 @@ public final class OrderIngressCodec {
             throw new IllegalArgumentException(
                     "order ingress NEW_ORDER truncated clientOrderId: utfLength=" + utfLength);
         }
-        String clientOrderId;
-        if (decodeClientOrderId) {
-            clientOrderId = decodeModifiedUtf8(payload, p, utfLength);
-        } else {
-            validateModifiedUtf8(payload, p, utfLength);
-            clientOrderId = "";
-        }
+        String clientOrderId = decodeModifiedUtf8(payload, p, utfLength);
         p += utfLength;
         long timestamp = readLong(payload, p);
         p += Long.BYTES;
@@ -519,42 +551,6 @@ public final class OrderIngressCodec {
             }
         }
         return new String(chars, 0, count);
-    }
-
-    /**
-     * 不分配内存地校验 modified UTF-8 字节合法性（接受范围与 {@link #decodeModifiedUtf8} 一致）；
-     * 供 Order Slot 跳过 clientOrderId 物化时保留原格式校验语义。
-     */
-    private static void validateModifiedUtf8(byte[] payload, int offset, int length) {
-        int p = offset;
-        int end = offset + length;
-        while (p < end) {
-            int b1 = payload[p++] & 0xFF;
-            switch (b1 >> 4) {
-                case 0, 1, 2, 3, 4, 5, 6, 7 -> {
-                }
-                case 12, 13 -> {
-                    if (p >= end) {
-                        throw malformedUtf8();
-                    }
-                    int b2 = payload[p++] & 0xFF;
-                    if ((b2 & 0xC0) != 0x80) {
-                        throw malformedUtf8();
-                    }
-                }
-                case 14 -> {
-                    if (end - p < 2) {
-                        throw malformedUtf8();
-                    }
-                    int b2 = payload[p++] & 0xFF;
-                    int b3 = payload[p++] & 0xFF;
-                    if ((b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
-                        throw malformedUtf8();
-                    }
-                }
-                default -> throw malformedUtf8();
-            }
-        }
     }
 
     private static IllegalArgumentException malformedUtf8() {

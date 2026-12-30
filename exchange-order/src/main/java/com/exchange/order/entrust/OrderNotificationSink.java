@@ -39,7 +39,8 @@ public interface OrderNotificationSink {
         public void onRequestRejected(
                 OrderLaneContext context,
                 long orderId, long userId, int symbolId, byte rejectReason, long quantity,
-                long submittedAtMicros, long submittedAtNanos, long updatedAtMicros) {
+                long submittedAtMicros, long submittedAtNanos, long updatedAtMicros,
+                String clientOrderId) {
         }
     };
 
@@ -70,10 +71,12 @@ public interface OrderNotificationSink {
 
     /**
      * 无法形成 {@link OrderRecord} 的请求级拒单（下单校验失败、撤单拒绝等）：直接传原始字段，
-     * 由实现方写出 REJECTED 通知消息。
+     * 由实现方写出 REJECTED 通知消息。{@code clientOrderId} 为用户下单时指定的值（无则空串），
+     * 用于用户侧下单对标。
      */
     void onRequestRejected(
             OrderLaneContext context,
             long orderId, long userId, int symbolId, byte rejectReason, long quantity,
-            long submittedAtMicros, long submittedAtNanos, long updatedAtMicros);
+            long submittedAtMicros, long submittedAtNanos, long updatedAtMicros,
+            String clientOrderId);
 }

@@ -114,6 +114,23 @@ class TradeCompatControllerTest {
     }
 
     @Test
+    void acceptedPlaceOrderReturnsClientOrderIdWithoutGatewayOrderId() throws Exception {
+        StubGateway gateway = new StubGateway();
+        gateway.next = GatewayOrderClient.Ack.accepted(0L, "req-9");
+        MockMvc mvc = mockMvc(gateway, new StubAccountRpc());
+
+        mvc.perform(post("/api/trade/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"requestId\":\"req-9\",\"userId\":101,\"symbol\":\"BTC-USDT\","
+                                + "\"side\":\"BUY\",\"type\":\"LIMIT\",\"price\":10000,\"quantity\":1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.requestId").value("req-9"))
+                .andExpect(jsonPath("$.orderId").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.symbol").value("BTC-USDT"));
+    }
+
+    @Test
     void validatesAndForwardsMarketOrders() throws Exception {
         StubGateway gateway = new StubGateway();
         StubAccountRpc accountRpc = new StubAccountRpc();

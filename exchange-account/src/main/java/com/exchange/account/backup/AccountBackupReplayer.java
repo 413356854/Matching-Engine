@@ -30,7 +30,9 @@ import java.util.concurrent.locks.LockSupport;
  * 状态；与生产 Account Slot Worker 相比只丢弃所有回执与资金流水出口（冻结回执
  * FREEZE_ACK、充值回执 DepositAck、资金流水 FundsFlowSink），不修改任何余额语义。
  * 调用方传入的 {@link AccountPartitions} 在备份模式下应使用
- * {@link com.exchange.account.FundsFlowSink#NOOP} 资金流水出口。</p>
+ * {@link com.exchange.account.FundsFlowSink#NOOP} 资金流水出口；{@code AccountEngine}
+ * 的持久化 eventSequence 在 NOOP 出口下同样按成功命令推进，并随备份 JSON 的
+ * {@code eventSequence} 保存/恢复，因此备份模式重放出的流水水位与生产一致。</p>
  */
 public final class AccountBackupReplayer implements AutoCloseable {
 

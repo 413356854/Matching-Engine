@@ -84,6 +84,27 @@ class WalConsumedQueryCodecTest {
     }
 
     @Test
+    void responseRoundTripKeepsWalCommittedProgressChannel() {
+        WalConsumedQueryResult order = WalConsumedQueryResult.orderSlot(
+                0, 11L, 12L, 13L, 14L, 15L, 16L);
+        WalConsumedQueryResult orderDecoded = WalConsumedQueryCodec.decodeResponse(
+                WalConsumedQueryCodec.encodeResponse(7L, order)).result();
+        assertThat(orderDecoded).isEqualTo(order);
+        assertThat(orderDecoded.walCommittedSequence()).isEqualTo(16L);
+        assertThat(orderDecoded.safeReplaySequence()).isEqualTo(11L);
+        assertThat(orderDecoded.toJson()).contains(
+                "\"walCommittedSeq\":16");
+
+        WalConsumedQueryResult account = WalConsumedQueryResult.accountSlot(
+                1, 21L, 23L, 24L);
+        WalConsumedQueryResult accountDecoded = WalConsumedQueryCodec.decodeResponse(
+                WalConsumedQueryCodec.encodeResponse(8L, account)).result();
+        assertThat(accountDecoded).isEqualTo(account);
+        assertThat(accountDecoded.walCommittedSequence()).isEqualTo(24L);
+        assertThat(accountDecoded.toJson()).contains("\"walCommittedSeq\":24");
+    }
+
+    @Test
     void parsesModelAliasesCaseInsensitively() {
         assertThat(WalConsumedModel.parse("orderSlot"))
                 .isEqualTo(WalConsumedModel.ORDER_SLOT);

@@ -157,7 +157,7 @@ class OrderSlotBatchCodecTest {
     }
 
     @Test
-    void decodeMessagesForSlotSkipsClientOrderIdAndHonorsBufferSlice() {
+    void decodeMessagesForSlotDecodesClientOrderIdAndHonorsBufferSlice() {
         com.exchange.common.api.OrderRequest request = new com.exchange.common.api.OrderRequest(
                 50_001L, 10_001L, 100, (byte) 1, (byte) 0,
                 100_000L, 10L, "c-50_001", 123L);
@@ -178,7 +178,7 @@ class OrderSlotBatchCodecTest {
         OrderIngressCodec.NewOrder newOrder =
                 (OrderIngressCodec.NewOrder) fast.messages().get(0);
         assertThat(newOrder.correlationId()).isEqualTo(71L);
-        assertThat(newOrder.request().clientOrderId()).isEmpty();
+        assertThat(newOrder.request().clientOrderId()).isEqualTo("c-50_001");
         assertThat(newOrder.request().orderId()).isEqualTo(50_001L);
         assertThat(newOrder.request().userId()).isEqualTo(10_001L);
         assertThat(newOrder.request().symbolId()).isEqualTo(100);
@@ -207,7 +207,7 @@ class OrderSlotBatchCodecTest {
                 padded, -1, encoded.length))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        // 跳过 clientOrderId 物化仍保留 modified-UTF8 合法性校验
+        // clientOrderId 物化仍保留 modified-UTF8 合法性校验
         byte[] payload = OrderIngressCodec.encodeNewOrder(71L, request);
         int utfStart = payload.length - Long.BYTES - "c-50_001".length();
         payload[utfStart] = (byte) 0xFF;

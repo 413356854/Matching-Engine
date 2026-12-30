@@ -251,8 +251,7 @@ public final class OrderSlotBatchCodec {
 
     /**
      * Order Slot 入站热路径：从复用的入站缓冲切片 {@code batch[offset, offset + length)} 解码，
-     * 并跳过 Order 侧不读取的 {@code clientOrderId} 字符串解码（
-     * {@code OrderRequest.clientOrderId()} 固定为 ""，见
+     * 并物化 {@code clientOrderId}（委托通知需要回传给用户做下单对标，见
      * {@link OrderIngressCodec#decodeForOrderSlot(byte[], int, int)}）。
      * 信封线格式、字段校验与 {@link #decodeMessages(byte[])} 一致（含截断/尾随字节检查）。
      */

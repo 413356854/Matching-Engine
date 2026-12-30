@@ -70,6 +70,8 @@ class WalRestartReplayerTest {
 
         assertThat(result.consumedSeq()).isEqualTo(3L);
         assertThat(result.distributedSeq()).isEqualTo(6L);
+        // 旧响应无 walCommittedSeq 字段时回退为 distributedSeq，保持旧行为。
+        assertThat(result.committedSeq()).isEqualTo(6L);
         assertThat(result.backupSeq()).isEqualTo(2L);
         assertThat(result.restoredFromBackup()).isTrue();
         assertThat(result.replayedBatches()).isEqualTo(4);
@@ -232,12 +234,136 @@ class WalRestartReplayerTest {
 
         assertThatThrownBy(replayer::replay)
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("did not reach distributed sequence");
+                .hasMessageContaining("did not reach committed sequence");
 
         assertThat(control.requestCalls).isEqualTo(1);
         assertThat(control.completeCalls).isZero();
         assertThat(events).doesNotContain("clear", "complete");
         assertThat(events.stream().noneMatch(event -> event.startsWith("flush:"))).isTrue();
+    }
+
+    @Test
+    void replaysToWalCommittedProgressWhenDistributedLagsAndReadsGapFromWalFiles()
+            throws Exception {
+        Path walRoot = tempDir.resolve("wal");
+        writeAccountWal(
+                walRoot,
+                accountBatch(1, "a1"),
+                accountBatch(2, "a2"),
+                accountBatch(3, "a3"),
+                accountBatch(4, "a4"));
+        InMemoryBackupAdminPort admin = new InMemoryBackupAdminPort();
+        Path backupDir = tempDir.resolve("backup");
+        Files.createDirectories(backupDir);
+        admin.saveRecords(List.of(
+                accountBackup(backupDir, 2L),
+                accountBackup(backupDir, 3L)));
+
+        // applied=2、distributed=2，但 WAL committed progress 已到 4：
+        // 备份只能选 <= min(2,2,4)=2；3、4 必须从 WAL 文件补读并补发产出（> applied）。
+        List<String> events = new ArrayList<>();
+        FakeControl control = new FakeControl(
+                WalConsumedQueryResult.accountSlot(0, 2L, 2L, 4L), events);
+        RecordingTarget target = new RecordingTarget(events);
+        List<String> flushed = new ArrayList<>();
+        WalRestartReplayer<String> replayer = new WalRestartReplayer<>(
+                control,
+                admin,
+                BackupModule.ACCOUNT,
+                0,
+                walRoot,
+                target,
+                () -> events.add("clear"),
+                output -> {
+                    events.add("flush:" + output);
+                    flushed.add(output);
+                },
+                1);
+
+        WalRestartReplayer.Result result = replayer.replay();
+
+        assertThat(result.consumedSeq()).isEqualTo(2L);
+        assertThat(result.distributedSeq()).isEqualTo(2L);
+        assertThat(result.committedSeq()).isEqualTo(4L);
+        assertThat(result.backupSeq()).isEqualTo(2L);
+        assertThat(result.restoredFromBackup()).isTrue();
+        assertThat(result.replayedBatches()).isEqualTo(2);
+        assertThat(result.bufferedOutputs()).isEqualTo(2);
+        assertThat(result.flushedOutputs()).isEqualTo(2);
+        assertThat(flushed).containsExactly("a3", "a4");
+        assertThat(events).containsExactly(
+                "request",
+                "restore:state-2",
+                "replay:3",
+                "replay:4",
+                "clear",
+                "complete",
+                "flush:a3",
+                "flush:a4");
+    }
+
+    @Test
+    void replaysCommittedProgressFromGenesisWhenDistributedAndAppliedAreZero()
+            throws Exception {
+        Path walRoot = tempDir.resolve("wal");
+        writeAccountWal(
+                walRoot,
+                accountBatch(1, "a1"),
+                accountBatch(2, "a2"),
+                accountBatch(3, "a3"));
+        List<String> events = new ArrayList<>();
+        FakeControl control = new FakeControl(
+                WalConsumedQueryResult.accountSlot(0, 0L, 0L, 3L), events);
+        RecordingTarget target = new RecordingTarget(events);
+        List<String> flushed = new ArrayList<>();
+        WalRestartReplayer<String> replayer = new WalRestartReplayer<>(
+                control,
+                new InMemoryBackupAdminPort(),
+                BackupModule.ACCOUNT,
+                0,
+                walRoot,
+                target,
+                () -> events.add("clear"),
+                output -> {
+                    events.add("flush:" + output);
+                    flushed.add(output);
+                });
+
+        WalRestartReplayer.Result result = replayer.replay();
+
+        // 第一批提交后尚未分发（distributed=applied=0）也能按 committed progress 恢复并产出。
+        assertThat(result.consumedSeq()).isZero();
+        assertThat(result.distributedSeq()).isZero();
+        assertThat(result.committedSeq()).isEqualTo(3L);
+        assertThat(target.genesisRestored).isTrue();
+        assertThat(result.replayedBatches()).isEqualTo(3);
+        assertThat(result.bufferedOutputs()).isEqualTo(3);
+        assertThat(flushed).containsExactly("a1", "a2", "a3");
+        assertThat(control.completeCalls).isEqualTo(1);
+    }
+
+    @Test
+    void refusesWhenWalCommittedProgressIsBehindDistributedSequence() throws Exception {
+        Path walRoot = tempDir.resolve("wal");
+        writeAccountWal(walRoot, accountBatch(1, "a1"), accountBatch(2, "a2"));
+        List<String> events = new ArrayList<>();
+        FakeControl control = new FakeControl(
+                WalConsumedQueryResult.accountSlot(0, 1L, 2L, 1L), events);
+        WalRestartReplayer<String> replayer = new WalRestartReplayer<>(
+                control,
+                new InMemoryBackupAdminPort(),
+                BackupModule.ACCOUNT,
+                0,
+                walRoot,
+                new RecordingTarget(events),
+                () -> events.add("clear"),
+                output -> events.add("flush:" + output));
+
+        assertThatThrownBy(replayer::replay)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("committed progress is behind");
+        assertThat(events).containsExactly("request");
+        assertThat(control.completeCalls).isZero();
     }
 
     @Test
@@ -273,6 +399,18 @@ class WalRestartReplayerTest {
                 0,
                 path.toAbsolutePath().toString(),
                 "order-0-wal-1-1000.bin",
+                0L,
+                sequence);
+    }
+
+    private static BackupRecord accountBackup(Path backupDir, long sequence) throws Exception {
+        Path path = backupDir.resolve("account-0-backup-" + sequence + ".json");
+        Files.writeString(path, "state-" + sequence, StandardCharsets.UTF_8);
+        return new BackupRecord(
+                BackupModule.ACCOUNT,
+                0,
+                path.toAbsolutePath().toString(),
+                "account-0-wal-1-1000.bin",
                 0L,
                 sequence);
     }

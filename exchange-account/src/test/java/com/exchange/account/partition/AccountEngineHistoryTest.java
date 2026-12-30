@@ -12,12 +12,14 @@ import org.junit.jupiter.api.Test;
 class AccountEngineHistoryTest {
 
     private final List<String> flows = new ArrayList<>();
+    private final List<Long> eventIds = new ArrayList<>();
     private final List<Long> timestamps = new ArrayList<>();
 
-    private final FundsFlowSink sink = (userId, accountId, op, orderId, tradeId,
+    private final FundsFlowSink sink = (eventId, userId, accountId, op, orderId, tradeId,
                                         amount, availableAfter, frozenAfter, occurredAtMicros) -> {
         flows.add(opName(op) + ":" + userId + ":" + accountId + ":" + amount
                 + ":avail=" + availableAfter + ":frozen=" + frozenAfter);
+        eventIds.add(eventId);
         timestamps.add(occurredAtMicros);
     };
 
@@ -41,6 +43,8 @@ class AccountEngineHistoryTest {
         assertThat(flows).containsExactly(
                 "DEPOSIT:101:1:10000:avail=10000:frozen=0",
                 "FREEZE:101:1:2000:avail=8000:frozen=2000");
+        assertThat(eventIds).containsExactly(1L, 2L);
+        assertThat(engine.eventSequence()).isEqualTo(2L);
     }
 
     @Test
@@ -63,10 +67,53 @@ class AccountEngineHistoryTest {
                 "SETTLE:202:1:1000:avail=1000:frozen=0");
 
         flows.clear();
+        eventIds.clear();
         assertThat(engine.settle(101L, 1L, 1_001L, 1, 1_001L, 0, 10L))
                 .isEqualTo(AccountResult.INSUFFICIENT_FUNDS);
         assertThat(flows).isEmpty();
+        // 失败的结算不产生流水，也不推进流水序号。
+        assertThat(eventIds).isEmpty();
+        assertThat(engine.eventSequence()).isEqualTo(8L);
         engine.assertInvariants();
+    }
+
+    @Test
+    void eventIdCarriesAccountSlotAndSurvivesRestoreEvenWithNoopSink() {
+        List<Long> slot7EventIds = new ArrayList<>();
+        FundsFlowSink capturing = (eventId, userId, accountId, op, orderId, tradeId,
+                                   amount, availableAfter, frozenAfter, occurredAtMicros) ->
+                slot7EventIds.add(eventId);
+        AccountEngine engine = new AccountEngine(2, 1, 7, capturing);
+        engine.deposit(101L, 1, 1_000L);            // 1
+        engine.freeze(101L, 11L, 1, 400L);          // 2
+        assertThat(engine.freeze(101L, 12L, 1, 10_000L))
+                .isEqualTo(AccountResult.INSUFFICIENT_FUNDS);
+        assertThat(engine.settle(101L, 5L, 11L, 1, 100L, 0, 10L))
+                .isEqualTo(AccountResult.OK);       // 3, 4
+        assertThat(slot7EventIds).containsExactly(
+                (7L << 48) | 1L, (7L << 48) | 2L, (7L << 48) | 3L, (7L << 48) | 4L);
+
+        // NOOP 出口（备份/回放模式）下序号同样推进，失败命令不推进。
+        AccountEngine noop = new AccountEngine(2, 1, 7, FundsFlowSink.NOOP);
+        noop.deposit(101L, 1, 1_000L);
+        noop.freeze(101L, 11L, 1, 400L);
+        assertThat(noop.freeze(101L, 12L, 1, 10_000L))
+                .isEqualTo(AccountResult.INSUFFICIENT_FUNDS);
+        noop.settle(101L, 5L, 11L, 1, 100L, 0, 10L);
+        assertThat(noop.eventSequence()).isEqualTo(4L);
+
+        // 备份恢复后从持久化水位继续编号，eventId 不重复。
+        List<Long> restoredEventIds = new ArrayList<>();
+        AccountEngine restored = new AccountEngine(2, 1, 7,
+                (eventId, userId, accountId, op, orderId, tradeId,
+                 amount, availableAfter, frozenAfter, occurredAtMicros) ->
+                        restoredEventIds.add(eventId));
+        restored.restoreStates(noop.exportStates(), noop.eventSequence());
+        assertThat(restored.eventSequence()).isEqualTo(4L);
+        restored.deposit(101L, 1, 50L);
+        restored.release(101L, 11L, 1, 100L);
+        assertThat(restoredEventIds).containsExactly(
+                (7L << 48) | 5L, (7L << 48) | 6L);
     }
 
     @Test

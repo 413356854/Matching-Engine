@@ -108,17 +108,19 @@ class BackupReplayMatchesProductionTest {
             OrderResult sell1 = gateway.submit(new OrderRequest(
                     0L, SELLER, SYMBOL, Side.SELL.code(), (byte) 0, 100L, 5L, "s1", 1L));
             assertThat(sell1.accepted()).isTrue();
-            long sell1Id = sell1.orderId();
+            assertThat(sell1.orderId()).isZero(); // Gateway 不再生成 orderId，由 WAL 分配
             TestAwait.until(
                     () -> active(liveOrders).total() == 1
                             && active(liveOrders).orders().get(0).status()
                                     == OrderStatus.NEW.code(),
                     5_000L, "sell1 resting");
-            assertThat(active(liveOrders).orders().get(0).orderId()).isEqualTo(sell1Id);
+            long sell1Id = active(liveOrders).orders().get(0).orderId();
+            assertThat(sell1Id).isPositive();
 
             OrderResult buy2 = gateway.submit(new OrderRequest(
                     0L, BUYER, SYMBOL, Side.BUY.code(), (byte) 0, 100L, 5L, "b2", 2L));
             assertThat(buy2.accepted()).isTrue();
+            assertThat(buy2.orderId()).isZero();
             TestAwait.until(
                     () -> active(liveOrders).total() == 0
                             && accounts.account(BUYER).available(BTC) == 5L
@@ -129,13 +131,14 @@ class BackupReplayMatchesProductionTest {
             OrderResult sell3 = gateway.submit(new OrderRequest(
                     0L, SELLER, SYMBOL, Side.SELL.code(), (byte) 0, 105L, 2L, "s3", 3L));
             assertThat(sell3.accepted()).isTrue();
-            long sell3Id = sell3.orderId();
+            assertThat(sell3.orderId()).isZero();
             TestAwait.until(
                     () -> active(liveOrders).total() == 1
-                            && active(liveOrders).orders().get(0).orderId() == sell3Id
                             && active(liveOrders).orders().get(0).status()
                                     == OrderStatus.NEW.code(),
                     5_000L, "sell3 resting");
+            long sell3Id = active(liveOrders).orders().get(0).orderId();
+            assertThat(sell3Id).isGreaterThan(sell1Id);
             assertThat(gateway.cancel(sell3Id, SELLER, SYMBOL).accepted()).isTrue();
             TestAwait.until(() -> active(liveOrders).total() == 0, 5_000L, "sell3 canceled");
 
@@ -223,6 +226,12 @@ class BackupReplayMatchesProductionTest {
                 assertBalancesMatch(accounts, backupAccounts, SELLER);
                 assertThat(backupAccounts.total(BTC)).isEqualTo(accounts.total(BTC));
                 assertThat(backupAccounts.total(USDT)).isEqualTo(accounts.total(USDT));
+                // 生产与备份模式（NOOP 流水出口）重放出的持久化 eventSequence 水位一致。
+                for (int slot = 0; slot < SLOT_COUNT; slot++) {
+                    assertThat(backupAccounts.engine(slot).eventSequence())
+                            .as("eventSequence slot=%s", slot)
+                            .isEqualTo(accounts.engine(slot).eventSequence());
+                }
                 backupAccounts.assertInvariants();
             } finally {
                 orderBackup.close();

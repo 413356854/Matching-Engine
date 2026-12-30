@@ -12,8 +12,10 @@ import java.time.Instant;
  *
  * <p>{@code type} 区分用途：</p>
  * <ul>
- *   <li>{@code orderNotification}：委托状态变更通知，附带基本参数（委托号、交易对、状态、
- *       下单数量、成交数量、成交金额、下单失败原因）与高精度时间戳/延迟；不再下发成交均价
+ *   <li>{@code orderNotification}：委托状态变更通知，附带基本参数（系统委托号、用户下单指定的
+ *       {@code clientOrderId}、交易对、状态、下单数量、成交数量、成交金额、下单失败原因）
+ *       与高精度时间戳/延迟；{@code clientOrderId} 用于用户对标同步受理响应与异步通知，
+ *       未指定时省略；不再下发成交均价
  *       （前端按 {@code filledAmount / filledQuantity} 与交易对精度自行计算）。
  *       延迟口径：下单到达 Gateway（{@code submittedAtMicros}）→ 状态更新
  *       （{@code updatedAtMicros}）→ 推送用户（{@code notifiedAtMicros}）；
@@ -28,6 +30,7 @@ public record OrderNotificationMessage(
         String type,
         Long userId,
         Long orderId,
+        String clientOrderId,
         String symbol,
         String status,
         Long quantity,
@@ -62,10 +65,14 @@ public record OrderNotificationMessage(
                 : updatedAtMicros;
         long updateLatencyMicros = HighResClock.elapsedMicros(submittedAtMicros, updatedAtMicros);
         long notifyLatencyMicros = HighResClock.elapsedMicros(updatedAtMicros, notifiedAtMicros);
+        String clientOrderId = record.clientOrderId() == null || record.clientOrderId().isEmpty()
+                ? null
+                : record.clientOrderId();
         return new OrderNotificationMessage(
                 "orderNotification",
                 null,
                 record.orderId(),
+                clientOrderId,
                 symbol,
                 statusName,
                 record.quantity(),
@@ -88,13 +95,13 @@ public record OrderNotificationMessage(
         return new OrderNotificationMessage(
                 "userSubscribed", userId, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, Instant.now().toString());
+                null, null, null, null, null, null, Instant.now().toString());
     }
 
     public static OrderNotificationMessage userUnsubscribed() {
         return new OrderNotificationMessage(
                 "userUnsubscribed", null, null, null, null,
                 null, null, null, null, null, null, null, null,
-                null, null, null, null, null, Instant.now().toString());
+                null, null, null, null, null, null, Instant.now().toString());
     }
 }

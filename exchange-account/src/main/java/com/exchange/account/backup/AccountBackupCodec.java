@@ -13,7 +13,9 @@ import tools.jackson.databind.json.JsonMapper;
  * Account 备份模式内存记录的明文 JSON 编解码。
  *
  * <p>备份文件内容为明文 JSON（不做 encode）：元数据（module/slot/walFile/walFileIndex/
- * walSequence）+ {@code accounts} 每个用户的余额记录集。</p>
+ * walSequence）+ 持久化资金流水序号 {@code eventSequence}（低 48 位，与
+ * {@code MatchingEngine.tradeSequence} 同理）+ {@code accounts} 每个用户的余额记录集。
+ * 旧备份 JSON 缺少 {@code eventSequence} 时保留当前引擎内存中的序号（新进程为 0）。</p>
  */
 public final class AccountBackupCodec implements BackupStateCodec {
 
@@ -40,6 +42,7 @@ public final class AccountBackupCodec implements BackupStateCodec {
                 record.walFileIndex(),
                 record.walSequence(),
                 System.currentTimeMillis(),
+                engine.eventSequence(),
                 accounts);
         return MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(document);
     }
@@ -71,7 +74,11 @@ public final class AccountBackupCodec implements BackupStateCodec {
             throw new WalCorruptionException(
                     "account 备份文件缺少 accounts 记录集: path=" + record.backupPath());
         }
-        engine.restoreStates(document.accounts());
+        // 旧备份 JSON 无 eventSequence 字段：保留当前内存序号（回放器新进程为 0 起步）。
+        long eventSequence = document.eventSequence() == null
+                ? engine.eventSequence()
+                : document.eventSequence();
+        engine.restoreStates(document.accounts(), eventSequence);
         long count = 0L;
         for (AccountEngine.AccountState account : document.accounts()) {
             count += account.balances().size();
@@ -87,6 +94,7 @@ public final class AccountBackupCodec implements BackupStateCodec {
             long walFileIndex,
             long walSequence,
             long createdAtMillis,
+            Long eventSequence,
             List<AccountEngine.AccountState> accounts) {
     }
 }

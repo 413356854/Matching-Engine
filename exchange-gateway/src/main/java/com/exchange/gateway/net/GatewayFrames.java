@@ -87,11 +87,22 @@ public final class GatewayFrames {
     }
 
     public static byte[] encodeAccepted(OrderResult result) {
-        return encodeAccepted(result, (byte) 0);
+        return encodeAccepted(result, (byte) 0, "");
     }
 
     public static byte[] encodeAccepted(OrderResult result, byte orderType) {
-        byte[] out = new byte[128];
+        return encodeAccepted(result, orderType, "");
+    }
+
+    /**
+     * 编码 ORDER_ACCEPTED：orderId 为系统占位（Gateway 不再生成，固定 0），
+     * {@code clientOrderId} 原样回传用户在 NewOrder 中指定的值（未指定时为空串）。
+     */
+    public static byte[] encodeAccepted(OrderResult result, byte orderType, String clientOrderId) {
+        String clientId = clientOrderId == null ? "" : clientOrderId;
+        int capacity = MessageHeaderEncoder.ENCODED_LENGTH + OrderAcceptedEncoder.BLOCK_LENGTH
+                + Short.BYTES + clientId.length() * 3;
+        byte[] out = new byte[capacity];
         UnsafeBuffer buffer = new UnsafeBuffer(out);
         OrderAcceptedEncoder encoder = new OrderAcceptedEncoder().wrapAndApplyHeader(buffer, 0, HEADER.get());
         encoder.orderId(result.orderId())
@@ -101,19 +112,29 @@ public final class GatewayFrames {
                 .orderType(OrderType.get(orderType))
                 .price(result.price())
                 .quantity(result.quantity())
-                .timestamp(HighResClock.epochMicros());
+                .timestamp(HighResClock.epochMicros())
+                .clientOrderId(clientId);
         return Arrays.copyOf(out, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
     }
 
     public static byte[] encodeRejected(OrderResult result) {
-        byte[] out = new byte[96];
+        return encodeRejected(result, "");
+    }
+
+    /** 编码 ORDER_REJECTED：同步拒绝同样原样回传用户指定的 clientOrderId（未指定为空串）。 */
+    public static byte[] encodeRejected(OrderResult result, String clientOrderId) {
+        String clientId = clientOrderId == null ? "" : clientOrderId;
+        int capacity = MessageHeaderEncoder.ENCODED_LENGTH + OrderRejectedEncoder.BLOCK_LENGTH
+                + Short.BYTES + clientId.length() * 3;
+        byte[] out = new byte[capacity];
         UnsafeBuffer buffer = new UnsafeBuffer(out);
         OrderRejectedEncoder encoder = new OrderRejectedEncoder().wrapAndApplyHeader(buffer, 0, HEADER.get());
         encoder.orderId(result.orderId())
                 .userId(result.userId())
                 .symbolId(result.symbolId())
                 .reason(RejectReason.get((short) result.reason()))
-                .timestamp(HighResClock.epochMicros());
+                .timestamp(HighResClock.epochMicros())
+                .clientOrderId(clientId);
         return Arrays.copyOf(out, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
     }
 

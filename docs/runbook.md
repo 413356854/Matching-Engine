@@ -8,7 +8,8 @@
 >
 > **生产模式启动已接入重启回放**：Order/Account 进程先创建但不启动 Aeron 消费线程，
 > 等待 admin 备份接口就绪后，由 `WalRestartStartup` 对全部 Slot 申请 WAL 重启、恢复备份/
-> 创世状态并回放到 `distributed`，清空入口旧队列、通知 WAL 完成并写回暂存的 Aeron 出站，
+> 创世状态并回放到 WAL committed progress（备份序列号与 committed progress 之间的批次从
+> WAL 文件读取），清空入口旧队列、通知 WAL 完成并写回暂存的 Aeron 出站，
 > 最后才启动正式消费。启动恢复请求超时由 `wal.restart-query-timeout-ms` 控制（默认 15000ms），
 > admin 就绪等待沿用 `backup.admin-wait-ms`。详见设计文档第 4.2 节。
 
@@ -81,7 +82,7 @@ mvn -B -ntp clean verify
    java -XX:+UseG1GC --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED -cp "exchange-bootstrap\target\classes;exchange-bootstrap\target\dist\lib\*" `
      com.exchange.bootstrap.tools.GatewaySmokeClientMain 127.0.0.1 9090 2 303 101 20 5
    ```
-   参数顺序：`[host] [port] [symbolId] [seller] [buyer] [price] [qty]`；orderId 由系统内部生成并从 `ORDER_ACCEPTED` 返回。该客户端现在只校验 `ORDER_ACCEPTED`（请求已入队受理），不再等待/断言 Trade/OrderUpdate。可分别 kill/重启 Order/Gateway/Account 后再次执行，验证进程可继续服务。注意：Order/Account 的业务状态目前都在内存中，重启即重置；输入消息由 WAL 模块统一取号并写入队列消息 WAL（`data/wal`），`OrderService` 不再直接操作 WAL，按业务状态的自动重放尚未接入。
+   参数顺序：`[host] [port] [symbolId] [seller] [buyer] [price] [qty]`；Gateway 不再生成系统 orderId（`ORDER_ACCEPTED.orderId` 固定为 0 占位），系统 orderId 由 WAL 消费线程随 WAL 序列自增分配并持久化，同步 `ORDER_ACCEPTED` 帧原样回传用户指定的 `clientOrderId`，真实 orderId 与 clientOrderId 由后续委托通知（`orderNotification`）一并下发。该客户端现在只校验 `ORDER_ACCEPTED`（请求已入队受理）且回传的 clientOrderId 与请求一致，不再等待/断言 Trade/OrderUpdate。可分别 kill/重启 Order/Gateway/Account 后再次执行，验证进程可继续服务。注意：Order/Account 的业务状态目前都在内存中，重启即重置；输入消息由 WAL 模块统一取号并写入队列消息 WAL（`data/wal`），`OrderService` 不再直接操作 WAL，按业务状态的自动重放尚未接入。
 10. **端到端冒烟（admin 用户 + 充值 + 双交易对下单）**：
     ```powershell
     .\scripts\e2e-order-flow.ps1              # 拉起 wal(driver)/account/marketdata/order/gateway/admin -> 冒烟 -> 停止（盘口 WebSocket 走单体或 start-cluster/start-service -Service websocket）
@@ -310,7 +311,11 @@ curl.exe -H "Authorization: Bearer <JWT>" "http://localhost:8081/api/admin/histo
      `<backup.dir>/order/<slot>/order-<slot>-backup-<walSequence>.json`（`orders` 委托记录集 +
      `books` 各交易对 matching 订单簿记录集）；
      `<backup.dir>/account/<slot>/account-<slot>-backup-<walSequence>.json`（`accounts` 余额
-     记录集）；JSON 内同时带 module/slot/walFile/walFileIndex/walSequence 元数据；
+     记录集 + 持久化资金流水序号 `eventSequence`：低 48 位序号、高 16 位为 Account Slot，
+     `eventId = slot<<48 | eventSequence`，与 `MatchingEngine.tradeSequence` 同理随账户状态
+     备份/快照持久化并在恢复后继续递增；备份/回放模式资金流水出口为 NOOP 时序号也按成功
+     命令推进，旧备份 JSON 缺少 `eventSequence` 时保留当前引擎内存序号）；
+     JSON 内同时带 module/slot/walFile/walFileIndex/walSequence 元数据；
   2. 启动先通过 admin 内部接口 `GET /internal/backup/latest` 查询备份表 `exchange_backup_record`
      最新记录（Flyway `docs/mysql/V5__exchange_backup_record.sql`，字段为备份文件路径
      `backup_path` + 备份覆盖到的 WAL 位点 `wal_file`/`wal_file_index`/`wal_sequence`）；
@@ -357,7 +362,7 @@ curl.exe -H "Authorization: Bearer <JWT>" "http://localhost:8081/api/admin/histo
 - Prometheus：`ops/prometheus.yml` 抓取 admin/monitor actuator，以及核心服务 `/metrics`（wal 9104 / gateway 9101 / order 9102 / account 9103）；告警规则 `ops/alerts.yml`。
 - Grafana：`ops/grafana-dashboard.json`（撮合延迟、Shadow lag、WAL fsync、Gateway 请求/拒绝）。
 - 核心指标：`com.exchange.common.metrics.CoreMetrics` 暴露 gateway/order/account/shadow 计数与 lag；bootstrap 服务在 `metrics.port` 启 HTTP `/metrics`，并注册 JMX MBean `com.exchange.metrics:type=CoreMetrics`；`ops/jmx-exporter.yml` 为 Prometheus JMX Exporter 样例配置。JVM agent 与延迟直方图为后续增强。
-- WAL 重启控制（原 consumed 查询）：`GET http://127.0.0.1:9104/wal/restart/apply?model=orderSlot&slot=0`（`/wal/consumed` 为旧别名）会暂停 WAL 上游消费、等待 tracker 异步队列收口及已分发批次写入 WAL，然后返回 applied 水位与 `orderDistributedSeq` 快照。每个 Account Slot 独立上报 applied（FARC v2 回传）：order insert/update 查询时跨 Account Slot 取最大值，account 取该槽自己的 applied；applied 与 distributed 都保存在全局 `<walDir>/consumed.commit`（WCCM 全量快照）。consumed/distributed 更新只发布到 tracker Disruptor 即返回，不等待写盘，tracker 线程批量 force；WAL 进程重启从该记录恢复，不随内存归零。模块重启完成后再调用 `GET http://127.0.0.1:9104/wal/restart/complete?model=orderSlot&slot=0` 开放消费；Account Slot 用 `model=accountSlot`。`AeronWalRestartControl` 封装 Aeron 申请 `1510/1511`、完成 `1512/1513`；`upstreamMessagesRunning` 默认 false，WAL 初始化后 true，存在未完成重启待办时保持 false。`WalRestartReplayer` 按 `min(applied,distributed)` 选备份并回放到 distributed，超过对应 applied 的产出先在本地集合缓存，清空队列/完成通知后再逐条写 Aeron；写失败保留剩余条目可重试。详见 `docs/design-wal-consumed-progress.md` 第 4.2 节。
+- WAL 重启控制（原 consumed 查询）：`GET http://127.0.0.1:9104/wal/restart/apply?model=orderSlot&slot=0`（`/wal/consumed` 为旧别名）会暂停 WAL 上游消费、等待 tracker 异步队列收口及 WAL committed progress 覆盖的批次写入并提交 WAL 文件，然后返回 applied、distributed 与 `walCommittedSeq`（WAL 已提交进度）快照。每个 Account Slot 独立上报 applied（FARC v2 回传）：order insert/update 查询时跨 Account Slot 取最大值，account 取该槽自己的 applied；applied 与 distributed 都保存在全局 `<walDir>/consumed.commit`（WCCM 全量快照），`walCommittedSeq` 来自 WAL 消费进度（Order 为 insert/update 已提交通道最大值，Account 为 ACCOUNT 通道）。consumed/distributed 更新只发布到 tracker Disruptor 即返回，不等待写盘，tracker 线程批量 force；WAL 进程重启从该记录恢复，不随内存归零。模块重启完成后再调用 `GET http://127.0.0.1:9104/wal/restart/complete?model=orderSlot&slot=0` 开放消费；Account Slot 用 `model=accountSlot`。`AeronWalRestartControl` 封装 Aeron 申请 `1510/1511`、完成 `1512/1513`；`upstreamMessagesRunning` 默认 false，WAL 初始化后 true，存在未完成重启待办时保持 false。`WalRestartReplayer` 按 `min(applied,distributed,walCommittedSeq)` 选备份，并从备份位点回放到 `walCommittedSeq`（备份序列号与 committed progress 之间的批次全部从 WAL 文件读取），超过对应 applied 的产出先在本地集合缓存，清空队列/完成通知后再逐条写 Aeron；写失败保留剩余条目可重试。详见 `docs/design-wal-consumed-progress.md` 第 4.2 节。
 - JFR：需在目标 JDK 上用 `-XX:StartFlightRecording` 启动核心进程（本机内存受限，未纳入默认脚本）。
 
 ## 10. 已知限制（MVP）

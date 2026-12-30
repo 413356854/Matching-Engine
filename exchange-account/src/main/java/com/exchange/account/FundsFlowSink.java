@@ -8,6 +8,10 @@ package com.exchange.account;
  * 入站 WAL 信封处理结束时（{@link #flushBatch()}）封装为 {@code FundsFlowBatchCodec}
  * 批次发送到 {@code account-funds-flow-aeron}，由 history 服务归档回放后写入 QuestDB
  * {@code mf_funds_flow}。</p>
+ *
+ * <p>{@code eventId} 由 {@code AccountEngine} 按 Account Slot 统一生成（高 16 位 Slot +
+ * 低 48 位持久化自增序号），与 {@code MatchingEngine.tradeId} 一样属于账户状态的一部分并随
+ * Account 备份/快照持久化；出口实现只负责记录/发送，不再自行生成流水号。</p>
  */
 @FunctionalInterface
 public interface FundsFlowSink {
@@ -16,6 +20,7 @@ public interface FundsFlowSink {
     FundsFlowSink NOOP = new FundsFlowSink() {
         @Override
         public void onFundsFlow(
+                long eventId,
                 long userId,
                 int accountId,
                 byte op,
@@ -36,11 +41,13 @@ public interface FundsFlowSink {
     /**
      * 资金流水：一次余额变动一行。
      *
-     * @param op 见 {@link com.exchange.common.history.FundsOp}
+     * @param eventId       资金流水事件 ID（AccountEngine 生成并持久化序号）
+     * @param op            见 {@link com.exchange.common.history.FundsOp}
      * @param availableAfter 变动后可用余额
      * @param frozenAfter    变动后冻结余额
      */
     void onFundsFlow(
+            long eventId,
             long userId,
             int accountId,
             byte op,

@@ -115,8 +115,13 @@ public class TradeCompatService {
         GatewayOrderClient.Ack ack = gateway.submitOrder(
                 request.userId(), symbolId, side, orderType, price, quantity, amount, requestId);
         if (ack.accepted()) {
+            // Gateway 不再返回系统 orderId（由 WAL 分配后经委托通知下发）；
+            // 同步响应回传用户 clientOrderId（即请求 requestId）用于对标。
+            Long orderId = ack.orderId() > 0L ? ack.orderId() : null;
+            String clientOrderId = ack.clientOrderId() == null || ack.clientOrderId().isEmpty()
+                    ? requestId : ack.clientOrderId();
             return new TradeDtos.PlaceOrderResponse(
-                    true, null, requestId, ack.orderId(), symbol);
+                    true, null, clientOrderId, orderId, symbol);
         }
         Long orderId = ack.orderId() > 0L ? ack.orderId() : null;
         return new TradeDtos.PlaceOrderResponse(

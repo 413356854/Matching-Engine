@@ -103,6 +103,36 @@ class OrderIngressCodecEncodeTest {
     }
 
     @Test
+    void newOrderOrderIdCanBeReadAndPatchedInPlaceAtFixedOffset() {
+        OrderRequest request = new OrderRequest(
+                0L, 22L, 3, (byte) 0, (byte) 0, 100L, 5L, "cid", 9L);
+        byte[] payload = OrderIngressCodec.encodeNewOrder(77L, request);
+        assertThat(OrderIngressCodec.NEW_ORDER_ORDER_ID_OFFSET).isEqualTo(9);
+        assertThat(OrderIngressCodec.newOrderOrderId(payload)).isZero();
+
+        OrderIngressCodec.writeNewOrderOrderId(payload, 1_234_567_890_123L);
+        assertThat(OrderIngressCodec.newOrderOrderId(payload)).isEqualTo(1_234_567_890_123L);
+        assertThat(OrderIngressCodec.type(payload)).isEqualTo(OrderIngressCodec.TYPE_NEW_ORDER);
+        assertThat(OrderIngressCodec.symbolId(payload)).isEqualTo(3);
+        OrderIngressCodec.NewOrder decoded =
+                (OrderIngressCodec.NewOrder) OrderIngressCodec.decode(payload);
+        assertThat(decoded.correlationId()).isEqualTo(77L);
+        assertThat(decoded.request().orderId()).isEqualTo(1_234_567_890_123L);
+        assertThat(decoded.request().clientOrderId()).isEqualTo("cid");
+        assertThat(decoded.request().userId()).isEqualTo(22L);
+
+        byte[] cancel = OrderIngressCodec.encodeCancel(7L, 42L, 101L, 2);
+        assertThatThrownBy(() -> OrderIngressCodec.newOrderOrderId(cancel))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderIngressCodec.writeNewOrderOrderId(cancel, 1L))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderIngressCodec.writeNewOrderOrderId(payload, 0L))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrderIngressCodec.newOrderOrderId(new byte[8]))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void cancelAndFreezeAckEncodingMatchLegacyBytesAndReuseTargets() throws Exception {
         byte[] expectedCancel = legacyCancel(7L, 42L, 101L, 2);
         assertThat(OrderIngressCodec.encodeCancel(7L, 42L, 101L, 2)).isEqualTo(expectedCancel);

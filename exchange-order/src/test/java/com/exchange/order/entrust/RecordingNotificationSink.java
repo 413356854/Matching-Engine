@@ -31,7 +31,8 @@ final class RecordingNotificationSink implements OrderNotificationSink {
                         ? record.submittedAtMicros
                         : record.createdAtMicros,
                 record.submittedAtNanos,
-                updatedAtMicros));
+                updatedAtMicros,
+                record.clientOrderId));
     }
 
     @Override
@@ -57,7 +58,8 @@ final class RecordingNotificationSink implements OrderNotificationSink {
     public void onRequestRejected(
             OrderLaneContext context,
             long orderId, long userId, int symbolId, byte rejectReason, long quantity,
-            long submittedAtMicros, long submittedAtNanos, long updatedAtMicros) {
+            long submittedAtMicros, long submittedAtNanos, long updatedAtMicros,
+            String clientOrderId) {
         byOrder.put(orderId, new OrderNotificationRecord(
                 orderId,
                 userId,
@@ -69,6 +71,7 @@ final class RecordingNotificationSink implements OrderNotificationSink {
                 0L,
                 submittedAtMicros,
                 submittedAtNanos,
-                updatedAtMicros));
+                updatedAtMicros,
+                clientOrderId));
     }
 }

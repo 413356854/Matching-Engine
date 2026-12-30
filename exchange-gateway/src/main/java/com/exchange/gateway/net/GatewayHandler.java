@@ -50,7 +50,8 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 writeOrderListResponse(context, OrderQueryResult.empty(),
                         0L, 0, RejectReason.QUEUE_FULL.code());
             } else {
-                writeOrderRejected(context, 0L, 0L, 0, RejectReason.QUEUE_FULL.code());
+                writeOrderRejected(context, 0L, 0L, 0, RejectReason.QUEUE_FULL.code(),
+                        clientOrderIdOf(type, payload));
             }
             return;
         }
@@ -65,8 +66,37 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
             }
         } catch (RuntimeException e) {
             CoreMetrics.gatewayReject();
-            writeOrderRejected(context, 0L, 0L, 0, RejectReason.INVALID_ORDER.code());
+            writeOrderRejected(context, 0L, 0L, 0, RejectReason.INVALID_ORDER.code(),
+                    clientOrderIdOf(type, payload));
         }
+    }
+
+    /** 同步拒绝路径尽量从原始帧提取用户的 clientOrderId 回传；解析失败返回空串。 */
+    private static String clientOrderIdOf(short type, byte[] payload) {
+        try {
+            if (payload == null || payload.length < MessageHeaderDecoder.ENCODED_LENGTH) {
+                return "";
+            }
+            UnsafeBuffer buffer = new UnsafeBuffer(payload);
+            MessageHeaderDecoder header = new MessageHeaderDecoder().wrap(buffer, 0);
+            if (type == GatewayFrames.TYPE_NEW_ORDER
+                    && header.templateId() == NewOrderDecoder.TEMPLATE_ID) {
+                NewOrderDecoder decoder = new NewOrderDecoder().wrap(
+                        buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                        header.blockLength(), header.version());
+                return decoder.clientOrderId();
+            }
+            if (type == GatewayFrames.TYPE_CANCEL_ORDER
+                    && header.templateId() == CancelOrderDecoder.TEMPLATE_ID) {
+                CancelOrderDecoder decoder = new CancelOrderDecoder().wrap(
+                        buffer, MessageHeaderDecoder.ENCODED_LENGTH,
+                        header.blockLength(), header.version());
+                return decoder.clientOrderId();
+            }
+        } catch (RuntimeException ignored) {
+            // 非法/截断帧不返回 clientOrderId
+        }
+        return "";
     }
 
     private void handleNewOrder(
@@ -80,7 +110,9 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
         NewOrderDecoder decoder = new NewOrderDecoder().wrap(
                 buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
         OrderRequest request = OrderRequestPool.acquire();
-        // 请求端不允许指定 orderId：忽略 wire 字段，由系统内部生成。
+        // SBE varData clientOrderId 只能读取一次（读取会推进 decoder limit）。
+        String clientOrderId = decoder.clientOrderId();
+        // 请求端不允许指定 orderId：忽略 wire 字段，由 WAL 统一赋号。
         request.set(
                 0L,
                 decoder.userId(),
@@ -89,13 +121,14 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 (byte) decoder.orderType().value(),
                 decoder.price(),
                 decoder.quantity(),
-                decoder.clientOrderId(),
+                clientOrderId,
                 ingressTimestamp,
                 decoder.amount());
-        // submit 完成后 request 会被实现方回收复用，回包所需字段（orderType）须在 submit 前读取。
+        // submit 完成后 request 会被实现方回收复用，回包所需字段（orderType/clientOrderId）
+        // 须在 submit 前读取；Gateway 不再生成 orderId，同步响应只回传用户的 clientOrderId。
         byte orderType = request.orderType();
         OrderResult result = orderHandler.submit(request);
-        writeResult(context, result, orderType);
+        writeResult(context, result, orderType, clientOrderId);
     }
 
     private void handleCancel(ChannelHandlerContext context, byte[] payload) {
@@ -107,8 +140,10 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
         }
         CancelOrderDecoder decoder = new CancelOrderDecoder().wrap(
                 buffer, MessageHeaderDecoder.ENCODED_LENGTH, header.blockLength(), header.version());
+        String clientOrderId = decoder.clientOrderId();
         writeResult(context, orderHandler.cancel(
-                decoder.orderId(), decoder.userId(), (int) decoder.symbolId()), (byte) 0);
+                decoder.orderId(), decoder.userId(), (int) decoder.symbolId()), (byte) 0,
+                clientOrderId);
     }
 
     private void handleOrderListQuery(ChannelHandlerContext context, byte[] payload) {
@@ -163,21 +198,35 @@ final class GatewayHandler extends SimpleChannelInboundHandler<ByteBuf> {
     }
 
     private void writeResult(ChannelHandlerContext context, OrderResult result, byte orderType) {
+        writeResult(context, result, orderType, "");
+    }
+
+    private void writeResult(
+            ChannelHandlerContext context, OrderResult result, byte orderType, String clientOrderId) {
         if (!result.accepted()) {
             writeOrderRejected(
-                    context, result.orderId(), result.userId(), result.symbolId(), result.reason());
+                    context, result.orderId(), result.userId(), result.symbolId(), result.reason(),
+                    clientOrderId);
             return;
         }
-        // 请求端只等待入队受理；最终状态/成交由后续订单状态推送链路发送
+        // 请求端只等待入队受理；最终状态/成交由后续订单状态推送链路发送。
+        // 同步响应回传用户 clientOrderId 用于对标，真实 orderId 由后续委托通知携带。
         writeResponse(context, GatewayFrames.TYPE_ORDER_ACCEPTED,
-                GatewayFrames.encodeAccepted(result, orderType));
+                GatewayFrames.encodeAccepted(result, orderType, clientOrderId));
     }
 
     private void writeOrderRejected(
             ChannelHandlerContext context, long orderId, long userId, int symbolId, byte reason) {
+        writeOrderRejected(context, orderId, userId, symbolId, reason, "");
+    }
+
+    private void writeOrderRejected(
+            ChannelHandlerContext context, long orderId, long userId, int symbolId, byte reason,
+            String clientOrderId) {
         OrderResult rejected = new OrderResult(
                 false, reason, orderId, userId, symbolId, (byte) 0, 0L, 0L, 0L, 0L, (byte) 4, java.util.List.of());
-        writeResponse(context, GatewayFrames.TYPE_ORDER_REJECTED, GatewayFrames.encodeRejected(rejected));
+        writeResponse(context, GatewayFrames.TYPE_ORDER_REJECTED,
+                GatewayFrames.encodeRejected(rejected, clientOrderId));
     }
 
     private static void writeResponse(ChannelHandlerContext context, short type, byte[] payload) {

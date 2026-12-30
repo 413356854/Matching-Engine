@@ -443,13 +443,13 @@ export function OrderForm({
         amount: isMarketBuy && amountNumber !== null ? amountNumber : undefined,
       });
 
-      if (!response.success || response.orderId === null) {
+      if (!response.success) {
         throw new ApiError(response.reason ?? 'ORDER_REJECTED', 400, response);
       }
 
       requestIdRef.current = null;
-      const title = `委托命令已提交 · #${response.orderId}`;
-      const detail = '委托已进入 Gateway → Order 队列，等待资金冻结与撮合结果（当前委托/历史委托异步刷新）';
+      const title = `委托命令已提交 · ${response.requestId ?? requestId}`;
+      const detail = '委托已进入 Gateway → Order 队列；系统订单号与最终结果将随委托通知异步下发（当前委托/历史委托异步刷新）';
       setResult({ kind: 'success', title, detail });
       notify('success', `委托命令已提交：${side === 'BUY' ? '买入' : '卖出'} ${formatQuantity(
         quantityNumber,

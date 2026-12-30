@@ -15,7 +15,10 @@ import java.util.Map;
  * 上游 consumed 原始观测值。0 表示尚无对应完成确认。另带一个 Slot 级已分发批次序列号
  * （{@code orderDistributedSeq}/
  * {@code accountDistributedSeq}），表示 WAL 已成功向该 Slot 的下游 Aeron 队列
- * 投递到的最高批次序列号。distributed 可以领先 applied，中间批次需要重发产出。
+ * 投递到的最高批次序列号；以及 WAL 已提交进度 {@code walCommittedSeq}（该 Slot
+ * WAL 文件已提交的最高批次序列号，Order 为 insert/update 已提交通道最大值），
+ * 作为重启回放的恢复上界。distributed/applied 可以落后于 committed；
+ * 回放区间内大于 applied 的批次需要重发产出。
  * 重启申请在 WAL 上游消费闸门关闭且稳定后返回本快照，
  * 快照内各通道逐个读取实时值，不承诺多个通道来自同一原子时点；Order insert/update
  * 共用序列号空间，已分发号覆盖两条 lane。不同模型的序列号空间彼此独立，不能相互比较。</p>
@@ -38,6 +41,8 @@ public record WalConsumedQueryResult(
     public static final String ORDER_DISTRIBUTED_SEQ = "orderDistributedSeq";
     /** 已成功写入 Account Slot 下游队列的最高 WAL 批次序列号。 */
     public static final String ACCOUNT_DISTRIBUTED_SEQ = "accountDistributedSeq";
+    /** WAL 已提交进度（该 Slot WAL 文件已提交的最高批次序列号）；重启回放上界。 */
+    public static final String WAL_COMMITTED_SEQ = "walCommittedSeq";
 
     public WalConsumedQueryResult {
         if (model == null) {
@@ -98,6 +103,28 @@ public record WalConsumedQueryResult(
         return new WalConsumedQueryResult(WalConsumedModel.ORDER_SLOT, slot, sequences);
     }
 
+    /**
+     * 构造 Order Slot 结果，携带已成功分发序列号与 WAL committed 进度上界。
+     * {@code walCommittedSeq} 是 WAL 文件已提交的最高批次序列号，重启恢复只回放到该值。
+     */
+    public static WalConsumedQueryResult orderSlot(
+            int slot,
+            long orderInsertConsumedSeq,
+            long orderUpdateConsumedSeq,
+            long orderCancelConsumedSeq,
+            long orderFreezeAckConsumedSeq,
+            long orderDistributedSeq,
+            long walCommittedSeq) {
+        LinkedHashMap<String, Long> sequences = new LinkedHashMap<>();
+        sequences.put(ORDER_INSERT_CONSUMED_SEQ, orderInsertConsumedSeq);
+        sequences.put(ORDER_UPDATE_CONSUMED_SEQ, orderUpdateConsumedSeq);
+        sequences.put(ORDER_CANCEL_CONSUMED_SEQ, orderCancelConsumedSeq);
+        sequences.put(ORDER_FREEZE_ACK_CONSUMED_SEQ, orderFreezeAckConsumedSeq);
+        sequences.put(ORDER_DISTRIBUTED_SEQ, orderDistributedSeq);
+        sequences.put(WAL_COMMITTED_SEQ, walCommittedSeq);
+        return new WalConsumedQueryResult(WalConsumedModel.ORDER_SLOT, slot, sequences);
+    }
+
     /** 构造 Account Slot 查询结果：当前 Account WAL 批次共享一个 ACCOUNT 进度通道。 */
     public static WalConsumedQueryResult accountSlot(int slot, long accountConsumedSeq) {
         return accountSlot(slot, accountConsumedSeq, 0L);
@@ -109,6 +136,22 @@ public record WalConsumedQueryResult(
         LinkedHashMap<String, Long> sequences = new LinkedHashMap<>();
         sequences.put(ACCOUNT_CONSUMED_SEQ, accountConsumedSeq);
         sequences.put(ACCOUNT_DISTRIBUTED_SEQ, accountDistributedSeq);
+        return new WalConsumedQueryResult(WalConsumedModel.ACCOUNT_SLOT, slot, sequences);
+    }
+
+    /**
+     * 构造 Account Slot 结果，携带已成功分发序列号与 WAL committed 进度上界。
+     * {@code walCommittedSeq} 是 WAL 文件已提交的最高批次序列号，重启恢复只回放到该值。
+     */
+    public static WalConsumedQueryResult accountSlot(
+            int slot,
+            long accountConsumedSeq,
+            long accountDistributedSeq,
+            long walCommittedSeq) {
+        LinkedHashMap<String, Long> sequences = new LinkedHashMap<>();
+        sequences.put(ACCOUNT_CONSUMED_SEQ, accountConsumedSeq);
+        sequences.put(ACCOUNT_DISTRIBUTED_SEQ, accountDistributedSeq);
+        sequences.put(WAL_COMMITTED_SEQ, walCommittedSeq);
         return new WalConsumedQueryResult(WalConsumedModel.ACCOUNT_SLOT, slot, sequences);
     }
 
@@ -144,9 +187,20 @@ public record WalConsumedQueryResult(
         };
     }
 
-    /** 备份/回放的安全上界：消费上界与已分发上界取较小值。 */
+    /**
+     * WAL 已提交进度（该 Slot WAL 文件已提交的最高批次序列号），重启回放的上界。
+     * 旧版响应没有 {@code walCommittedSeq} 字段时回退为已分发序列号，保持旧行为。
+     */
+    public long walCommittedSequence() {
+        Long committed = sequences.get(WAL_COMMITTED_SEQ);
+        return committed != null ? committed : distributedSequence();
+    }
+
+    /** 备份/回放的安全上界：消费（applied）上界与已分发、已提交上界取较小值。 */
     public long safeReplaySequence() {
-        return Math.min(replayConsumedSequence(), distributedSequence());
+        return Math.min(
+                replayConsumedSequence(),
+                Math.min(distributedSequence(), walCommittedSequence()));
     }
 
     /** 稳定字段顺序的紧凑 JSON，供 WAL metrics HTTP 重启控制接口直接返回。 */

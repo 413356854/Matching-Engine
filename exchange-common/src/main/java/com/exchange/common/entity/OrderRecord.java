@@ -34,6 +34,8 @@ public final class OrderRecord {
     public long submittedAtMicros;
     /** 用户下单到达 Gateway 的高精度单调时间戳（System.nanoTime），同主机跨进程精确算延迟。 */
     public long submittedAtNanos;
+    /** 用户下单时指定的 clientOrderId（未指定为空串）；委托通知原样带回用于下单对标。 */
+    public String clientOrderId = "";
     /** 进入终态并写委托历史的时间。 */
     public long updatedAtMicros;
     /** 终态委托历史是否已经交给出口，保证每个委托只产生一条 history 记录。 */

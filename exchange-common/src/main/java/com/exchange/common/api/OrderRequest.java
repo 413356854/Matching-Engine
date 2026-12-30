@@ -14,7 +14,7 @@ import java.util.Objects;
  *
  * <p><b>可变性约定：</b>为配合 Gateway 侧对象池（10,000 个实例预分配）避免每单分配，
  * 本类型为可变类（与 {@code SettleFill}/{@code Freeze} 一致）：调用方可通过
- * {@link #set}（全字段）或 {@link #setOrderId}（Gateway 分配系统 orderId）原地更新字段。
+ * {@link #set}（全字段）或 {@link #setOrderId}（Gateway 清零 orderId 占位）原地更新字段。
  * 常规路径仍可直接使用 9/10 参构造创建独立实例；{@code equals/hashCode/toString}
  * 保持与原 record 语义一致。进入 Gateway 的 {@code submit} 后，实现在编码 + offer 完成
  * （含失败/异常路径）后可能把实例归还池中复用，调用方不得在 {@code submit} 返回后继续
@@ -106,7 +106,7 @@ public final class OrderRequest {
                 clientOrderId, timestamp, 0L);
     }
 
-    /** 原地更新系统分配的 orderId（Gateway 在编码/offer 前调用，不再复制整个请求对象）。 */
+    /** 原地更新 orderId（Gateway 在编码前清零占位；系统订单号由 WAL 写盘/分发前原地赋号）。 */
     public void setOrderId(long orderId) {
         this.orderId = orderId;
     }

@@ -64,6 +64,19 @@ class GatewayTcpClientTest {
     }
 
     @Test
+    void decodesAcceptedClientOrderIdAndKeepsOrderIdZero() throws Exception {
+        Observed observed = roundTrip((type, payload) -> acceptedWithClientOrderId(0L, "req-42"),
+                client -> {
+                    GatewayOrderClient.Ack ack = client.submitOrder(
+                            101L, 1, Side.BUY.code(), (byte) 0, 10_000L, 500L, 0L, "req-42");
+                    assertThat(ack.accepted()).isTrue();
+                    assertThat(ack.orderId()).isZero();
+                    assertThat(ack.clientOrderId()).isEqualTo("req-42");
+                });
+        assertThat(observed.type()).isEqualTo(GatewayTcpClient.TYPE_NEW_ORDER);
+    }
+
+    @Test
     void cancelOrderDecodesRejectedReason() throws Exception {
         Observed observed = roundTrip((type, payload) -> rejected(RejectReason.UNKNOWN_ORDER, 77L),
                 client -> {
@@ -117,6 +130,20 @@ class GatewayTcpClientTest {
         encoder.orderId(orderId).userId(101L).symbolId(1L)
                 .side(com.exchange.transport.sbe.Side.BUY).orderType(OrderType.LIMIT)
                 .price(10_000L).quantity(500L).timestamp(System.currentTimeMillis());
+        byte[] body = Arrays.copyOf(
+                payload, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
+        return GatewayTcpClient.frame(GatewayTcpClient.TYPE_ORDER_ACCEPTED, body);
+    }
+
+    private static byte[] acceptedWithClientOrderId(long orderId, String clientOrderId) {
+        byte[] payload = new byte[128];
+        UnsafeBuffer buffer = new UnsafeBuffer(payload);
+        OrderAcceptedEncoder encoder =
+                new OrderAcceptedEncoder().wrapAndApplyHeader(buffer, 0, new MessageHeaderEncoder());
+        encoder.orderId(orderId).userId(101L).symbolId(1L)
+                .side(com.exchange.transport.sbe.Side.BUY).orderType(OrderType.LIMIT)
+                .price(10_000L).quantity(500L).timestamp(System.currentTimeMillis())
+                .clientOrderId(clientOrderId);
         byte[] body = Arrays.copyOf(
                 payload, MessageHeaderEncoder.ENCODED_LENGTH + encoder.encodedLength());
         return GatewayTcpClient.frame(GatewayTcpClient.TYPE_ORDER_ACCEPTED, body);

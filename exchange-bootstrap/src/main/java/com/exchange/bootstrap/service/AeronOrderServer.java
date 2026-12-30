@@ -1045,7 +1045,7 @@ public final class AeronOrderServer implements AutoCloseable {
              * 直接按数组顺序编码发送。
              */
             final NotificationBatch notifications = new NotificationBatch();
-            /** 通知批次复用编码缓冲区（单帧最大 14 + 70×1000 字节），编码后直接 offer。 */
+            /** 通知批次复用编码缓冲区（按含 clientOrderId 的单帧最大信封长度），编码后直接 offer。 */
             final byte[] notifyEncodeBytes =
                     new byte[OrderNotificationBatchCodec.MAX_ENVELOPE_LENGTH];
             final UnsafeBuffer notifyEncodeBuffer = new UnsafeBuffer(notifyEncodeBytes);
@@ -1999,7 +1999,8 @@ public final class AeronOrderServer implements AutoCloseable {
                 long quantity,
                 long submittedAtMicros,
                 long submittedAtNanos,
-                long updatedAtMicros) {
+                long updatedAtMicros,
+                String clientOrderId) {
             LaneBuffers lane = requireLane(context);
             lane.notifications.add(orderId).reset(
                     orderId,
@@ -2012,7 +2013,8 @@ public final class AeronOrderServer implements AutoCloseable {
                     0L,
                     submittedAtMicros,
                     submittedAtNanos,
-                    updatedAtMicros);
+                    updatedAtMicros,
+                    clientOrderId);
         }
 
         /**
@@ -2045,7 +2047,8 @@ public final class AeronOrderServer implements AutoCloseable {
                         record.submittedAtMicros > 0L
                                 ? record.submittedAtMicros : record.createdAtMicros,
                         record.submittedAtNanos,
-                        updatedAtMicros);
+                        updatedAtMicros,
+                        record.clientOrderId);
             }
         }
 
@@ -2076,7 +2079,8 @@ public final class AeronOrderServer implements AutoCloseable {
                         record.submittedAtMicros > 0L
                                 ? record.submittedAtMicros : record.createdAtMicros,
                         record.submittedAtNanos,
-                        updatedAtMicros);
+                        updatedAtMicros,
+                        record.clientOrderId);
             }
         }
 
@@ -2112,7 +2116,8 @@ public final class AeronOrderServer implements AutoCloseable {
                         record.submittedAtMicros > 0L
                                 ? record.submittedAtMicros : record.createdAtMicros,
                         record.submittedAtNanos,
-                        updatedAtMicros);
+                        updatedAtMicros,
+                        record.clientOrderId);
             }
         }
 
